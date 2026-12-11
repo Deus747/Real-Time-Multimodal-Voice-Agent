@@ -23,7 +23,7 @@ vad:
   threshold: 0.50
   neg_threshold: 0.35
   min_speech_frames: 2
-  min_silence_ms: 140
+  min_silence_ms: 100
   energy_threshold_db: -40.0
 
 speaker_id:
@@ -40,9 +40,9 @@ turn_detector:
   enabled: true
   model_path: "models/turn/smart_turn_v3.onnx"
   eou_threshold: 0.50
-  silence_ms_mouth_closed: 120
+  silence_ms_mouth_closed: 100
   silence_ms_mouth_open: 450
-  silence_ms_default: 220
+  silence_ms_default: 160
 
 vision:
   frame_width: 384
@@ -64,7 +64,7 @@ vision:
 
 barge_in:
   enabled: true
-  onset_frames_required: 2
+  onset_frames_required: 4
   stage2_verify_delay_ms: 350
   require_mouth_when_face_present: true
   suppress_bystander_after_verify: false

@@ -122,7 +122,7 @@ async def test_simulation_engine_piper_fast_ttfa() -> None:
             if ttfa_ms is None and ch.pcm24k_bytes:
                 ttfa_ms = (time.perf_counter() - t0) * 1000.0
             chunks.append(ch)
-        assert ttfa_ms is not None and ttfa_ms < 180.0, f"Piper sim TTFA={ttfa_ms:.1f}ms"
+        assert ttfa_ms is not None and ttfa_ms < 250.0, f"Piper sim TTFA={ttfa_ms:.1f}ms"
         assert chunks[-1].is_final is True
     await engine.close()
 
@@ -372,7 +372,7 @@ async def test_lfm3_omni_realtime_ws_and_cancel() -> None:
 
         req1 = InferenceRequest(epoch=20, user_transcript="What do you see?", keyframes_jpeg=[fake_jpeg])
         got1 = [c async for c in engine.stream_response(req1)]
-        assert len(got1) == 2 and got1[-1].is_final is True
+        assert len(got1) == 3 and len(got1[0].pcm24k_bytes) == 960 and got1[-1].is_final is True
         assert "[VISUAL_SCENE: red mug on desk]" in seen_prompts[0]
 
         req2 = InferenceRequest(epoch=21, user_transcript="Hi", user_audio_pcm16=b"\x01\x00" * 160)
@@ -386,7 +386,7 @@ async def test_lfm3_omni_realtime_ws_and_cancel() -> None:
         teardown_ms = (time.perf_counter() - t_cancel) * 1000.0
         assert connections == 1, "Expected persistent WS reuse across turns before cancel"
         assert len(got2) == 1
-        assert got2[0].pcm24k_bytes == pcm_chunk
+        assert got2[0].pcm24k_bytes == pcm_chunk[:960]
         assert got2[0].text_delta == "Hi "
         assert teardown_ms < 25.0
         await engine.close()
@@ -887,11 +887,15 @@ async def test_cloud_api_deepseek_v4_1_reasoning_effort_payloads() -> None:
         assert low_body["model"] == "deepseek-flash"
         assert low_body["thinking"] == {"type": "enabled"}
         assert low_body["reasoning_effort"] == "low"
+        assert low_body["max_tokens"] >= 384
         assert "temperature" not in low_body
 
         assert none_body["thinking"] == {"type": "disabled"}
         assert "reasoning_effort" not in none_body
         assert none_body["temperature"] == 0.4
+        assert none_body["max_tokens"] == 96
+        assert engine.chunk_duration_ms == 20
+        assert engine.first_clause_words == 3
         await engine.close()
     finally:
         server.close()

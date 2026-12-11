@@ -119,8 +119,8 @@ class CascadedEngine(InferenceEngine):
         tts_voice: str = "af_heart",
         piper_model_dir: str = "models/tts/piper/vits-piper-en_US-ryan-medium-int8",
         magpie_endpoint: str = "http://127.0.0.1:8083/v1/audio/speech",
-        chunk_duration_ms: int = 40,
-        first_clause_words: int = 4,
+        chunk_duration_ms: int = 20,
+        first_clause_words: int = 3,
         vlm_stream_fn: VLMTokenStreamFn | None = None,
         tts_fn: ClauseTTSFn | None = None,
     ) -> None:
@@ -401,8 +401,8 @@ class CascadedEngine(InferenceEngine):
         self._generating = True
         think_filter = StreamingThinkFilter()
         splitter = ClauseSplitter(
-            min_clause_chars=5,
-            min_comma_chars=16,
+            min_clause_chars=4,
+            min_comma_chars=12,
             max_clause_chars=96,
             first_clause_words=self.first_clause_words,
         )

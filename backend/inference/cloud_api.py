@@ -70,8 +70,8 @@ class CloudAPIEngine(InferenceEngine):
         temperature: float = 0.4,
         tts_backend: str = "piper",
         piper_model_dir: str = "models/tts/piper/vits-piper-en_US-ryan-medium-int8",
-        chunk_duration_ms: int = 40,
-        first_clause_words: int = 4,
+        chunk_duration_ms: int = 20,
+        first_clause_words: int = 3,
         request_timeout_s: float = 30.0,
     ) -> None:
         super().__init__()
@@ -149,14 +149,24 @@ class CloudAPIEngine(InferenceEngine):
     ) -> dict[str, Any]:
         """Update cloud API credentials/endpoint at runtime without server restart."""
         if api_key is not None:
-            self._runtime_api_key = api_key.strip()
+            new_key = api_key.strip()
+            if new_key != self._runtime_api_key:
+                self._runtime_api_key = new_key
+                self._warmed_up = False
         if base_url is not None and base_url.strip():
             new_url = base_url.strip().rstrip("/")
             if new_url != self.base_url:
                 self.base_url = new_url
-                if self._http is not None and not self._http.is_closed:
-                    # Recreate persistent pool on endpoint change
-                    self._http = None
+                self._warmed_up = False
+                old_client = self._http
+                self._http = None
+                if old_client is not None and not old_client.is_closed:
+                    try:
+                        loop = asyncio.get_running_loop()
+                        t = loop.create_task(old_client.aclose())
+                        t.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
+                    except RuntimeError:
+                        pass
         if model is not None and model.strip():
             self.model = model.strip()
         if reasoning_effort is not None and reasoning_effort.strip():
@@ -181,9 +191,23 @@ class CloudAPIEngine(InferenceEngine):
         return self._http
 
     async def warmup(self) -> None:
-        self._get_http()
-        if self.tts_backend in ("piper", "auto") and not self.piper.is_loaded:
-            await asyncio.to_thread(self.piper.load)
+        client = self._get_http()
+
+        async def _prewarm_tls() -> None:
+            if not self.base_url.startswith("https://"):
+                return
+            try:
+                api_key = self._resolve_api_key()
+                headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+                await client.get("/models", headers=headers, timeout=3.0)
+            except Exception:
+                pass
+
+        async def _load_piper() -> None:
+            if self.tts_backend in ("piper", "auto") and not self.piper.is_loaded:
+                await asyncio.to_thread(self.piper.load)
+
+        await asyncio.gather(_load_piper(), _prewarm_tls())
         self._warmed_up = True
 
     async def _synthesize_clause(self, clause: str) -> bytes:
@@ -242,11 +266,15 @@ class CloudAPIEngine(InferenceEngine):
             scene_note=scene_note,
             include_images=self.vision_enabled,
         )
+        req_max_tokens = int(request.metadata.get("max_tokens", self.max_tokens))
+        effective_max_tokens = (
+            req_max_tokens if self.reasoning_effort == "none" else max(req_max_tokens * 3, 384)
+        )
         body: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "stream": True,
-            "max_tokens": int(request.metadata.get("max_tokens", self.max_tokens)),
+            "max_tokens": effective_max_tokens,
         }
         if self.reasoning_effort == "none":
             body["thinking"] = {"type": "disabled"}
@@ -261,8 +289,8 @@ class CloudAPIEngine(InferenceEngine):
 
         think_filter = StreamingThinkFilter()
         splitter = ClauseSplitter(
-            min_clause_chars=5,
-            min_comma_chars=16,
+            min_clause_chars=4,
+            min_comma_chars=12,
             max_clause_chars=96,
             first_clause_words=self.first_clause_words,
         )

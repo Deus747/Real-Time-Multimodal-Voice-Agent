@@ -9,6 +9,8 @@ set "HUGGINGFACE_HUB_CACHE=%HF_HOME%\hub"
 set "TRANSFORMERS_CACHE=%HF_HOME%\transformers"
 set "TORCH_HOME=%MODELS_DIR%\torch_cache"
 set "XDG_CACHE_HOME=%MODELS_DIR%\cache"
+set "PYTHONUTF8=1"
+set "PATH=%MODELS_DIR%\bin_vulkan;%PATH%"
 set "PYTHON_EXE=%REPO_ROOT%\.venv\Scripts\python.exe"
 
 echo ========================================================================
@@ -71,8 +73,15 @@ echo [3/3] Starting Multimodal Voice Agent server on http://127.0.0.1:8000 ...
 echo       Press Ctrl+C in this window to stop both servers cleanly.
 echo.
 
+curl.exe -sf http://127.0.0.1:8000/api/health >nul 2>&1
+if !ERRORLEVEL! EQU 0 (
+    echo [WARN] Port 8000 is already serving /api/health. Stop the existing instance first or use the open browser tab.
+    goto :cleanup_exit
+)
+
 "%PYTHON_EXE%" -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 
+:cleanup_exit
 echo.
 if "%STARTED_LLAMA%"=="1" (
     echo [CLEANUP] Stopping LFM3-Omni-2B llama-server.exe...

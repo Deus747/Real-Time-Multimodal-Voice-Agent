@@ -498,7 +498,10 @@ class PiperONNXSynthesizer:
     def synthesize_pcm24k(self, text: str) -> bytes:
         if not self.is_loaded or not text.strip():
             return b""
-        phonemes = self._espeak.phonemize([text], strip=True)[0]
+        phonemized = self._espeak.phonemize([text], strip=True)
+        phonemes = phonemized[0] if phonemized else ""
+        if not phonemes:
+            return b""
         pmap = self._phoneme_map
         ids: list[int] = list(pmap.get("^", [1]))
         pad = pmap.get("_", [0])
@@ -508,6 +511,8 @@ class PiperONNXSynthesizer:
                 ids.extend(mapped)
                 ids.extend(pad)
         ids.extend(pmap.get("$", [2]))
+        if len(ids) <= 2:
+            return b""
 
         x = np.array([ids], dtype=np.int64)
         xl = np.array([len(ids)], dtype=np.int64)
@@ -517,7 +522,10 @@ class PiperONNXSynthesizer:
         if self._has_sid:
             feeds["sid"] = np.array([0], dtype=np.int64)
 
-        audio = np.asarray(self._session.run(None, feeds)[0], dtype=np.float32).squeeze()
+        raw_out = self._session.run(None, feeds)[0]
+        audio = np.atleast_1d(np.asarray(raw_out, dtype=np.float32).squeeze()).reshape(-1)
+        if audio.size == 0:
+            return b""
         pcm = float32_to_pcm16_bytes(audio)
         if self._sample_rate != OUTPUT_SAMPLE_RATE:
             pcm = resample_pcm16_hq(pcm, self._sample_rate, OUTPUT_SAMPLE_RATE)

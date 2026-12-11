@@ -449,7 +449,7 @@ class LFM3OmniEngine(InferenceEngine):
             cursor_ms = 0.0
             pending_text = ""
             audio_remainder = b""
-            chunk_bytes_40ms = int((OUTPUT_SAMPLE_RATE * 40) / 1000) * BYTES_PER_SAMPLE_INT16  # 1920 B
+            chunk_bytes_20ms = int((OUTPUT_SAMPLE_RATE * 20) / 1000) * BYTES_PER_SAMPLE_INT16  # 960 B
             cancel_task = asyncio.create_task(cancel_event.wait())
             cancel_task.add_done_callback(self._swallow_task_exception)
             recv_task: asyncio.Task[Any] | None = None
@@ -501,14 +501,14 @@ class LFM3OmniEngine(InferenceEngine):
                         audio_remainder = combined[usable:]
                         if not pcm:
                             continue
-                        # Slice oversized frames into steady 40ms chunks for jitter-free playback
-                        if len(pcm) > chunk_bytes_40ms:
+                        # Slice oversized frames into steady 20ms chunks for low-latency playback
+                        if len(pcm) > chunk_bytes_20ms:
                             for ch in slice_pcm_into_chunks(
                                 request.epoch,
                                 pcm,
                                 pending_text,
                                 start_offset_ms=cursor_ms,
-                                chunk_duration_ms=40,
+                                chunk_duration_ms=20,
                                 mark_final=False,
                             ):
                                 cursor_ms = ch.end_ms
@@ -593,10 +593,10 @@ class LFM3OmniEngine(InferenceEngine):
         audio_queue: asyncio.Queue[AudioOutputChunk | BaseException | None] = asyncio.Queue()
         think_filter = StreamingThinkFilter()
         splitter = ClauseSplitter(
-            min_clause_chars=5,
-            min_comma_chars=16,
+            min_clause_chars=4,
+            min_comma_chars=12,
             max_clause_chars=96,
-            first_clause_words=4,
+            first_clause_words=3,
         )
 
         async def _http_producer() -> None:
@@ -704,7 +704,7 @@ class LFM3OmniEngine(InferenceEngine):
                         pcm,
                         clause + " ",
                         start_offset_ms=cursor_ms,
-                        chunk_duration_ms=40,
+                        chunk_duration_ms=20,
                         mark_final=False,
                     ):
                         cursor_ms = ch.end_ms
