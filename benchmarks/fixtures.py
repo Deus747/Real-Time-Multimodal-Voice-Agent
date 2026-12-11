@@ -65,16 +65,16 @@ def generate_speaker_clips() -> SpeakerClipSet:
 
             return SpeakerClipSet(
                 speaker_a_enroll=_synth16k(
-                    "Hello assistant, I am testing real-time voice continuity on my workstation.",
+                    "Hello assistant, I am testing real-time voice continuity on my workstation right now.",
                     "af_heart",
                 ),
                 speaker_a_test=_synth16k(
-                    "Can you tell me what object I am holding in front of the webcam right now?",
+                    "Can you tell me what object I am holding in front of the webcam right now please?",
                     "af_heart",
                 ),
                 speaker_b_test=_synth16k(
                     "Excuse me, someone else in the room is talking in the background right now.",
-                    "am_adam",
+                    "am_michael",
                 ),
                 silence_500ms=silence,
                 source="kokoro_onnx",

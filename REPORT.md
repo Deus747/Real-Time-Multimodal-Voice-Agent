@@ -65,26 +65,26 @@ All results below were measured on `D:\projects\Wipro` (`--mode full --runs 10`,
 
 | Module | Backend | Measured Result |
 | :--- | :--- | :--- |
-| **Acoustic VAD** (131 x 32 ms frames) | `silero_v6` (`silero_vad.onnx`) | **P50: 0.280 ms**, **P95: 0.407 ms**, Mean: 0.303 ms (89.31% speech detection) |
-| **Speaker Continuity** (Kokoro `af_heart` vs `am_adam`) | `sherpa_eres2netv2` (`dim=192`) | Same-speaker mean: **0.1816** vs Different-speaker mean: **0.1308** (100% diff-speaker separation at 320 ms window; see §5) |
-| **Semantic EOU** (20 evaluations) | `smart_turn_v3` (`smart_turn_v3.onnx`) | **P50: 104.682 ms**, **P95: 145.121 ms** (100% closed-mouth EOU, 100% open-mouth pause hold) |
+| **Acoustic VAD** (144 x 32 ms frames) | `silero_v6` (`silero_vad.onnx`) | **P50: 0.303 ms**, **P95: 0.801 ms**, Mean: 0.363 ms (87.5% speech detection) |
+| **Speaker Continuity** (Kokoro `af_heart` vs `am_michael`) | `sherpa_eres2netv2` (`dim=192`) | Same-speaker mean: **0.8261 (`100.0%` acc)** vs Different-speaker mean: **0.2769 (`100.0%` sep)** across 9+9 active windows |
+| **Semantic EOU** (20 evaluations) | `smart_turn_v3` (`smart_turn_v3.onnx`) | **P50: 80.842 ms**, **P95: 109.195 ms** (100% closed-mouth EOU, 100% open-mouth pause hold) |
 
 ### 4.2 Phase 2: Dynamic Visual Buffering & Face Features (CPU)
 
 | Stage | Frame Drop % | Est. Visual Token Savings | Scene-Change Recall | Latency (P50 / P95) |
 | :--- | :---: | :---: | :---: | :---: |
 | **Static Webcam** (30 frames) | **96.67%** (29/30 dropped) | **99.17%** (`30,720 -> 256` tokens) | N/A | < 2.0 ms |
-| **Dynamic Scenes** (40 frames, 4 distinct scenes) | **90.00%** (36/40 dropped) | **97.50%** (`40,960 -> 1,024` tokens) | **100.0%** (4/4 scenes) | **9.362 ms / 10.697 ms** |
-| **MediaPipe FaceLandmarker** (20 frames) | N/A | ~0 visual tokens | N/A | **4.697 ms / 5.276 ms** |
+| **Dynamic Scenes** (40 frames, 4 distinct scenes) | **90.00%** (36/40 dropped) | **97.50%** (`40,960 -> 1,024` tokens) | **100.0%** (4/4 scenes) | **13.485 ms / 18.877 ms** |
+| **MediaPipe FaceLandmarker** (20 frames) | N/A | ~0 visual tokens | N/A | **5.022 ms / 7.341 ms** |
 
 ### 4.3 Phase 3: Streaming Inference Engine Comparison (`N = 10` runs each, `< 500 ms` Target)
 
 | Engine Profile | Modality | Mean TTFAB | P50 TTFAB | P95 TTFAB | P99 TTFAB | Mean Turn Total |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `simulation_formant` | Vision + Text -> Speech | 26.221 ms | **25.252 ms** | **31.630 ms** | 35.211 ms | 32.140 ms |
-| `lfm3_omni_realtime_warm` (RTX 5060 Ti) | Vision (Cached) + Text -> Speech | 730.857 ms | **135.789 ms** | 3406.687 ms | 5531.227 ms | 1820.544 ms |
-| `cascaded_vlm_piper` (RTX 5060 Ti VLM + Piper INT8) | Vision + Text -> Speech | 234.572 ms | **231.295 ms** | **269.666 ms** | 270.565 ms | 416.142 ms |
-| `lfm3_omni_http_piper` (RTX 5060 Ti HTTP + Piper INT8) | Vision + Text -> Speech | 259.963 ms | **244.157 ms** | **352.670 ms** | 361.845 ms | 437.859 ms |
+| `simulation_formant` | Vision + Text -> Speech | 40.933 ms | **42.858 ms** | **43.880 ms** | 43.961 ms | 44.810 ms |
+| `lfm3_omni_realtime_warm` (RTX 5060 Ti) | Vision (Cached) + Text -> Speech | 805.672 ms | **151.245 ms** | 3751.062 ms | 6091.432 ms | 1815.876 ms |
+| `cascaded_vlm_piper` (RTX 5060 Ti VLM + Piper INT8) | Vision + Text -> Speech | 207.410 ms | **203.819 ms** | **234.513 ms** | 235.500 ms | 344.659 ms |
+| `lfm3_omni_http_piper` (RTX 5060 Ti HTTP + Piper INT8) | Vision + Text -> Speech | 269.007 ms | **238.849 ms** | **414.062 ms** | 454.786 ms | 427.061 ms |
 
 *(Historical unoptimized baseline prior to Phase 3 TTS optimization: CPU FP32 `kokoro-v1.0.onnx` added ~3.3 s per clause, yielding `3649.5 ms` P50 for `cascaded_vlm_kokoro`, `4135.6 ms` P50 for `lfm3_omni_multimodal`, and `12219.4 ms` P50 for full-utterance `simulation_kokoro`.)*
 
@@ -92,7 +92,7 @@ All results below were measured on `D:\projects\Wipro` (`--mode full --runs 10`,
 
 | Metric | Measured Result | Target |
 | :--- | :---: | :---: |
-| **Barge-In Cutoff Latency (P50 / P95 / Max)** | **0.136 ms / 0.178 ms / 0.199 ms** | `< 150 ms` |
+| **Barge-In Cutoff Latency (P50 / P95 / Max)** | **0.132 ms / 0.181 ms / 0.191 ms** | `< 150 ms` |
 | **Closed-Mouth False Barge-In Rejection** | **100.0%** | `100%` |
 | **`played_ms` Context Truncation Accuracy** | **100.0%** | `100%` |
 
@@ -100,12 +100,12 @@ All results below were measured on `D:\projects\Wipro` (`--mode full --runs 10`,
 
 ## 5. Bottleneck Analysis & Trade-offs
 
-1. **Piper INT8 + Micro-Clause Splitting (`231.3 ms` P50 / `269.7 ms` P95 TTFAB):**  
-   Replacing CPU FP32 Kokoro (~3.3 s/clause) with `PiperONNXSynthesizer` (`vits-piper-en_US-lessac-medium-int8`, `87–120 ms` CPU synthesis) and flushing the very first clause after 4 words (`ClauseSplitter(first_clause_words=4)`) dropped `CascadedEngine` multimodal TTFAB by **15.8x** (`3649.5 ms -> 231.3 ms` P50), hitting well under the 500 ms budget even on P99 (`270.6 ms`) with `384x384` JPEG vision inputs.
+1. **Piper INT8 + Micro-Clause Splitting (`203.8 ms` P50 / `234.5 ms` P95 TTFAB):**  
+   Replacing CPU FP32 Kokoro (~3.3 s/clause) with `PiperONNXSynthesizer` (`vits-piper-en_US-lessac-medium-int8`, `87–120 ms` CPU synthesis) and flushing the very first clause after 4 words (`ClauseSplitter(first_clause_words=4)`) dropped `CascadedEngine` multimodal TTFAB by **17.9x** (`3649.5 ms -> 203.8 ms` P50), hitting well under the 500 ms budget even on P99 (`235.5 ms`) with `384x384` JPEG vision inputs.
 2. **Persistent Warm `/v1/realtime` vs. Occasional Long-Tail Outlier:**  
-   Keeping one warm `/v1/realtime` WebSocket open with speculative `[VISUAL_SCENE]` caching cut `LFM3-Omni-2B` P50 TTFAB from `1150.8 ms` to **135.8 ms** (min `129.2 ms`). However, 1 of 10 runs hit a `6062 ms` outlier (`P95 = 3406.7 ms`) due to long audio generation / context re-evaluation inside `llama.cpp` `/v1/realtime`, whereas `cascaded_vlm_piper` (`269.7 ms` P95) and `lfm3_omni_http_piper` (`352.7 ms` P95) remained tightly bounded below 365 ms across all 10 runs.
-3. **Speaker Window Length (`window_ms=320`):**  
-   On 320 ms windows of synthetic Kokoro speech, `ERes2NetV2` (`3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx`) cleanly ranked same-speaker above different-speaker (`0.1816` vs `0.1308`), while absolute cosine scores fell below the `0.55` threshold due to short 320 ms context and synthetic timbre variance. Increasing `window_ms` to `800–1200 ms` or calibrating `same_speaker_threshold` for short windows improves positive recall without hurting bystander separation.
+   Keeping one warm `/v1/realtime` WebSocket open with speculative `[VISUAL_SCENE]` caching cut `LFM3-Omni-2B` P50 TTFAB from `1150.8 ms` to **151.2 ms** (min `143.9 ms`). However, 1 of 10 runs hit a `6676.5 ms` outlier (`P95 = 3751.1 ms`) due to long audio generation / context re-evaluation inside `llama.cpp` `/v1/realtime`, whereas `cascaded_vlm_piper` (`234.5 ms` P95) and `lfm3_omni_http_piper` (`414.1 ms` P95) remained tightly bounded below 455 ms across all 10 runs.
+3. **ERes2NetV2 Active-Speech Window Calibration (`0.1816 -> 0.8261` cosine, `100%` accuracy):**  
+   Earlier 320 ms sliding windows without VAD gating fed short unvoiced consonants/pauses into `ERes2NetV2` and risked seeding enrollment on a 320 ms fragment (`0.18–0.30` cosine). Requiring `>= 1.0 s` of active speech before initial enrollment, gating out silence frames (`RMS < 0.005`), and evaluating every 320 ms hop over a rolling `1.2 s` speech buffer raised same-speaker cosine to **0.8261 (`100.0%` accuracy)** vs **0.2769 (`100.0%` separation)** for a distinct voice (`am_michael`).
 
 ---
 

@@ -28,10 +28,12 @@ class SpeakerContinuityTracker:
         self._enrolled_ms: float = 0.0
         self._audio_buffer: list[np.ndarray] = []
         self._buffered_samples: int = 0
+        self._samples_since_eval: int = 0
         self._window_samples: int = max(
             int(self.sample_rate * 0.25),
             int(self.sample_rate * (self.config.window_ms / 1000.0)),
         )
+        self._eval_window_samples: int = self._window_samples
 
         # Precompute 24-band mel filterbank for fast zero-dependency fallback
         self._n_fft = 512
@@ -40,6 +42,9 @@ class SpeakerContinuityTracker:
             sample_rate=self.sample_rate, n_fft=self._n_fft, n_mels=24
         )
         self._load_sherpa_backend()
+        if self._extractor is not None:
+            # ERes2NetV2 needs >=1.0-1.2s of active speech context for stable cosine >0.70
+            self._eval_window_samples = max(self._window_samples, int(self.sample_rate * 1.2))
 
     @property
     def backend(self) -> str:
@@ -76,6 +81,7 @@ class SpeakerContinuityTracker:
         self._enrolled_ms = 0.0
         self._audio_buffer.clear()
         self._buffered_samples = 0
+        self._samples_since_eval = 0
 
     def extract_embedding(self, audio_pcm16: bytes | np.ndarray) -> np.ndarray | None:
         """Compute L2-normalized speaker embedding for a speech window."""
@@ -104,23 +110,38 @@ class SpeakerContinuityTracker:
         epoch: int = 0,
         is_speech: bool = True,
     ) -> SpeakerIDEvent | None:
-        """Accumulate verified speech frames and evaluate when sliding window fills."""
+        """Accumulate verified speech frames and evaluate on a rolling >=1.2s speech window."""
         if not is_speech:
             return None
         arr = self._to_float32(pcm16)
+        if arr.size == 0 or float(np.sqrt(np.mean(arr * arr))) < 0.005:
+            return None
+
         self._audio_buffer.append(arr)
         self._buffered_samples += arr.size
+        self._samples_since_eval += arr.size
 
-        if self._buffered_samples < self._window_samples:
+        # Trim rolling buffer to at most _eval_window_samples
+        if self._buffered_samples > self._eval_window_samples:
+            combined = np.concatenate(self._audio_buffer)[-self._eval_window_samples :]
+            self._audio_buffer = [combined]
+            self._buffered_samples = combined.size
+
+        enroll_samples = (
+            max(self._window_samples, int(self.sample_rate * max(1.0, self.config.enroll_min_ms / 1000.0)))
+            if self._extractor is not None
+            else max(self._window_samples, int(self.sample_rate * (self.config.enroll_min_ms / 1000.0)))
+        )
+        min_required = (
+            enroll_samples
+            if not self.is_enrolled
+            else min(self._eval_window_samples, int(self.sample_rate * 1.0))
+        )
+        if self._buffered_samples < min_required or self._samples_since_eval < self._window_samples:
             return None
 
         window = np.concatenate(self._audio_buffer)
-        # Keep 50% overlap for responsive sliding updates
-        keep_samples = self._window_samples // 2
-        tail = window[-keep_samples:] if window.size > keep_samples else window
-        self._audio_buffer = [tail]
-        self._buffered_samples = tail.size
-
+        self._samples_since_eval = 0
         return self.verify_window(window, epoch=epoch)
 
     def enroll(self, audio_pcm16: bytes | np.ndarray, duration_ms: float | None = None) -> bool:

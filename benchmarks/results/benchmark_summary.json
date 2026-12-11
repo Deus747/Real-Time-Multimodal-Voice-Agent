@@ -5,14 +5,14 @@
   "gpu": {
     "available": true,
     "name": "NVIDIA GeForce RTX 5060 Ti",
-    "vram_used_mib": 0,
+    "vram_used_mib": 1502,
     "vram_total_mib": 16311,
     "driver_version": "616.64"
   },
   "gpu_with_lfm3": {
     "available": true,
     "name": "NVIDIA GeForce RTX 5060 Ti",
-    "vram_used_mib": 3357,
+    "vram_used_mib": 4859,
     "vram_total_mib": 16311,
     "driver_version": "616.64"
   },
@@ -20,37 +20,37 @@
     "clip_source": "kokoro_onnx",
     "vad": {
       "backend": "silero_v6",
-      "frames_tested": 131,
-      "speech_detection_rate_pct": 89.31,
+      "frames_tested": 144,
+      "speech_detection_rate_pct": 87.5,
       "latency_ms": {
-        "count": 131,
-        "mean": 0.303,
-        "p50": 0.28,
-        "p95": 0.407,
-        "p99": 0.669,
-        "min": 0.258,
-        "max": 0.868
+        "count": 144,
+        "mean": 0.363,
+        "p50": 0.303,
+        "p95": 0.801,
+        "p99": 0.899,
+        "min": 0.261,
+        "max": 0.97
       }
     },
     "speaker_id": {
       "backend": "sherpa_eres2netv2",
-      "same_speaker_windows": 26,
-      "same_speaker_mean_score": 0.1816,
-      "same_speaker_accuracy_pct": 0.0,
-      "diff_speaker_windows": 25,
-      "diff_speaker_mean_score": 0.1308,
+      "same_speaker_windows": 9,
+      "same_speaker_mean_score": 0.8261,
+      "same_speaker_accuracy_pct": 100.0,
+      "diff_speaker_windows": 9,
+      "diff_speaker_mean_score": 0.2769,
       "diff_speaker_separation_pct": 100.0
     },
     "turn_detector": {
       "backend": "smart_turn_v3",
       "latency_ms": {
         "count": 20,
-        "mean": 112.977,
-        "p50": 104.682,
-        "p95": 145.121,
-        "p99": 149.991,
-        "min": 95.301,
-        "max": 151.209
+        "mean": 85.254,
+        "p50": 80.842,
+        "p95": 109.195,
+        "p99": 110.305,
+        "min": 71.638,
+        "max": 110.582
       },
       "mouth_closed_eou_rate_pct": 100.0,
       "mouth_open_pause_hold_rate_pct": 100.0
@@ -85,24 +85,24 @@
       "scene_change_recall_pct": 100.0,
       "latency_ms": {
         "count": 40,
-        "mean": 9.233,
-        "p50": 9.362,
-        "p95": 10.697,
-        "p99": 11.404,
-        "min": 3.038,
-        "max": 11.815
+        "mean": 14.061,
+        "p50": 13.485,
+        "p95": 18.877,
+        "p99": 18.956,
+        "min": 3.173,
+        "max": 18.988
       }
     },
     "face_landmarker": {
       "backend": "mediapipe_face_landmarker",
       "latency_ms": {
         "count": 20,
-        "mean": 4.792,
-        "p50": 4.697,
-        "p95": 5.276,
-        "p99": 6.642,
-        "min": 4.32,
-        "max": 6.984
+        "mean": 5.223,
+        "p50": 5.022,
+        "p95": 7.341,
+        "p99": 8.746,
+        "min": 3.688,
+        "max": 9.098
       }
     }
   },
@@ -114,21 +114,21 @@
       "runs": 10,
       "ttfab_ms": {
         "count": 10,
-        "mean": 26.221,
-        "p50": 25.252,
-        "p95": 31.63,
-        "p99": 35.211,
-        "min": 24.225,
-        "max": 36.106
+        "mean": 40.933,
+        "p50": 42.858,
+        "p95": 43.88,
+        "p99": 43.961,
+        "min": 24.682,
+        "max": 43.981
       },
       "total_turn_ms": {
         "count": 10,
-        "mean": 32.14,
-        "p50": 31.143,
-        "p95": 37.325,
-        "p99": 40.897,
-        "min": 30.394,
-        "max": 41.79
+        "mean": 44.81,
+        "p50": 46.865,
+        "p95": 48.627,
+        "p99": 48.645,
+        "min": 28.689,
+        "max": 48.649
       },
       "mean_audio_bytes": 216000
     },
@@ -139,23 +139,23 @@
       "runs": 10,
       "ttfab_ms": {
         "count": 10,
-        "mean": 730.857,
-        "p50": 135.789,
-        "p95": 3406.687,
-        "p99": 5531.227,
-        "min": 129.249,
-        "max": 6062.361
+        "mean": 805.672,
+        "p50": 151.245,
+        "p95": 3751.062,
+        "p99": 6091.432,
+        "min": 143.889,
+        "max": 6676.524
       },
       "total_turn_ms": {
         "count": 10,
-        "mean": 1820.544,
-        "p50": 1363.38,
-        "p95": 4637.388,
-        "p99": 6627.858,
-        "min": 816.945,
-        "max": 7125.476
+        "mean": 1815.876,
+        "p50": 1094.87,
+        "p95": 5083.853,
+        "p99": 7523.501,
+        "min": 877.364,
+        "max": 8133.413
       },
-      "mean_audio_bytes": 169344
+      "mean_audio_bytes": 137856
     },
     {
       "label": "lfm3_omni_http_piper",
@@ -164,23 +164,23 @@
       "runs": 10,
       "ttfab_ms": {
         "count": 10,
-        "mean": 259.963,
-        "p50": 244.157,
-        "p95": 352.67,
-        "p99": 361.845,
-        "min": 196.263,
-        "max": 364.139
+        "mean": 269.007,
+        "p50": 238.849,
+        "p95": 414.062,
+        "p99": 454.786,
+        "min": 186.503,
+        "max": 464.967
       },
       "total_turn_ms": {
         "count": 10,
-        "mean": 437.859,
-        "p50": 430.689,
-        "p95": 546.991,
-        "p99": 551.961,
-        "min": 331.278,
-        "max": 553.203
+        "mean": 427.061,
+        "p50": 394.705,
+        "p95": 626.158,
+        "p99": 697.319,
+        "min": 300.087,
+        "max": 715.109
       },
-      "mean_audio_bytes": 133134
+      "mean_audio_bytes": 134026
     },
     {
       "label": "cascaded_vlm_piper",
@@ -189,34 +189,34 @@
       "runs": 10,
       "ttfab_ms": {
         "count": 10,
-        "mean": 234.572,
-        "p50": 231.295,
-        "p95": 269.666,
-        "p99": 270.565,
-        "min": 198.659,
-        "max": 270.79
+        "mean": 207.41,
+        "p50": 203.819,
+        "p95": 234.513,
+        "p99": 235.5,
+        "min": 184.875,
+        "max": 235.747
       },
       "total_turn_ms": {
         "count": 10,
-        "mean": 416.142,
-        "p50": 433.492,
-        "p95": 468.705,
-        "p99": 477.553,
-        "min": 329.786,
-        "max": 479.765
+        "mean": 344.659,
+        "p50": 353.726,
+        "p95": 396.123,
+        "p99": 399.291,
+        "min": 286.383,
+        "max": 400.083
       },
-      "mean_audio_bytes": 133134
+      "mean_audio_bytes": 134026
     }
   ],
   "phase4": {
     "barge_in_cutoff_ms": {
       "count": 10,
-      "mean": 0.142,
-      "p50": 0.136,
-      "p95": 0.178,
-      "p99": 0.195,
-      "min": 0.109,
-      "max": 0.199
+      "mean": 0.134,
+      "p50": 0.132,
+      "p95": 0.181,
+      "p99": 0.189,
+      "min": 0.097,
+      "max": 0.191
     },
     "closed_mouth_false_barge_in_rejection_pct": 100.0,
     "context_truncation_exact_match_pct": 100.0

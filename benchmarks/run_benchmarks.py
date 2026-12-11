@@ -98,25 +98,43 @@ def benchmark_phase1(clips: SpeakerClipSet) -> dict[str, Any]:
         if ev.is_speech:
             speech_frames += 1
 
-    # Speaker Continuity: enroll speaker A, compare speaker A vs speaker B
+    # Speaker Continuity: enroll speaker A on active speech, then compare speaker A vs speaker B
     spk = SpeakerContinuityTracker(cfg.speaker_id, sample_rate=16000)
+    vad_spk = VoiceActivityDetector(cfg.vad, sample_rate=16000, frame_samples=512)
     enroll_pcm = clips.speaker_a_enroll
     for offset in range(0, len(enroll_pcm) - frame_bytes + 1, frame_bytes):
-        spk.push_speech_frame(enroll_pcm[offset : offset + frame_bytes], epoch=1)
+        chunk = enroll_pcm[offset : offset + frame_bytes]
+        v_ev = vad_spk.process_frame(chunk, epoch=1)
+        spk.push_speech_frame(chunk, epoch=1, is_speech=v_ev.is_speech)
+
+    # Reset buffer (preserving enrolled embedding) before testing speaker A vs speaker B
+    spk._audio_buffer.clear()
+    spk._buffered_samples = 0
+    spk._samples_since_eval = 0
+    vad_spk.reset_states()
 
     same_scores: list[float] = []
     same_hits = 0
     for offset in range(0, len(clips.speaker_a_test) - frame_bytes + 1, frame_bytes):
-        ev = spk.push_speech_frame(clips.speaker_a_test[offset : offset + frame_bytes], epoch=1)
+        chunk = clips.speaker_a_test[offset : offset + frame_bytes]
+        v_ev = vad_spk.process_frame(chunk, epoch=1)
+        ev = spk.push_speech_frame(chunk, epoch=1, is_speech=v_ev.is_speech)
         if ev is not None:
             same_scores.append(ev.score)
             if ev.status == "same_speaker":
                 same_hits += 1
 
+    spk._audio_buffer.clear()
+    spk._buffered_samples = 0
+    spk._samples_since_eval = 0
+    vad_spk.reset_states()
+
     diff_scores: list[float] = []
     diff_hits = 0
     for offset in range(0, len(clips.speaker_b_test) - frame_bytes + 1, frame_bytes):
-        ev = spk.push_speech_frame(clips.speaker_b_test[offset : offset + frame_bytes], epoch=1)
+        chunk = clips.speaker_b_test[offset : offset + frame_bytes]
+        v_ev = vad_spk.process_frame(chunk, epoch=1)
+        ev = spk.push_speech_frame(chunk, epoch=1, is_speech=v_ev.is_speech)
         if ev is not None:
             diff_scores.append(ev.score)
             if ev.status in ("different_speaker", "uncertain"):
