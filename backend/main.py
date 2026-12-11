@@ -48,7 +48,7 @@ async def lifespan(_app: FastAPI):
     yield
     for pc in list(app_state["peer_connections"]):
         try:
-            await pc.close()
+            await asyncio.wait_for(pc.close(), timeout=5.0)
         except Exception:
             pass
     app_state["peer_connections"].clear()
@@ -163,8 +163,17 @@ async def webrtc_offer(offer: WebRTCOfferRequest) -> JSONResponse:
         app_state["peer_connections"].discard(pc)
         app_state["sessions"].discard(session)
         await session.close()
+        ch = dc_ref["channel"]
+        if ch is not None and ch.readyState != "closed":
+            try:
+                ch.close()
+            except Exception:
+                pass
         if pc.connectionState != "closed":
-            await pc.close()
+            try:
+                await asyncio.wait_for(pc.close(), timeout=5.0)
+            except Exception:
+                pass
 
     @pc.on("datachannel")
     def on_datachannel(channel: Any) -> None:

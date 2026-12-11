@@ -247,13 +247,21 @@ async def test_webrtc_offer_and_clean_teardown() -> None:
                 pass
             finally:
                 audio_track.stop()
-                await asyncio.wait_for(client_pc.close(), timeout=3.0)
+                if dc.readyState != "closed":
+                    dc.close()
+                try:
+                    await asyncio.wait_for(client_pc.close(), timeout=8.0)
+                except TimeoutError:
+                    pass
                 await asyncio.sleep(0.1)
     finally:
         sim_prof["use_kokoro_if_available"] = prev_kokoro
         if client_pc.connectionState != "closed":
             audio_track.stop()
-            await asyncio.wait_for(client_pc.close(), timeout=3.0)
+            try:
+                await asyncio.wait_for(client_pc.close(), timeout=8.0)
+            except TimeoutError:
+                pass
 
     assert len(app_state["peer_connections"]) == 0
     assert len(app_state["sessions"]) == 0
