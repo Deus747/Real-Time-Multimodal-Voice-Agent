@@ -131,20 +131,44 @@ class SessionOrchestrator:
         self._pending_video: tuple[bytes | np.ndarray, int, bool] | None = None
         self._video_event = asyncio.Event()
         self._video_worker_task: asyncio.Task[None] | None = None
+        self._vision_caption_task: asyncio.Task[Any] | None = None
         self._last_vad_state: str = "IDLE"
         self._vad_silent_skip: int = 0
         self._closed = False
         self._warmed_up = False
 
+    @staticmethod
+    def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+        if task.cancelled():
+            return
+        try:
+            exc = task.exception()
+            if exc is not None:
+                logger.debug("Background session task finished with exception: %s", exc)
+        except asyncio.CancelledError:
+            pass
+
+    def _spawn_task(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        task.add_done_callback(self._consume_task_exception)
+        return task
+
     def _apply_cloud_config(self, engine: InferenceEngine) -> None:
         if self._cloud_config and hasattr(engine, "configure"):
             try:
-                engine.configure(
-                    api_key=self._cloud_config.get("api_key"),
-                    base_url=self._cloud_config.get("base_url"),
-                    model=self._cloud_config.get("model"),
-                    vision_enabled=self._cloud_config.get("vision_enabled"),
-                )
+                kwargs = {
+                    "api_key": self._cloud_config.get("api_key"),
+                    "base_url": self._cloud_config.get("base_url"),
+                    "model": self._cloud_config.get("model"),
+                    "vision_enabled": self._cloud_config.get("vision_enabled"),
+                }
+                if "reasoning_effort" in self._cloud_config:
+                    kwargs["reasoning_effort"] = self._cloud_config.get("reasoning_effort")
+                try:
+                    engine.configure(**kwargs)
+                except TypeError:
+                    kwargs.pop("reasoning_effort", None)
+                    engine.configure(**kwargs)
             except Exception as exc:
                 logger.warning("Failed to apply cloud_config to engine: %s", exc)
 
@@ -161,7 +185,7 @@ class SessionOrchestrator:
             await self.engine.warmup()
             self._warmed_up = True
         if self._video_worker_task is None or self._video_worker_task.done():
-            self._video_worker_task = asyncio.create_task(self._video_worker_loop())
+            self._video_worker_task = self._spawn_task(self._video_worker_loop())
         await self._send_json({"type": "epoch_sync", "epoch": self.epoch_counter.current})
         await self._send_json({"type": "agent_state", "state": "IDLE"})
 
@@ -382,9 +406,20 @@ class SessionOrchestrator:
             )
 
         if keyframe is not None:
-            self.context.update_keyframes(self.visual_buffer.get_keyframes())
+            keyframes = self.visual_buffer.get_keyframes()
+            self.context.update_keyframes(keyframes)
             self.profiler.record("visual_frame_drop_pct", keyframe.drop_rate_pct)
             self.profiler.record("token_savings_pct", keyframe.token_savings_pct)
+            if (
+                not self._closed
+                and hasattr(self.engine, "update_visual_context")
+                and (self._vision_caption_task is None or self._vision_caption_task.done())
+            ):
+                jpegs = self.visual_buffer.get_keyframe_jpegs()
+                if jpegs:
+                    self._vision_caption_task = self._spawn_task(
+                        self._safe_update_visual_context(jpegs)
+                    )
             await self._send_json(
                 {
                     "type": "keyframe",
@@ -408,6 +443,14 @@ class SessionOrchestrator:
         keyframe = self.visual_buffer.process_frame(frame_data, epoch=epoch, is_rgb=is_rgb)
         face_ev = self.face_extractor.process_frame(frame_data, epoch=epoch, is_rgb=is_rgb)
         return keyframe, face_ev
+
+    async def _safe_update_visual_context(self, keyframes_jpeg: list[bytes]) -> None:
+        try:
+            await self.engine.update_visual_context(keyframes_jpeg)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Background visual context update skipped: %s", exc)
 
     async def handle_text_turn(self, text: str) -> int:
         """Start an inference turn from an explicit text prompt (useful for HUD/tests)."""
@@ -574,7 +617,7 @@ class SessionOrchestrator:
             sample_rate=self.config.audio.input_sample_rate,
         )
 
-        self._inference_task = asyncio.create_task(
+        self._inference_task = self._spawn_task(
             self._run_inference(request, vad_ms=vad_ms, eou_ms=eou_ms)
         )
         return epoch
@@ -652,6 +695,11 @@ class SessionOrchestrator:
         except asyncio.CancelledError:
             await self.engine.cancel(epoch)
             raise
+        except Exception as exc:
+            if self._closed or not self.epoch_counter.is_valid(epoch):
+                logger.debug("Inference turn %d aborted cleanly: %s", epoch, exc)
+            else:
+                logger.warning("Inference turn %d error: %s", epoch, exc)
         finally:
             if self.epoch_counter.is_valid(epoch):
                 self.barge_in.set_agent_speaking(False)
@@ -670,19 +718,24 @@ class SessionOrchestrator:
                 await task
             except asyncio.CancelledError:
                 pass
+            except (ConnectionError, OSError) as exc:
+                logger.debug("Active inference socket closed on cancel: %s", exc)
             except Exception as exc:
-                logger.warning("Active inference task exited with error on cancel: %s", exc)
+                logger.debug("Active inference task ended on cancel: %s", exc)
         self._inference_task = None
 
     async def close(self) -> None:
         self._closed = True
         self._video_event.set()
-        if self._video_worker_task is not None and not self._video_worker_task.done():
-            self._video_worker_task.cancel()
-            try:
-                await self._video_worker_task
-            except asyncio.CancelledError:
-                pass
+        for bg in (self._video_worker_task, self._vision_caption_task):
+            if bg is not None and not bg.done():
+                bg.cancel()
+                try:
+                    await bg
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
         await self._cancel_active_inference()
         await self.barge_in.close()
         await self.engine.close()

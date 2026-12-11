@@ -20,7 +20,7 @@
 param(
     [ValidateSet("auto", "vulkan", "cuda")]
     [string]$Backend = "auto",
-    [string]$Device = "Vulkan1",
+    [string]$Device = "auto",
     [string]$HostAddr = "127.0.0.1",
     [int]$Port = 8081,
     [int]$CtxSize = 8192,
@@ -65,6 +65,22 @@ $MmprojF16 = Join-Path $LfmDir "mmproj-LFM3-Omni-2B-F16.gguf"
 $MmprojQuant = Join-Path $LfmDir "mmproj-LFM3-Omni-2B-$Quant.gguf"
 $MmprojFile = if (Test-Path $MmprojF16) { $MmprojF16 } elseif (Test-Path $MmprojQuant) { $MmprojQuant } else { $null }
 
+$ResolvedDevice = $Device
+if ($UseVulkan -and ($Device -eq "auto" -or -not $Device)) {
+    $ResolvedDevice = "Vulkan0"
+    try {
+        $devLines = & $LlamaServer --list-devices 2>&1
+        foreach ($line in $devLines) {
+            if ($line -match '^\s*(Vulkan\d+):.*(NVIDIA|GeForce|RTX)') {
+                $ResolvedDevice = $Matches[1]
+                break
+            }
+        }
+    } catch {
+        $ResolvedDevice = "Vulkan0"
+    }
+}
+
 $Args = @(
     "--host", $HostAddr,
     "--port", "$Port",
@@ -76,12 +92,12 @@ $Args = @(
     "--parallel", "2"
 )
 
-if ($UseVulkan -and $Device) {
-    $Args = @("--device", $Device) + $Args
+if ($UseVulkan -and $ResolvedDevice) {
+    $Args = @("--device", $ResolvedDevice) + $Args
 }
 
 if ((Test-Path $ModelFile) -and $MmprojFile) {
-    Write-Host "[LFM3] Backend    : $(if ($UseVulkan) { "Vulkan ($Device)" } else { 'CUDA' })"
+    Write-Host "[LFM3] Backend    : $(if ($UseVulkan) { "Vulkan ($ResolvedDevice)" } else { 'CUDA' })"
     Write-Host "[LFM3] Local GGUF : $ModelFile"
     Write-Host "[LFM3] Projector  : $MmprojFile"
     $Args = @("-m", $ModelFile, "--mmproj", $MmprojFile) + $Args

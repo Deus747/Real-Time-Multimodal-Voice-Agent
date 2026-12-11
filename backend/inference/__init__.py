@@ -73,8 +73,12 @@ def create_engine(profile_name: str | None = None, config: AppConfig | None = No
 
     if engine_type == "cloud_api":
         return CloudAPIEngine(
-            base_url=str(prof.get("base_url", "https://api.deepseek.com/v1")),
-            model=str(prof.get("model", "deepseek-chat")),
+            base_url=CloudAPIEngine._resolve_setting("CLOUD_API_BASE_URL")
+            or str(prof.get("base_url", "https://api.deepseek.com/v1")),
+            model=CloudAPIEngine._resolve_setting("CLOUD_API_MODEL")
+            or str(prof.get("model", "deepseek-flash")),
+            reasoning_effort=CloudAPIEngine._resolve_setting("CLOUD_API_REASONING_EFFORT")
+            or str(prof.get("reasoning_effort", "low")),
             api_key_env=str(prof.get("api_key_env", "DEEPSEEK_API_KEY")),
             vision_enabled=bool(prof.get("vision_enabled", False)),
             max_tokens=int(prof.get("max_tokens", 96)),

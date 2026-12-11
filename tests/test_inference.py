@@ -83,7 +83,8 @@ async def test_protocol_compliance_across_all_four_engines() -> None:
     cloud = create_engine("cloud_api", cfg)
     assert isinstance(cloud, CloudAPIEngine)
     assert cloud.base_url == "https://api.deepseek.com/v1"
-    assert cloud.model == "deepseek-chat"
+    assert cloud.model == "deepseek-flash"
+    assert cloud.reasoning_effort == "low"
     assert cloud.vision_enabled is False
     assert cloud.tts_backend == "piper"
     await cloud.close()
@@ -669,6 +670,228 @@ async def test_cloud_api_engine_mock_deepseek_sse_and_instant_cancel() -> None:
         teardown_ms = (time.perf_counter() - t_cancel) * 1000.0
         assert len(got2) >= 1
         assert teardown_ms < 25.0
+        await engine.close()
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_lfm3_speculative_vision_guards_and_no_unretrieved_exceptions() -> None:
+    """Offline ConnectTimeout, cooldown, single-flight, and active-turn guards never leak task exceptions."""
+    loop = asyncio.get_running_loop()
+    orig_handler = loop.get_exception_handler()
+    loop_errors: list[dict] = []
+    loop.set_exception_handler(lambda lp, ctx: loop_errors.append(ctx))
+
+    vision_calls = 0
+
+    async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal vision_calls
+        vision_calls += 1
+        raw_req = await reader.readuntil(b"\r\n\r\n")
+        content_len = 0
+        for line in raw_req.decode("utf-8", errors="ignore").splitlines():
+            if line.lower().startswith("content-length:"):
+                content_len = int(line.split(":", 1)[1].strip())
+        if content_len:
+            await reader.readexactly(content_len)
+        body = json.dumps({"choices": [{"message": {"content": "A smiling speaker at a desk."}}]}).encode("utf-8")
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+            + body
+        )
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(handle_http, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        # 1. Closed port / offline server must not throw or leave unretrieved task exceptions
+        offline = LFM3OmniEngine(endpoint="http://127.0.0.1:1", tts_backend="formant", prefer_realtime_ws=False)
+        t = offline.trigger_speculative_visual_update([b"\xff\xd8\xff\xe0kf1"], "[User: looking]")
+        if t is not None:
+            await t
+        assert await offline.update_visual_context([b"\xff\xd8\xff\xe0kf2"], "[User: looking]") == ""
+        await offline.close()
+
+        # 2. Active-turn skip, single-flight, and cooldown
+        engine = LFM3OmniEngine(endpoint=f"http://127.0.0.1:{port}", tts_backend="formant", prefer_realtime_ws=False)
+        engine._generating = True
+        assert engine.trigger_speculative_visual_update([b"\xff\xd8\xff\xe0a"]) is None
+        engine._generating = False
+
+        scene1 = await engine.update_visual_context([b"\xff\xd8\xff\xe0a"], "[User: looking]")
+        assert "speaker" in scene1.lower()
+        assert vision_calls == 1
+
+        # Second call within cooldown with different frame skips network call and reuses cached scene
+        scene2 = await engine.update_visual_context([b"\xff\xd8\xff\xe0b"], "[User: looking]")
+        assert scene2 == scene1
+        assert vision_calls == 1
+        await engine.close()
+        await asyncio.sleep(0.05)
+        assert not loop_errors, f"Unexpected loop exceptions: {loop_errors}"
+    finally:
+        loop.set_exception_handler(orig_handler)
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_lfm3_sse_cancel_and_post_cancel_recovery() -> None:
+    """Mid-stream abort/ConnectionReset on SSE never raises on cancel and recovers cleanly."""
+    loop = asyncio.get_running_loop()
+    orig_handler = loop.get_exception_handler()
+    loop_errors: list[dict] = []
+    loop.set_exception_handler(lambda lp, ctx: loop_errors.append(ctx))
+
+    turn_num = 0
+
+    async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal turn_num
+        turn_num += 1
+        raw_req = await reader.readuntil(b"\r\n\r\n")
+        content_len = 0
+        for line in raw_req.decode("utf-8", errors="ignore").splitlines():
+            if line.lower().startswith("content-length:"):
+                content_len = int(line.split(":", 1)[1].strip())
+        if content_len:
+            await reader.readexactly(content_len)
+
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+            b"Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        )
+        await writer.drain()
+        first = {"choices": [{"delta": {"content": "Hello, I can help you today. "}}]}
+        writer.write(f"data: {json.dumps(first)}\n\n".encode("utf-8"))
+        await writer.drain()
+        if turn_num == 1:
+            await asyncio.sleep(1.5)
+        else:
+            writer.write(b"data: [DONE]\n\n")
+            await writer.drain()
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+    server = await asyncio.start_server(handle_http, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        engine = LFM3OmniEngine(
+            endpoint=f"http://127.0.0.1:{port}",
+            tts_backend="formant",
+            prefer_realtime_ws=False,
+        )
+        first_chunk_ev = asyncio.Event()
+        req1 = InferenceRequest(epoch=91, user_transcript="Explain microservices.", keyframes_jpeg=[b"\xff\xd8\xff\xe0f"])
+
+        async def _consume1() -> None:
+            async for ch in engine.stream_response(req1):
+                if ch.pcm24k_bytes:
+                    first_chunk_ev.set()
+
+        task1 = asyncio.create_task(_consume1())
+        await asyncio.wait_for(first_chunk_ev.wait(), timeout=5.0)
+        await engine.cancel(91)
+        task1.cancel()
+        try:
+            await task1
+        except asyncio.CancelledError:
+            pass
+
+        # Turn 2 immediately after barge-in must succeed cleanly
+        req2 = InferenceRequest(epoch=92, user_transcript="Say hi.", keyframes_jpeg=[b"\xff\xd8\xff\xe0f2"])
+        chunks2 = [c async for c in engine.stream_response(req2)]
+        assert any(c.pcm24k_bytes for c in chunks2)
+        assert chunks2[-1].is_final is True
+        await engine.close()
+        await asyncio.sleep(0.05)
+        assert not loop_errors, f"Unexpected loop exceptions: {loop_errors}"
+    finally:
+        loop.set_exception_handler(orig_handler)
+        server.close()
+        await server.wait_closed()
+
+
+def test_cloud_api_engine_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CloudAPIEngine honors CLOUD_API_BASE_URL, CLOUD_API_MODEL, and CLOUD_API_REASONING_EFFORT."""
+    monkeypatch.setenv("CLOUD_API_BASE_URL", "https://example.invalid/v2/")
+    monkeypatch.setenv("CLOUD_API_MODEL", "deepseek-v4-pro")
+    monkeypatch.setenv("CLOUD_API_REASONING_EFFORT", "high")
+    engine = CloudAPIEngine()
+    assert engine.base_url == "https://example.invalid/v2"
+    assert engine.model == "deepseek-v4-pro"
+    assert engine.reasoning_effort == "high"
+
+    cfg = load_config()
+    assert cfg.profiles["cloud_api"]["model"] == "deepseek-flash"
+    assert cfg.profiles["cloud_api"]["reasoning_effort"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_cloud_api_deepseek_v4_1_reasoning_effort_payloads() -> None:
+    """DeepSeek V4.1 sends thinking+reasoning_effort without temperature when enabled, and temperature when disabled."""
+    captured_bodies: list[dict] = []
+
+    async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        raw_req = await reader.readuntil(b"\r\n\r\n")
+        content_len = 0
+        for line in raw_req.decode("utf-8", errors="ignore").splitlines():
+            if line.lower().startswith("content-length:"):
+                content_len = int(line.split(":", 1)[1].strip())
+        body_bytes = await reader.readexactly(content_len) if content_len else b"{}"
+        captured_bodies.append(json.loads(body_bytes.decode("utf-8")))
+
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+            b"Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        )
+        await writer.drain()
+        for payload in (
+            {"choices": [{"delta": {"reasoning_content": "private reasoning tokens"}}]},
+            {"choices": [{"delta": {"content": "Clean spoken answer."}}]},
+        ):
+            writer.write(f"data: {json.dumps(payload)}\n\n".encode("utf-8"))
+            await writer.drain()
+        writer.write(b"data: [DONE]\n\n")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(handle_http, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        engine = CloudAPIEngine(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            model="deepseek-flash",
+            reasoning_effort="low",
+            api_key="sk-test-v41",
+            tts_backend="formant",
+            temperature=0.4,
+        )
+        chunks1 = [c async for c in engine.stream_response(InferenceRequest(epoch=101, user_transcript="Hi."))]
+        spoken1 = "".join(c.text_delta for c in chunks1)
+        assert "Clean spoken answer." in spoken1
+        assert "private reasoning" not in spoken1
+
+        cfg_none = engine.configure(reasoning_effort="none")
+        assert cfg_none["reasoning_effort"] == "none"
+        chunks2 = [c async for c in engine.stream_response(InferenceRequest(epoch=102, user_transcript="Hi again."))]
+        assert any(c.pcm24k_bytes for c in chunks2)
+
+        assert len(captured_bodies) == 2
+        low_body, none_body = captured_bodies
+        assert low_body["model"] == "deepseek-flash"
+        assert low_body["thinking"] == {"type": "enabled"}
+        assert low_body["reasoning_effort"] == "low"
+        assert "temperature" not in low_body
+
+        assert none_body["thinking"] == {"type": "disabled"}
+        assert "reasoning_effort" not in none_body
+        assert none_body["temperature"] == 0.4
         await engine.close()
     finally:
         server.close()

@@ -34,8 +34,18 @@ app_state: dict[str, Any] = {
     "sessions": set(),
     "cloud_config": {
         "api_key": os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("CLOUD_API_KEY") or "",
-        "base_url": str(_initial_cloud_prof.get("base_url", "https://api.deepseek.com/v1")),
-        "model": str(_initial_cloud_prof.get("model", "deepseek-chat")),
+        "base_url": str(
+            os.environ.get("CLOUD_API_BASE_URL")
+            or _initial_cloud_prof.get("base_url", "https://api.deepseek.com/v1")
+        ),
+        "model": str(
+            os.environ.get("CLOUD_API_MODEL")
+            or _initial_cloud_prof.get("model", "deepseek-flash")
+        ),
+        "reasoning_effort": str(
+            os.environ.get("CLOUD_API_REASONING_EFFORT")
+            or _initial_cloud_prof.get("reasoning_effort", "low")
+        ),
         "vision_enabled": bool(_initial_cloud_prof.get("vision_enabled", False)),
     },
 }
@@ -49,6 +59,7 @@ class CloudConfigRequest(BaseModel):
     api_key: str | None = None
     base_url: str | None = None
     model: str | None = None
+    reasoning_effort: str | None = None
     vision_enabled: bool | None = None
     activate: bool = True
 
@@ -64,7 +75,8 @@ def _masked_cloud_status() -> dict[str, Any]:
     return {
         "api_key_set": bool(str(cloud.get("api_key", "")).strip()),
         "base_url": str(cloud.get("base_url", "https://api.deepseek.com/v1")),
-        "model": str(cloud.get("model", "deepseek-chat")),
+        "model": str(cloud.get("model", "deepseek-flash")),
+        "reasoning_effort": str(cloud.get("reasoning_effort", "low")),
         "vision_enabled": bool(cloud.get("vision_enabled", False)),
     }
 
@@ -73,12 +85,18 @@ def _apply_cloud_to_engine(engine: Any) -> None:
     cloud = app_state["cloud_config"]
     if hasattr(engine, "configure"):
         try:
-            engine.configure(
-                api_key=cloud.get("api_key"),
-                base_url=cloud.get("base_url"),
-                model=cloud.get("model"),
-                vision_enabled=cloud.get("vision_enabled"),
-            )
+            kwargs = {
+                "api_key": cloud.get("api_key"),
+                "base_url": cloud.get("base_url"),
+                "model": cloud.get("model"),
+                "vision_enabled": cloud.get("vision_enabled"),
+                "reasoning_effort": cloud.get("reasoning_effort"),
+            }
+            try:
+                engine.configure(**kwargs)
+            except TypeError:
+                kwargs.pop("reasoning_effort", None)
+                engine.configure(**kwargs)
         except Exception as exc:
             logger.warning("Cloud engine configure failed: %s", exc)
 
@@ -86,19 +104,44 @@ def _apply_cloud_to_engine(engine: Any) -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     ensure_local_model_env()
-    yield
-    for pc in list(app_state["peer_connections"]):
-        try:
-            await asyncio.wait_for(pc.close(), timeout=5.0)
-        except Exception:
-            pass
-    app_state["peer_connections"].clear()
-    for sess in list(app_state["sessions"]):
-        try:
-            await sess.close()
-        except Exception:
-            pass
-    app_state["sessions"].clear()
+    loop = asyncio.get_running_loop()
+    prev_handler = loop.get_exception_handler()
+
+    def _proactor_exception_handler(
+        ev_loop: asyncio.AbstractEventLoop,
+        context: dict[str, Any],
+    ) -> None:
+        exc = context.get("exception")
+        msg = str(context.get("message", ""))
+        if isinstance(exc, ConnectionResetError) or (
+            isinstance(exc, OSError) and getattr(exc, "winerror", None) == 10054
+        ):
+            if "_ProactorBasePipeTransport" in msg or "connection_lost" in msg or not msg:
+                return
+            return
+        if prev_handler is not None:
+            prev_handler(ev_loop, context)
+        else:
+            ev_loop.default_exception_handler(context)
+
+    loop.set_exception_handler(_proactor_exception_handler)
+    try:
+        yield
+    finally:
+        if prev_handler is not None:
+            loop.set_exception_handler(prev_handler)
+        for pc in list(app_state["peer_connections"]):
+            try:
+                await asyncio.wait_for(pc.close(), timeout=5.0)
+            except Exception:
+                pass
+        app_state["peer_connections"].clear()
+        for sess in list(app_state["sessions"]):
+            try:
+                await sess.close()
+            except Exception:
+                pass
+        app_state["sessions"].clear()
 
 
 app = FastAPI(
@@ -172,12 +215,21 @@ async def api_configure_cloud(body: CloudConfigRequest) -> dict[str, Any]:
         cloud["base_url"] = body.base_url.strip().rstrip("/")
     if body.model is not None and body.model.strip():
         cloud["model"] = body.model.strip()
+    if body.reasoning_effort is not None and body.reasoning_effort.strip():
+        effort = body.reasoning_effort.strip().lower()
+        if effort not in ("none", "minimal", "low", "high"):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid reasoning_effort. Must be one of: none, minimal, low, high",
+            )
+        cloud["reasoning_effort"] = effort
     if body.vision_enabled is not None:
         cloud["vision_enabled"] = bool(body.vision_enabled)
 
     cloud_prof = config.profiles.setdefault("cloud_api", {"engine": "cloud_api"})
     cloud_prof["base_url"] = cloud["base_url"]
     cloud_prof["model"] = cloud["model"]
+    cloud_prof["reasoning_effort"] = cloud["reasoning_effort"]
     cloud_prof["vision_enabled"] = cloud["vision_enabled"]
 
     if body.activate:
@@ -232,7 +284,16 @@ async def webrtc_offer(offer: WebRTCOfferRequest) -> JSONResponse:
     def _spawn(coro: Any) -> asyncio.Task[Any]:
         t = asyncio.create_task(coro)
         bg_tasks.add(t)
-        t.add_done_callback(bg_tasks.discard)
+
+        def _done(task: asyncio.Task[Any]) -> None:
+            bg_tasks.discard(task)
+            if not task.cancelled():
+                try:
+                    task.exception()
+                except asyncio.CancelledError:
+                    pass
+
+        t.add_done_callback(_done)
         return t
 
     async def _cleanup_pc() -> None:
@@ -343,14 +404,27 @@ async def websocket_stream(
     config = app_state["config"]
     selected_profile = profile if (profile and profile in config.profiles) else config.active_profile
     send_lock = asyncio.Lock()
+    ws_closed = False
 
     async def send_json(payload: dict[str, Any]) -> None:
-        async with send_lock:
-            await websocket.send_text(json.dumps(payload))
+        if ws_closed:
+            return
+        try:
+            async with send_lock:
+                if not ws_closed:
+                    await websocket.send_text(json.dumps(payload))
+        except (WebSocketDisconnect, ConnectionResetError, RuntimeError):
+            pass
 
     async def send_binary(payload: bytes) -> None:
-        async with send_lock:
-            await websocket.send_bytes(payload)
+        if ws_closed:
+            return
+        try:
+            async with send_lock:
+                if not ws_closed:
+                    await websocket.send_bytes(payload)
+        except (WebSocketDisconnect, ConnectionResetError, RuntimeError):
+            pass
 
     session = SessionOrchestrator(
         config=config,
@@ -379,6 +453,7 @@ async def websocket_stream(
     except WebSocketDisconnect:
         pass
     finally:
+        ws_closed = True
         app_state["sessions"].discard(session)
         await session.close()
 

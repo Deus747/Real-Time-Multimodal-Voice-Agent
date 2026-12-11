@@ -45,6 +45,12 @@ def _read_dotenv_value(var_name: str) -> str:
     return ""
 
 
+DEFAULT_CLOUD_BASE_URL = "https://api.deepseek.com/v1"
+DEFAULT_CLOUD_MODEL = "deepseek-flash"
+DEFAULT_REASONING_EFFORT = "low"
+VALID_REASONING_EFFORTS = ("none", "minimal", "low", "high")
+
+
 class CloudAPIEngine(InferenceEngine):
     """Streaming OpenAI-compatible Cloud LLM/VLM client (DeepSeek V4.1) + fast local Piper TTS."""
 
@@ -53,8 +59,9 @@ class CloudAPIEngine(InferenceEngine):
     def __init__(
         self,
         *,
-        base_url: str = "https://api.deepseek.com/v1",
-        model: str = "deepseek-chat",
+        base_url: str | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
         api_key_env: str = "DEEPSEEK_API_KEY",
         api_key: str | None = None,
         vision_enabled: bool = False,
@@ -67,8 +74,24 @@ class CloudAPIEngine(InferenceEngine):
         request_timeout_s: float = 30.0,
     ) -> None:
         super().__init__()
-        self.base_url = base_url.rstrip("/")
-        self.model = model
+        resolved_base = (
+            base_url
+            if base_url is not None
+            else (self._resolve_setting("CLOUD_API_BASE_URL") or DEFAULT_CLOUD_BASE_URL)
+        )
+        resolved_model = (
+            model
+            if model is not None
+            else (self._resolve_setting("CLOUD_API_MODEL") or DEFAULT_CLOUD_MODEL)
+        )
+        resolved_effort = (
+            reasoning_effort
+            if reasoning_effort is not None
+            else (self._resolve_setting("CLOUD_API_REASONING_EFFORT") or DEFAULT_REASONING_EFFORT)
+        )
+        self.base_url = str(resolved_base).strip().rstrip("/")
+        self.model = str(resolved_model).strip()
+        self.reasoning_effort = self._normalize_reasoning_effort(resolved_effort)
         self.api_key_env = api_key_env
         self._runtime_api_key: str = (api_key or "").strip()
         self.vision_enabled = bool(vision_enabled)
@@ -83,18 +106,31 @@ class CloudAPIEngine(InferenceEngine):
         self._http: httpx.AsyncClient | None = None
         self._warmed_up: bool = False
 
+    @staticmethod
+    def _normalize_reasoning_effort(value: str | None) -> str:
+        norm = str(value or DEFAULT_REASONING_EFFORT).strip().lower()
+        if norm not in VALID_REASONING_EFFORTS:
+            raise ValueError(
+                f"Invalid reasoning_effort {value!r}; expected one of {VALID_REASONING_EFFORTS}."
+            )
+        return norm
+
+    @staticmethod
+    def _resolve_setting(var_name: str) -> str:
+        if not var_name:
+            return ""
+        val = os.environ.get(var_name, "").strip()
+        if val:
+            return val
+        return _read_dotenv_value(var_name)
+
     def _resolve_api_key(self) -> str:
         if self._runtime_api_key:
             return self._runtime_api_key
         for env_key in (self.api_key_env, "DEEPSEEK_API_KEY", "CLOUD_API_KEY"):
-            if not env_key:
-                continue
-            val = os.environ.get(env_key, "").strip()
-            if val:
-                return val
-            dotenv_val = _read_dotenv_value(env_key)
-            if dotenv_val:
-                return dotenv_val
+            resolved = self._resolve_setting(env_key)
+            if resolved:
+                return resolved
         return ""
 
     @property
@@ -107,6 +143,7 @@ class CloudAPIEngine(InferenceEngine):
         api_key: str | None = None,
         base_url: str | None = None,
         model: str | None = None,
+        reasoning_effort: str | None = None,
         vision_enabled: bool | None = None,
     ) -> dict[str, Any]:
         """Update cloud API credentials/endpoint at runtime without server restart."""
@@ -121,6 +158,8 @@ class CloudAPIEngine(InferenceEngine):
                     self._http = None
         if model is not None and model.strip():
             self.model = model.strip()
+        if reasoning_effort is not None and reasoning_effort.strip():
+            self.reasoning_effort = self._normalize_reasoning_effort(reasoning_effort)
         if vision_enabled is not None:
             self.vision_enabled = bool(vision_enabled)
 
@@ -128,6 +167,7 @@ class CloudAPIEngine(InferenceEngine):
             "api_key_set": self.api_key_set,
             "base_url": self.base_url,
             "model": self.model,
+            "reasoning_effort": self.reasoning_effort,
             "vision_enabled": self.vision_enabled,
         }
 
@@ -184,9 +224,14 @@ class CloudAPIEngine(InferenceEngine):
             "model": self.model,
             "messages": messages,
             "stream": True,
-            "temperature": self.temperature,
             "max_tokens": int(request.metadata.get("max_tokens", self.max_tokens)),
         }
+        if self.reasoning_effort == "none":
+            body["thinking"] = {"type": "disabled"}
+            body["temperature"] = self.temperature
+        else:
+            body["reasoning_effort"] = self.reasoning_effort
+            body["thinking"] = {"type": "enabled"}
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -237,7 +282,8 @@ class CloudAPIEngine(InferenceEngine):
             except asyncio.CancelledError:
                 raise
             except BaseException as exc:
-                await audio_queue.put(exc)
+                if not cancel_event.is_set():
+                    await audio_queue.put(exc)
             finally:
                 await clause_queue.put(None)
 
@@ -275,21 +321,33 @@ class CloudAPIEngine(InferenceEngine):
             except asyncio.CancelledError:
                 raise
             except BaseException as exc:
-                await audio_queue.put(exc)
+                if not cancel_event.is_set():
+                    await audio_queue.put(exc)
             finally:
                 await audio_queue.put(None)
 
+        def _swallow(t: asyncio.Task[Any]) -> None:
+            if not t.cancelled():
+                try:
+                    t.exception()
+                except Exception:
+                    pass
+
         llm_task = asyncio.create_task(_llm_producer())
         tts_task = asyncio.create_task(_tts_consumer())
+        llm_task.add_done_callback(_swallow)
+        tts_task.add_done_callback(_swallow)
         self._register_abort(request.epoch, llm_task.cancel)
         self._register_abort(request.epoch, tts_task.cancel)
         cancel_task = asyncio.create_task(cancel_event.wait())
+        cancel_task.add_done_callback(_swallow)
         get_task: asyncio.Task[Any] | None = None
 
         try:
             while not cancel_event.is_set():
                 if get_task is None:
                     get_task = asyncio.create_task(audio_queue.get())
+                    get_task.add_done_callback(_swallow)
                 done, _ = await asyncio.wait(
                     {get_task, cancel_task},
                     return_when=asyncio.FIRST_COMPLETED,
@@ -301,12 +359,18 @@ class CloudAPIEngine(InferenceEngine):
                 if item is None:
                     return
                 if isinstance(item, BaseException):
+                    if cancel_event.is_set():
+                        return
                     raise item
                 yield item
         except asyncio.CancelledError:
             llm_task.cancel()
             tts_task.cancel()
             await self.cancel(request.epoch)
+            raise
+        except Exception:
+            if self.is_epoch_cancelled(request.epoch):
+                return
             raise
         finally:
             if get_task is not None and not get_task.done():
@@ -324,6 +388,7 @@ class CloudAPIEngine(InferenceEngine):
             "api_key_set": self.api_key_set,
             "base_url": self.base_url,
             "model": self.model,
+            "reasoning_effort": self.reasoning_effort,
             "vision_enabled": self.vision_enabled,
             "max_tokens": self.max_tokens,
             "tts_backend": self.tts_backend,

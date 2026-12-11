@@ -6,6 +6,8 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,8 @@ from typing import Any
 import httpx
 import numpy as np
 import websockets
+
+logger = logging.getLogger(__name__)
 
 from backend.config import resolve_repo_path
 from backend.inference.base import (
@@ -51,7 +55,7 @@ class LFM3OmniEngine(InferenceEngine):
         self,
         *,
         endpoint: str = "http://127.0.0.1:8081",
-        ws_endpoint: str = "ws://127.0.0.1:8081/v1/realtime",
+        ws_endpoint: str | None = None,
         model_name: str = "LFM3-Omni-2B",
         model_path: str = "models/lfm3/LFM3-Omni-2B-Q8_0.gguf",
         mmproj_path: str = "models/lfm3/mmproj-LFM3-Omni-2B-F16.gguf",
@@ -69,7 +73,14 @@ class LFM3OmniEngine(InferenceEngine):
     ) -> None:
         super().__init__()
         self.endpoint = endpoint.rstrip("/")
-        self.ws_endpoint = ws_endpoint
+        if ws_endpoint:
+            self.ws_endpoint = ws_endpoint
+        elif self.endpoint.startswith("https://"):
+            self.ws_endpoint = "wss://" + self.endpoint[len("https://") :] + "/v1/realtime"
+        elif self.endpoint.startswith("http://"):
+            self.ws_endpoint = "ws://" + self.endpoint[len("http://") :] + "/v1/realtime"
+        else:
+            self.ws_endpoint = "ws://127.0.0.1:8081/v1/realtime"
         self.model_name = model_name
         self.model_path: Path = resolve_repo_path(model_path)
         self.mmproj_path: Path = resolve_repo_path(mmproj_path)
@@ -92,19 +103,34 @@ class LFM3OmniEngine(InferenceEngine):
         # Persistent warm /v1/realtime WebSocket state
         self._ws: Any = None
         self._ws_lock = asyncio.Lock()
+        self._ws_supported: bool = True
 
-        # Async Speculative Visual State Cache
+        # Async Speculative Visual State Cache (single-flight + cooldown + active-turn guard)
         self._latest_visual_digest: str = ""
         self._latest_visual_scene: str = ""
         self._vision_task: asyncio.Task[str] | None = None
+        self._vision_lock = asyncio.Lock()
+        self._last_vision_t: float = 0.0
+        self._vision_cooldown_s: float = 3.0
+        self._generating: bool = False
 
     def _get_http(self) -> httpx.AsyncClient:
         if self._http is None or self._http.is_closed:
             self._http = httpx.AsyncClient(
                 base_url=self.endpoint,
-                timeout=httpx.Timeout(connect=3.0, read=self.request_timeout_s, write=10.0, pool=5.0),
+                timeout=httpx.Timeout(connect=5.0, read=20.0, write=10.0, pool=5.0),
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=15.0),
             )
         return self._http
+
+    async def _reset_http(self) -> None:
+        client = self._http
+        self._http = None
+        if client is not None and not client.is_closed:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
 
     @staticmethod
     def _hash_keyframes(keyframes: list[bytes]) -> str:
@@ -118,6 +144,8 @@ class LFM3OmniEngine(InferenceEngine):
 
     async def _ensure_realtime_ws(self) -> Any:
         """Return an open, session-configured /v1/realtime WebSocket."""
+        if not self._ws_supported:
+            raise RuntimeError("Realtime WebSocket endpoint unavailable on server")
         if self._ws is not None:
             state = getattr(self._ws, "state", None)
             is_open = (
@@ -128,7 +156,12 @@ class LFM3OmniEngine(InferenceEngine):
                 return self._ws
             self._ws = None
 
-        ws = await websockets.connect(self.ws_endpoint, open_timeout=2.5, close_timeout=0.05)
+        try:
+            ws = await websockets.connect(self.ws_endpoint, open_timeout=2.0, close_timeout=0.05)
+        except Exception as exc:
+            if type(exc).__name__ in ("InvalidStatus", "InvalidStatusCode", "InvalidHandshake"):
+                self._ws_supported = False
+            raise
         await ws.send(
             json.dumps(
                 {
@@ -203,73 +236,105 @@ class LFM3OmniEngine(InferenceEngine):
             except Exception:
                 self._ws = None
 
+    @staticmethod
+    def _swallow_task_exception(task: asyncio.Task[Any]) -> None:
+        if task.cancelled():
+            return
+        try:
+            exc = task.exception()
+            if exc is not None:
+                logger.debug("Background visual caption task failed safely: %s", exc)
+        except Exception:
+            pass
+
     async def update_visual_context(
         self,
         keyframes_jpeg: list[bytes],
         face_state_summary: str = "",
     ) -> str:
-        """Speculatively caption Phase 2 keyframes in the background before turn-end."""
-        if not keyframes_jpeg:
+        """Speculatively caption Phase 2 keyframes in the background (never raises)."""
+        if not keyframes_jpeg or self._generating:
             return self._latest_visual_scene
+
         digest = self._hash_keyframes(keyframes_jpeg)
         if digest == self._latest_visual_digest and self._latest_visual_scene:
             return self._latest_visual_scene
 
-        if self._vision_task is not None and not self._vision_task.done():
-            if digest == self._latest_visual_digest:
-                return await self._vision_task
-            self._vision_task.cancel()
+        now = time.monotonic()
+        if (now - self._last_vision_t) < self._vision_cooldown_s and self._latest_visual_scene:
+            return self._latest_visual_scene
 
-        self._latest_visual_digest = digest
+        if self._vision_lock.locked():
+            return self._latest_visual_scene
 
-        async def _caption() -> str:
-            req = InferenceRequest(
-                epoch=0,
-                user_transcript="Describe the scene, colors, and objects in one brief phrase (<15 words).",
-                keyframes_jpeg=keyframes_jpeg[-1:],
-                face_state_summary=face_state_summary,
-                system_prompt="You are a concise visual indexer.",
-                metadata={"max_tokens": 32},
-            )
-            messages = build_multimodal_messages(req, include_images=True)
-            client = self._get_http()
-            resp = await client.post(
-                "/v1/chat/completions",
-                json={
-                    "model": self.model_name,
-                    "messages": messages,
-                    "stream": False,
-                    "temperature": 0.0,
-                    "max_tokens": 32,
-                    "reasoning": False,
-                    "chat_template_kwargs": {"enable_thinking": False},
-                },
-            )
-            resp.raise_for_status()
-            choices = resp.json().get("choices") or []
-            raw_scene = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
-            scene = strip_thinking_tags(raw_scene)
-            if scene:
-                self._latest_visual_scene = scene
-            return scene
+        async with self._vision_lock:
+            if self._generating:
+                return self._latest_visual_scene
+            now = time.monotonic()
+            if (now - self._last_vision_t) < self._vision_cooldown_s and self._latest_visual_scene:
+                return self._latest_visual_scene
 
-        self._vision_task = asyncio.create_task(_caption())
-        return await self._vision_task
+            self._latest_visual_digest = digest
+            self._last_vision_t = now
+            try:
+                req = InferenceRequest(
+                    epoch=0,
+                    user_transcript="Describe the scene, colors, and objects in one brief phrase (<15 words).",
+                    keyframes_jpeg=keyframes_jpeg[-1:],
+                    face_state_summary=face_state_summary,
+                    system_prompt="You are a concise visual indexer.",
+                    metadata={"max_tokens": 32},
+                )
+                messages = build_multimodal_messages(req, include_images=True)
+                client = self._get_http()
+                resp = await client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": self.model_name,
+                        "messages": messages,
+                        "stream": False,
+                        "temperature": 0.0,
+                        "max_tokens": 32,
+                        "reasoning": False,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                    timeout=httpx.Timeout(connect=5.0, read=20.0, write=10.0, pool=5.0),
+                )
+                resp.raise_for_status()
+                choices = resp.json().get("choices") or []
+                raw_scene = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+                scene = strip_thinking_tags(raw_scene)
+                if scene:
+                    self._latest_visual_scene = scene
+                    self._server_reachable = True
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Background visual context update skipped: %s", exc)
+            return self._latest_visual_scene
 
     def trigger_speculative_visual_update(
         self,
         keyframes_jpeg: list[bytes],
         face_state_summary: str = "",
     ) -> asyncio.Task[str] | None:
-        """Fire-and-forget speculative visual captioning during user speech."""
-        if not keyframes_jpeg:
+        """Fire-and-forget speculative visual captioning with single-flight, cooldown, and exception guard."""
+        if not keyframes_jpeg or self._generating or self._vision_lock.locked():
+            return None
+        if (time.monotonic() - self._last_vision_t) < self._vision_cooldown_s and self._latest_visual_scene:
             return None
         digest = self._hash_keyframes(keyframes_jpeg)
         if digest == self._latest_visual_digest and (
             self._latest_visual_scene or (self._vision_task is not None and not self._vision_task.done())
         ):
             return self._vision_task
-        return asyncio.create_task(self.update_visual_context(keyframes_jpeg, face_state_summary))
+        if self._vision_task is not None and not self._vision_task.done():
+            return self._vision_task
+
+        task = asyncio.create_task(self.update_visual_context(keyframes_jpeg, face_state_summary))
+        task.add_done_callback(self._swallow_task_exception)
+        self._vision_task = task
+        return task
 
     def _build_turn_events(self, request: InferenceRequest, visual_scene: str = "") -> list[dict[str, Any]]:
         """Build per-turn OpenAI Realtime GA messages (reusing already-configured session)."""
@@ -348,6 +413,7 @@ class LFM3OmniEngine(InferenceEngine):
             audio_remainder = b""
             chunk_bytes_40ms = int((OUTPUT_SAMPLE_RATE * 40) / 1000) * BYTES_PER_SAMPLE_INT16  # 1920 B
             cancel_task = asyncio.create_task(cancel_event.wait())
+            cancel_task.add_done_callback(self._swallow_task_exception)
             recv_task: asyncio.Task[Any] | None = None
             completed_cleanly = False
 
@@ -360,6 +426,7 @@ class LFM3OmniEngine(InferenceEngine):
                 while not cancel_event.is_set():
                     if recv_task is None:
                         recv_task = asyncio.create_task(ws.recv())
+                        recv_task.add_done_callback(self._swallow_task_exception)
                     done, _ = await asyncio.wait(
                         {recv_task, cancel_task},
                         return_when=asyncio.FIRST_COMPLETED,
@@ -367,7 +434,12 @@ class LFM3OmniEngine(InferenceEngine):
                     if cancel_event.is_set() or cancel_task in done:
                         return
 
-                    raw = recv_task.result()
+                    try:
+                        raw = recv_task.result()
+                    except (ConnectionResetError, OSError, websockets.ConnectionClosed):
+                        if cancel_event.is_set():
+                            return
+                        raise
                     recv_task = None
                     event = json.loads(raw) if isinstance(raw, (str, bytes)) else {}
                     ev_type = event.get("type", "")
@@ -485,72 +557,89 @@ class LFM3OmniEngine(InferenceEngine):
         async def _http_producer() -> None:
             saw_native_audio = False
             cursor_ms = 0.0
+            emitted_any_token = False
             try:
-                async with client.stream("POST", "/v1/chat/completions", json=body) as resp:
-                    resp.raise_for_status()
-                    self._register_abort(request.epoch, resp.aclose)
-                    async for line in resp.aiter_lines():
+                for attempt in range(2):
+                    client = self._get_http()
+                    try:
+                        async with client.stream("POST", "/v1/chat/completions", json=body) as resp:
+                            resp.raise_for_status()
+                            self._register_abort(request.epoch, resp.aclose)
+                            async for line in resp.aiter_lines():
+                                if cancel_event.is_set():
+                                    return
+                                if not line or not line.startswith("data:"):
+                                    continue
+                                payload = line[5:].strip()
+                                if payload == "[DONE]":
+                                    break
+                                data = json.loads(payload)
+                                choices = data.get("choices") or []
+                                if not choices:
+                                    continue
+                                delta = choices[0].get("delta") or {}
+                                txt = delta.get("content") or ""
+                                audio_obj = delta.get("audio") or {}
+                                b64_pcm = audio_obj.get("data") or ""
+                                if b64_pcm:
+                                    saw_native_audio = True
+                                    emitted_any_token = True
+                                    pcm = base64.b64decode(b64_pcm)
+                                    dur = pcm16_duration_ms(pcm, OUTPUT_SAMPLE_RATE)
+                                    end_ms = cursor_ms + dur
+                                    await audio_queue.put(
+                                        AudioOutputChunk(
+                                            epoch=request.epoch,
+                                            pcm24k_bytes=pcm,
+                                            text_delta=strip_thinking_tags(txt) if not self.reasoning else txt,
+                                            start_ms=round(cursor_ms, 3),
+                                            end_ms=round(end_ms, 3),
+                                            is_final=False,
+                                        )
+                                    )
+                                    cursor_ms = end_ms
+                                elif txt:
+                                    emitted_any_token = True
+                                    clean_txt = think_filter.push(txt) if not self.reasoning else txt
+                                    if clean_txt:
+                                        for clause in splitter.push(clean_txt):
+                                            await clause_queue.put(clause)
+                        break
+                    except (httpx.RemoteProtocolError, httpx.ReadError, ConnectionResetError, OSError):
                         if cancel_event.is_set():
                             return
-                        if not line or not line.startswith("data:"):
+                        await self._reset_http()
+                        if attempt == 0 and not emitted_any_token:
                             continue
-                        payload = line[5:].strip()
-                        if payload == "[DONE]":
-                            break
-                        data = json.loads(payload)
-                        choices = data.get("choices") or []
-                        if not choices:
-                            continue
-                        delta = choices[0].get("delta") or {}
-                        txt = delta.get("content") or ""
-                        audio_obj = delta.get("audio") or {}
-                        b64_pcm = audio_obj.get("data") or ""
-                        if b64_pcm:
-                            saw_native_audio = True
-                            pcm = base64.b64decode(b64_pcm)
-                            dur = pcm16_duration_ms(pcm, OUTPUT_SAMPLE_RATE)
-                            end_ms = cursor_ms + dur
-                            await audio_queue.put(
-                                AudioOutputChunk(
-                                    epoch=request.epoch,
-                                    pcm24k_bytes=pcm,
-                                    text_delta=strip_thinking_tags(txt) if not self.reasoning else txt,
-                                    start_ms=round(cursor_ms, 3),
-                                    end_ms=round(end_ms, 3),
-                                    is_final=False,
-                                )
-                            )
-                            cursor_ms = end_ms
-                        elif txt:
-                            clean_txt = think_filter.push(txt) if not self.reasoning else txt
-                            if clean_txt:
-                                for clause in splitter.push(clean_txt):
-                                    await clause_queue.put(clause)
-                    if not saw_native_audio:
-                        if not self.reasoning:
-                            rem = think_filter.flush()
-                            if rem:
-                                for clause in splitter.push(rem):
-                                    await clause_queue.put(clause)
-                        tail = splitter.flush()
-                        if tail and not cancel_event.is_set():
-                            await clause_queue.put(tail)
-                    else:
-                        await audio_queue.put(
-                            AudioOutputChunk(
-                                epoch=request.epoch,
-                                pcm24k_bytes=b"",
-                                text_delta="",
-                                start_ms=round(cursor_ms, 3),
-                                end_ms=round(cursor_ms, 3),
-                                is_final=True,
-                            )
+                        raise
+                if cancel_event.is_set():
+                    return
+                if not saw_native_audio:
+                    if not self.reasoning:
+                        rem = think_filter.flush()
+                        if rem:
+                            for clause in splitter.push(rem):
+                                await clause_queue.put(clause)
+                    tail = splitter.flush()
+                    if tail and not cancel_event.is_set():
+                        await clause_queue.put(tail)
+                else:
+                    await audio_queue.put(
+                        AudioOutputChunk(
+                            epoch=request.epoch,
+                            pcm24k_bytes=b"",
+                            text_delta="",
+                            start_ms=round(cursor_ms, 3),
+                            end_ms=round(cursor_ms, 3),
+                            is_final=True,
                         )
-                        await audio_queue.put(None)
+                    )
+                    await audio_queue.put(None)
             except asyncio.CancelledError:
                 raise
             except BaseException as exc:
-                await audio_queue.put(exc)
+                if not cancel_event.is_set():
+                    await audio_queue.put(exc)
             finally:
                 await clause_queue.put(None)
 
@@ -590,21 +679,26 @@ class LFM3OmniEngine(InferenceEngine):
             except asyncio.CancelledError:
                 raise
             except BaseException as exc:
-                await audio_queue.put(exc)
+                if not cancel_event.is_set():
+                    await audio_queue.put(exc)
             finally:
                 await audio_queue.put(None)
 
         prod_task = asyncio.create_task(_http_producer())
         tts_task = asyncio.create_task(_tts_consumer())
+        prod_task.add_done_callback(self._swallow_task_exception)
+        tts_task.add_done_callback(self._swallow_task_exception)
         self._register_abort(request.epoch, prod_task.cancel)
         self._register_abort(request.epoch, tts_task.cancel)
         cancel_task = asyncio.create_task(cancel_event.wait())
+        cancel_task.add_done_callback(self._swallow_task_exception)
         get_task: asyncio.Task[Any] | None = None
 
         try:
             while not cancel_event.is_set():
                 if get_task is None:
                     get_task = asyncio.create_task(audio_queue.get())
+                    get_task.add_done_callback(self._swallow_task_exception)
                 done, _ = await asyncio.wait(
                     {get_task, cancel_task},
                     return_when=asyncio.FIRST_COMPLETED,
@@ -616,6 +710,8 @@ class LFM3OmniEngine(InferenceEngine):
                 if item is None:
                     return
                 if isinstance(item, BaseException):
+                    if cancel_event.is_set():
+                        return
                     raise item
                 yield item
         finally:
@@ -652,6 +748,7 @@ class LFM3OmniEngine(InferenceEngine):
 
     async def stream_response(self, request: InferenceRequest) -> AsyncIterator[AudioOutputChunk]:
         cancel_event = self._ensure_epoch_state(request.epoch)
+        self._generating = True
         try:
             digest = self._hash_keyframes(request.keyframes_jpeg)
             has_cached_scene = bool(
@@ -659,12 +756,12 @@ class LFM3OmniEngine(InferenceEngine):
                 and digest == self._latest_visual_digest
                 and self._latest_visual_scene
             )
-            use_ws = self.prefer_realtime_ws and (not request.keyframes_jpeg or has_cached_scene)
+            use_ws = (
+                self.prefer_realtime_ws
+                and self._ws_supported
+                and (not request.keyframes_jpeg or has_cached_scene)
+            )
             scene_text = self._latest_visual_scene if has_cached_scene else ""
-
-            if request.keyframes_jpeg and not has_cached_scene:
-                # Speculatively cache for subsequent turns without blocking current turn
-                self.trigger_speculative_visual_update(request.keyframes_jpeg, request.face_state_summary)
 
             if use_ws:
                 try:
@@ -677,18 +774,27 @@ class LFM3OmniEngine(InferenceEngine):
                     return
                 except asyncio.CancelledError:
                     raise
-                except Exception:
+                except Exception as exc:
+                    logger.debug("Realtime WS fallback to HTTP SSE: %s", exc)
                     if self.is_epoch_cancelled(request.epoch):
                         return
 
-            async for chunk in self._stream_http_sse(request, cancel_event):
+            try:
+                async for chunk in self._stream_http_sse(request, cancel_event):
+                    if self.is_epoch_cancelled(request.epoch):
+                        return
+                    yield chunk
+            except asyncio.CancelledError:
+                raise
+            except Exception:
                 if self.is_epoch_cancelled(request.epoch):
                     return
-                yield chunk
+                raise
         except asyncio.CancelledError:
             await self.cancel(request.epoch)
             raise
         finally:
+            self._generating = False
             self._clear_epoch_state(request.epoch)
 
     async def health(self) -> dict[str, Any]:

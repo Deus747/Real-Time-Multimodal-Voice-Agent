@@ -22,6 +22,7 @@ models/*
 benchmarks/results/*.wav
 benchmarks/results/*.pcm
 benchmarks/results/*.mp4
+benchmarks/fixtures/*.mp4
 *.log
 .env
 .env.*

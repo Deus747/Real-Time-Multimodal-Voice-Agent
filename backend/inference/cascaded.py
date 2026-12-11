@@ -315,7 +315,8 @@ class CascadedEngine(InferenceEngine):
             except asyncio.CancelledError:
                 raise
             except BaseException as exc:
-                await audio_queue.put(exc)
+                if not cancel_event.is_set():
+                    await audio_queue.put(exc)
             finally:
                 await clause_queue.put(None)
 
@@ -354,21 +355,33 @@ class CascadedEngine(InferenceEngine):
             except asyncio.CancelledError:
                 raise
             except BaseException as exc:
-                await audio_queue.put(exc)
+                if not cancel_event.is_set():
+                    await audio_queue.put(exc)
             finally:
                 await audio_queue.put(None)
 
+        def _swallow(t: asyncio.Task[Any]) -> None:
+            if not t.cancelled():
+                try:
+                    t.exception()
+                except Exception:
+                    pass
+
         vlm_task = asyncio.create_task(_vlm_producer())
         tts_task = asyncio.create_task(_tts_consumer())
+        vlm_task.add_done_callback(_swallow)
+        tts_task.add_done_callback(_swallow)
         self._register_abort(request.epoch, vlm_task.cancel)
         self._register_abort(request.epoch, tts_task.cancel)
         cancel_task = asyncio.create_task(cancel_event.wait())
+        cancel_task.add_done_callback(_swallow)
         get_task: asyncio.Task[Any] | None = None
 
         try:
             while not cancel_event.is_set():
                 if get_task is None:
                     get_task = asyncio.create_task(audio_queue.get())
+                    get_task.add_done_callback(_swallow)
                 done, _ = await asyncio.wait(
                     {get_task, cancel_task},
                     return_when=asyncio.FIRST_COMPLETED,
@@ -381,12 +394,18 @@ class CascadedEngine(InferenceEngine):
                 if item is None:
                     return
                 if isinstance(item, BaseException):
+                    if cancel_event.is_set():
+                        return
                     raise item
                 yield item
         except asyncio.CancelledError:
             vlm_task.cancel()
             tts_task.cancel()
             await self.cancel(request.epoch)
+            raise
+        except Exception:
+            if self.is_epoch_cancelled(request.epoch):
+                return
             raise
         finally:
             if get_task is not None and not get_task.done():

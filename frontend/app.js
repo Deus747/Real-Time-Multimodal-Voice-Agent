@@ -39,6 +39,7 @@
   const cloudKeyPill = document.getElementById("cloud-key-pill");
   const cloudBaseUrlInput = document.getElementById("cloud-base-url");
   const cloudModelInput = document.getElementById("cloud-model");
+  const cloudReasoningSelect = document.getElementById("cloud-reasoning-effort");
   const cloudApiKeyInput = document.getElementById("cloud-api-key");
   const cloudVisionToggle = document.getElementById("cloud-vision-enabled");
 
@@ -793,6 +794,9 @@
     if (cloudInfo.model && cloudModelInput) {
       cloudModelInput.value = cloudInfo.model;
     }
+    if (cloudInfo.reasoning_effort && cloudReasoningSelect) {
+      cloudReasoningSelect.value = cloudInfo.reasoning_effort;
+    }
     if (typeof cloudInfo.vision_enabled === "boolean" && cloudVisionToggle) {
       cloudVisionToggle.checked = cloudInfo.vision_enabled;
     }
@@ -991,6 +995,7 @@
       const payload = {
         base_url: cloudBaseUrlInput ? cloudBaseUrlInput.value.trim() : undefined,
         model: cloudModelInput ? cloudModelInput.value.trim() : undefined,
+        reasoning_effort: cloudReasoningSelect ? cloudReasoningSelect.value : "low",
         vision_enabled: cloudVisionToggle ? Boolean(cloudVisionToggle.checked) : false,
         activate: true,
       };

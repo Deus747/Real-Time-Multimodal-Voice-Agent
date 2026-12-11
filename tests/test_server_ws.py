@@ -68,6 +68,8 @@ def test_api_health_engine_switch_and_frontend_static() -> None:
         assert 'rel="icon"' in idx.text
         assert 'value="cloud_api"' in idx.text
         assert 'id="btn-save-cloud"' in idx.text
+        assert 'id="cloud-reasoning-effort"' in idx.text
+        assert 'value="deepseek-flash"' in idx.text
         assert "AI Technical Interviewer" in idx.text
 
         app_js = client.get("/app.js")
@@ -102,7 +104,8 @@ def test_cloud_api_config_endpoint_and_key_masking() -> None:
             json={
                 "api_key": "sk-secret-test-key-1234",
                 "base_url": "https://api.deepseek.com/v1/",
-                "model": "deepseek-v4.1",
+                "model": "deepseek-flash",
+                "reasoning_effort": "low",
                 "vision_enabled": True,
                 "activate": True,
             },
@@ -112,7 +115,8 @@ def test_cloud_api_config_endpoint_and_key_masking() -> None:
         assert data["active_profile"] == "cloud_api"
         assert data["cloud_api"]["api_key_set"] is True
         assert data["cloud_api"]["base_url"] == "https://api.deepseek.com/v1"
-        assert data["cloud_api"]["model"] == "deepseek-v4.1"
+        assert data["cloud_api"]["model"] == "deepseek-flash"
+        assert data["cloud_api"]["reasoning_effort"] == "low"
         assert data["cloud_api"]["vision_enabled"] is True
         assert "sk-secret-test-key-1234" not in json.dumps(data)
 

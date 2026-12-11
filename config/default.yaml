@@ -126,7 +126,8 @@ profiles:
   cloud_api:
     engine: "cloud_api"
     base_url: "https://api.deepseek.com/v1"
-    model: "deepseek-chat"
+    model: "deepseek-flash"
+    reasoning_effort: "low"
     api_key_env: "DEEPSEEK_API_KEY"
     vision_enabled: false
     max_tokens: 96

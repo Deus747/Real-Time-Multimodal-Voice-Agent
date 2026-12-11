@@ -68,14 +68,22 @@
         </label>
         <label class="cloud-field">
           <span>Model</span>
-          <input id="cloud-model" type="text" list="cloud-model-presets" value="deepseek-chat" placeholder="deepseek-chat or deepseek-v4.1" />
+          <input id="cloud-model" type="text" list="cloud-model-presets" value="deepseek-flash" placeholder="deepseek-flash or deepseek-v4-pro" />
           <datalist id="cloud-model-presets">
+            <option value="deepseek-flash"></option>
+            <option value="deepseek-v4-pro"></option>
             <option value="deepseek-chat"></option>
-            <option value="deepseek-v4.1"></option>
-            <option value="deepseek-reasoner"></option>
             <option value="gpt-4o-mini"></option>
-            <option value="gpt-4o"></option>
           </datalist>
+        </label>
+        <label class="cloud-field">
+          <span>Reasoning Effort</span>
+          <select id="cloud-reasoning-effort">
+            <option value="none">none (fastest)</option>
+            <option value="minimal">minimal</option>
+            <option value="low" selected>low (default)</option>
+            <option value="high">high</option>
+          </select>
         </label>
         <label class="cloud-field">
           <span>API Key</span>
