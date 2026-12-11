@@ -33,11 +33,8 @@
       <label class="control-group">
         <span>Engine</span>
         <select id="engine-select">
-          <option value="simulation" selected>SimulationEngine</option>
-          <option value="lfm3_omni">LFM3-Omni-2B</option>
-          <option value="amphion_duplex">AmphionLive-0.6B</option>
-          <option value="cascaded">Cascaded VLM+TTS</option>
-          <option value="cloud_api">Cloud API (DeepSeek V4.1 / OpenAI)</option>
+          <option value="deepseek_v4" selected>DeepSeek V4.1 Multimodal (Flash)</option>
+          <option value="simulation">Offline Simulation</option>
         </select>
       </label>
 
@@ -50,8 +47,18 @@
         </select>
       </label>
 
+      <label class="control-check" title="Laptop speakers without headphones: enforce strict thresholds and suppress acoustic-only triggers">
+        <input id="speaker-safe-toggle" type="checkbox" />
+        <span>Speaker-Safe</span>
+      </label>
+
       <button id="btn-cloud-drawer" class="btn btn-secondary" type="button">Cloud API</button>
       <button id="btn-connect" class="btn btn-primary">Connect</button>
+      <button id="btn-start-interview" class="btn btn-primary" type="button" disabled>Start Interview</button>
+      <label class="control-check" title="Alex speaks opening greeting automatically on Connect">
+        <input id="auto-greet-toggle" type="checkbox" checked />
+        <span>Auto-Greet</span>
+      </label>
       <button id="btn-mute" class="btn btn-secondary" disabled>Mute Mic</button>
       <button id="btn-barge-in" class="btn btn-danger" disabled>Simulate Barge-In</button>
       <label class="control-group">
@@ -63,6 +70,7 @@
       </label>
       <button id="btn-record" class="btn btn-secondary" type="button">Record Demo</button>
       <span id="rec-badge" class="pill pill-rec hidden">● REC 00:00</span>
+      <span id="deepseek-ready-badge" class="pill pill-muted hidden">DeepSeek V4.1 Ready ✓</span>
       <span id="conn-badge" class="pill pill-muted">DISCONNECTED</span>
     </div>
   </header>
@@ -97,10 +105,17 @@
         <label class="cloud-field">
           <span>Reasoning Effort</span>
           <select id="cloud-reasoning-effort">
-            <option value="none">none (fastest)</option>
+            <option value="none" selected>none (Fastest &lt;500ms)</option>
             <option value="minimal">minimal</option>
-            <option value="low" selected>low (default)</option>
+            <option value="low">low</option>
             <option value="high">high</option>
+          </select>
+        </label>
+        <label class="cloud-field">
+          <span>Male Voice</span>
+          <select id="cloud-voice-select">
+            <option value="kokoro:am_michael" selected>Kokoro — am_michael (Natural GPU)</option>
+            <option value="piper:en_US-ryan-medium">Piper — Ryan (CPU Fast)</option>
           </select>
         </label>
         <label class="cloud-field">
@@ -108,10 +123,10 @@
           <input id="cloud-api-key" type="password" autocomplete="off" placeholder="sk-... (optional if set via env)" />
         </label>
         <label class="cloud-field cloud-toggle">
-          <input id="cloud-vision-enabled" type="checkbox" />
-          <span>Vision Mode (send 384×384 keyframes; off = text+face tags)</span>
+          <input id="cloud-vision-enabled" type="checkbox" checked />
+          <span>Vision Mode (smart keyframe gating on scene change)</span>
         </label>
-        <button id="btn-save-cloud" class="btn btn-primary btn-sm" type="button">Save &amp; Use Cloud API</button>
+        <button id="btn-save-cloud" class="btn btn-primary btn-sm" type="button">Save &amp; Use DeepSeek V4.1</button>
       </div>
     </div>
   </section>
@@ -132,6 +147,13 @@
             <span id="mouth-badge" class="hud-badge">Mouth: mouth_closed</span>
             <span id="speaker-badge" class="hud-badge">Speaker: enrolling (0.00)</span>
           </div>
+        </div>
+        <div class="mic-meter-row">
+          <span class="mic-meter-label">Mic Level</span>
+          <div id="mic-meter" class="mic-meter-track">
+            <div id="mic-meter-fill" class="mic-meter-fill"></div>
+          </div>
+          <strong id="mic-rms-text">0.000</strong>
         </div>
         <div class="pose-strip">
           <div><span>Yaw</span><strong id="pose-yaw">0.0°</strong></div>

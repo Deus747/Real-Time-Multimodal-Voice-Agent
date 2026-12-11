@@ -13,14 +13,20 @@
 
   // DOM Elements
   const btnConnect = document.getElementById("btn-connect");
+  const btnStartInterview = document.getElementById("btn-start-interview");
+  const autoGreetToggle = document.getElementById("auto-greet-toggle");
   const btnMute = document.getElementById("btn-mute");
   const btnBargeIn = document.getElementById("btn-barge-in");
   const btnClearLog = document.getElementById("btn-clear-log");
   const transportSelect = document.getElementById("transport-select");
   const engineSelect = document.getElementById("engine-select");
   const bargeInSelect = document.getElementById("barge-in-select");
+  const speakerSafeToggle = document.getElementById("speaker-safe-toggle");
+  const deepseekReadyBadge = document.getElementById("deepseek-ready-badge");
   const connBadge = document.getElementById("conn-badge");
   const connDot = document.getElementById("connection-dot");
+  const micMeterFill = document.getElementById("mic-meter-fill");
+  const micRmsText = document.getElementById("mic-rms-text");
 
   const webcamVideo = document.getElementById("webcam-video");
   const faceOverlay = document.getElementById("face-overlay");
@@ -41,6 +47,7 @@
   const cloudBaseUrlInput = document.getElementById("cloud-base-url");
   const cloudModelInput = document.getElementById("cloud-model");
   const cloudReasoningSelect = document.getElementById("cloud-reasoning-effort");
+  const cloudVoiceSelect = document.getElementById("cloud-voice-select");
   const cloudApiKeyInput = document.getElementById("cloud-api-key");
   const cloudVisionToggle = document.getElementById("cloud-vision-enabled");
 
@@ -75,6 +82,7 @@
   let lastRmsDomAt = 0;
   let lastVadDomAt = 0;
   let lastFaceDomAt = 0;
+  let lastMicDomAt = 0;
   const DOM_THROTTLE_MS = 66; // ~15Hz DOM updates keep 60fps Canvas crisp
 
   // Global Wave 3 Avatar Hooks
@@ -126,6 +134,7 @@
     connBadge.className = `pill ${isConnected ? "pill-ok" : "pill-muted"}`;
     connDot.classList.toggle("connected", isConnected);
     btnConnect.textContent = isConnected ? "Disconnect" : "Connect";
+    if (btnStartInterview) btnStartInterview.disabled = !isConnected;
     btnMute.disabled = !isConnected;
     btnBargeIn.disabled = !isConnected;
   }
@@ -192,7 +201,22 @@
       src.connect(captureNode);
       captureNode.port.onmessage = (ev) => {
         if (ev.data && ev.data.type === "audio_frame") {
-          sendBinaryFrame(MSG_AUDIO_IN, activeEpoch, ev.data.pcm16);
+          const buf = ev.data.pcm16;
+          const now = performance.now();
+          if (micMeterFill && now - lastMicDomAt >= 50) {
+            lastMicDomAt = now;
+            const samples = new Int16Array(buf);
+            let sumSq = 0;
+            for (let i = 0; i < samples.length; i += 2) {
+              const s = samples[i] / 32768.0;
+              sumSq += s * s;
+            }
+            const rms = samples.length > 0 ? Math.sqrt(sumSq / Math.ceil(samples.length / 2)) : 0;
+            const pct = Math.min(100, Math.round(rms * 420));
+            micMeterFill.style.width = `${pct}%`;
+            if (micRmsText) micRmsText.textContent = rms.toFixed(3);
+          }
+          sendBinaryFrame(MSG_AUDIO_IN, activeEpoch, buf);
         }
       };
     }
@@ -866,6 +890,19 @@
     if (typeof cloudInfo.vision_enabled === "boolean" && cloudVisionToggle) {
       cloudVisionToggle.checked = cloudInfo.vision_enabled;
     }
+    if (cloudVoiceSelect && cloudInfo.tts_backend) {
+      const val =
+        cloudInfo.tts_backend === "piper"
+          ? "piper:en_US-ryan-medium"
+          : `kokoro:${cloudInfo.tts_voice || "am_michael"}`;
+      const hasVoiceOpt = Array.from(cloudVoiceSelect.options).some((o) => o.value === val);
+      if (hasVoiceOpt) cloudVoiceSelect.value = val;
+    }
+    if (deepseekReadyBadge) {
+      const configured = Boolean(cloudInfo.api_key_set);
+      deepseekReadyBadge.classList.toggle("hidden", !configured);
+      deepseekReadyBadge.className = `pill ${configured ? "pill-ok" : "pill-muted hidden"}`;
+    }
     if (cloudKeyPill) {
       const configured = Boolean(cloudInfo.api_key_set);
       cloudKeyPill.textContent = configured ? "Key Configured ✓" : "Not Configured";
@@ -882,15 +919,17 @@
         updateCloudUI(data.cloud_api);
       }
       if (data && data.active_profile) {
+        const mappedProfile =
+          data.active_profile === "cloud_api" ? "deepseek_v4" : data.active_profile;
         const hasOption = Array.from(engineSelect.options).some(
-          (opt) => opt.value === data.active_profile
+          (opt) => opt.value === mappedProfile
         );
         if (hasOption) {
-          engineSelect.value = data.active_profile;
+          engineSelect.value = mappedProfile;
         }
-        connBadge.title = `Active backend profile: ${data.active_profile}`;
+        connBadge.title = `Active backend profile: ${mappedProfile}`;
         if (!connected) {
-          connBadge.textContent = `READY (${data.active_profile.toUpperCase()})`;
+          connBadge.textContent = `READY (${mappedProfile.toUpperCase()})`;
         }
       }
     } catch (_) {
@@ -936,8 +975,14 @@
       if (bargeInSelect) {
         sendJsonControl({ type: "set_barge_in_sensitivity", mode: bargeInSelect.value });
       }
+      if (speakerSafeToggle && speakerSafeToggle.checked) {
+        sendJsonControl({ type: "set_speaker_safe", enabled: true });
+      }
       if (mediaStream) {
         startVideoFramePump();
+      }
+      if (autoGreetToggle && autoGreetToggle.checked) {
+        sendJsonControl({ type: "start_interview" });
       }
     } catch (err) {
       console.error(err);
@@ -958,6 +1003,9 @@
     lastRmsDomAt = 0;
     lastVadDomAt = 0;
     lastFaceDomAt = 0;
+    lastMicDomAt = 0;
+    if (micMeterFill) micMeterFill.style.width = "0%";
+    if (micRmsText) micRmsText.textContent = "0.000";
     if (videoTimer) {
       clearInterval(videoTimer);
       videoTimer = null;
@@ -1059,7 +1107,7 @@
   engineSelect.addEventListener("change", async () => {
     userSelectedEngine = true;
     const profile = engineSelect.value;
-    if (profile === "cloud_api" && cloudDrawer) {
+    if ((profile === "deepseek_v4" || profile === "cloud_api") && cloudDrawer) {
       cloudDrawer.classList.remove("hidden");
     }
     if (connected) {
@@ -1074,10 +1122,26 @@
     }
   });
 
+  if (btnStartInterview) {
+    btnStartInterview.addEventListener("click", () => {
+      if (connected) {
+        sendJsonControl({ type: "start_interview" });
+      }
+    });
+  }
+
   if (bargeInSelect) {
     bargeInSelect.addEventListener("change", () => {
       if (connected) {
         sendJsonControl({ type: "set_barge_in_sensitivity", mode: bargeInSelect.value });
+      }
+    });
+  }
+
+  if (speakerSafeToggle) {
+    speakerSafeToggle.addEventListener("change", () => {
+      if (connected) {
+        sendJsonControl({ type: "set_speaker_safe", enabled: Boolean(speakerSafeToggle.checked) });
       }
     });
   }
@@ -1096,11 +1160,16 @@
 
   if (btnSaveCloud) {
     btnSaveCloud.addEventListener("click", async () => {
+      const voiceParts = cloudVoiceSelect
+        ? cloudVoiceSelect.value.split(":")
+        : ["kokoro", "am_michael"];
       const payload = {
         base_url: cloudBaseUrlInput ? cloudBaseUrlInput.value.trim() : undefined,
         model: cloudModelInput ? cloudModelInput.value.trim() : undefined,
-        reasoning_effort: cloudReasoningSelect ? cloudReasoningSelect.value : "low",
-        vision_enabled: cloudVisionToggle ? Boolean(cloudVisionToggle.checked) : false,
+        reasoning_effort: cloudReasoningSelect ? cloudReasoningSelect.value : "none",
+        vision_enabled: cloudVisionToggle ? Boolean(cloudVisionToggle.checked) : true,
+        tts_backend: voiceParts[0] || "kokoro",
+        tts_voice: voiceParts[1] || "am_michael",
         activate: true,
       };
       const rawKey = cloudApiKeyInput ? cloudApiKeyInput.value.trim() : "";
@@ -1117,12 +1186,12 @@
           const data = await resp.json();
           updateCloudUI(data.cloud_api);
           userSelectedEngine = true;
-          engineSelect.value = "cloud_api";
+          const activeProf =
+            data.active_profile === "cloud_api" ? "deepseek_v4" : data.active_profile || "deepseek_v4";
+          engineSelect.value = activeProf;
           if (cloudApiKeyInput) cloudApiKeyInput.value = "";
-          if (connected) {
-            sendJsonControl({ type: "set_engine", profile: "cloud_api" });
-          } else {
-            connBadge.textContent = "READY (CLOUD_API)";
+          if (!connected) {
+            connBadge.textContent = `READY (${activeProf.toUpperCase()})`;
           }
         }
       } catch (_) {

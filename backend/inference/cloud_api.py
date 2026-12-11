@@ -1,4 +1,4 @@
-"""Cloud API streaming inference engine (DeepSeek V4.1 / OpenAI-compatible) + Male Piper TTS."""
+"""DeepSeek V4.1 multimodal streaming engine + GPU Kokoro (am_michael) / Piper Ryan TTS."""
 
 from __future__ import annotations
 
@@ -18,18 +18,26 @@ from backend.inference.base import (
     ClauseSplitter,
     InferenceEngine,
     InferenceRequest,
+    KokoroONNXSynthesizer,
     PiperONNXSynthesizer,
     StreamingThinkFilter,
     build_multimodal_messages,
+    downscale_keyframe_jpeg,
+    is_explicit_visual_query,
     prepare_utterance_pcm24k,
     slice_pcm_into_chunks,
 )
-from backend.inference.lfm3_omni import downscale_keyframe_jpeg
 from backend.inference.simulation import synthesize_formant_speech_pcm24k
+
+DEFAULT_CLOUD_BASE_URL = "https://api.deepseek.com/v1"
+DEFAULT_CLOUD_MODEL = "deepseek-flash"
+DEFAULT_REASONING_EFFORT = "none"
+VALID_REASONING_EFFORTS = ("none", "minimal", "low", "high")
+VALID_TTS_BACKENDS = ("kokoro", "piper", "auto", "formant")
 
 
 def _read_dotenv_value(var_name: str) -> str:
-    """Read an optional secret from local .env without modifying environment or git."""
+    """Read an optional setting from local .env without modifying environment or git."""
     env_path = REPO_ROOT / ".env"
     if not env_path.is_file():
         return ""
@@ -46,16 +54,10 @@ def _read_dotenv_value(var_name: str) -> str:
     return ""
 
 
-DEFAULT_CLOUD_BASE_URL = "https://api.deepseek.com/v1"
-DEFAULT_CLOUD_MODEL = "deepseek-flash"
-DEFAULT_REASONING_EFFORT = "low"
-VALID_REASONING_EFFORTS = ("none", "minimal", "low", "high")
+class DeepSeekV4Engine(InferenceEngine):
+    """Streaming DeepSeek V4.1 native Vision LLM client + GPU Kokoro (am_michael) / Piper TTS."""
 
-
-class CloudAPIEngine(InferenceEngine):
-    """Streaming OpenAI-compatible Cloud LLM/VLM client (DeepSeek V4.1) + fast local Piper TTS."""
-
-    name = "cloud_api"
+    name = "deepseek_v4"
 
     def __init__(
         self,
@@ -65,10 +67,13 @@ class CloudAPIEngine(InferenceEngine):
         reasoning_effort: str | None = None,
         api_key_env: str = "DEEPSEEK_API_KEY",
         api_key: str | None = None,
-        vision_enabled: bool = False,
-        max_tokens: int = 96,
-        temperature: float = 0.4,
-        tts_backend: str = "piper",
+        vision_enabled: bool = True,
+        max_tokens: int = 120,
+        temperature: float = 0.5,
+        tts_backend: str = "kokoro",
+        tts_voice: str = "am_michael",
+        kokoro_model_path: str = "models/tts/kokoro-v1.0.onnx",
+        kokoro_voices_path: str = "models/tts/voices-v1.0.bin",
         piper_model_dir: str = "models/tts/piper/vits-piper-en_US-ryan-medium-int8",
         chunk_duration_ms: int = 20,
         first_clause_words: int = 3,
@@ -98,7 +103,13 @@ class CloudAPIEngine(InferenceEngine):
         self.vision_enabled = bool(vision_enabled)
         self.max_tokens = int(max_tokens)
         self.temperature = float(temperature)
-        self.tts_backend = tts_backend.lower()
+        self.tts_backend = self._normalize_tts_backend(tts_backend)
+        self.tts_voice = (tts_voice or "am_michael").strip()
+        self.kokoro = KokoroONNXSynthesizer(
+            kokoro_model_path,
+            kokoro_voices_path,
+            voice=self.tts_voice,
+        )
         self.piper = PiperONNXSynthesizer(piper_model_dir)
         self.chunk_duration_ms = int(chunk_duration_ms)
         self.first_clause_words = int(first_clause_words)
@@ -115,6 +126,11 @@ class CloudAPIEngine(InferenceEngine):
                 f"Invalid reasoning_effort {value!r}; expected one of {VALID_REASONING_EFFORTS}."
             )
         return norm
+
+    @staticmethod
+    def _normalize_tts_backend(value: str | None) -> str:
+        norm = str(value or "kokoro").strip().lower()
+        return norm if norm in VALID_TTS_BACKENDS else "kokoro"
 
     @staticmethod
     def _resolve_setting(var_name: str) -> str:
@@ -146,8 +162,10 @@ class CloudAPIEngine(InferenceEngine):
         model: str | None = None,
         reasoning_effort: str | None = None,
         vision_enabled: bool | None = None,
+        tts_backend: str | None = None,
+        tts_voice: str | None = None,
     ) -> dict[str, Any]:
-        """Update cloud API credentials/endpoint at runtime without server restart."""
+        """Update DeepSeek V4.1 credentials, thinking effort, vision, or male voice at runtime."""
         if api_key is not None:
             new_key = api_key.strip()
             if new_key != self._runtime_api_key:
@@ -173,6 +191,11 @@ class CloudAPIEngine(InferenceEngine):
             self.reasoning_effort = self._normalize_reasoning_effort(reasoning_effort)
         if vision_enabled is not None:
             self.vision_enabled = bool(vision_enabled)
+        if tts_backend is not None and tts_backend.strip():
+            self.tts_backend = self._normalize_tts_backend(tts_backend)
+        if tts_voice is not None and tts_voice.strip():
+            self.tts_voice = tts_voice.strip()
+            self.kokoro.voice = self.tts_voice
 
         return {
             "api_key_set": self.api_key_set,
@@ -180,6 +203,11 @@ class CloudAPIEngine(InferenceEngine):
             "model": self.model,
             "reasoning_effort": self.reasoning_effort,
             "vision_enabled": self.vision_enabled,
+            "tts_backend": self.tts_backend,
+            "tts_voice": self.tts_voice,
+            "kokoro_loaded": self.kokoro.is_loaded,
+            "kokoro_provider": self.kokoro.active_provider,
+            "piper_loaded": self.piper.is_loaded,
         }
 
     def _get_http(self) -> httpx.AsyncClient:
@@ -187,6 +215,7 @@ class CloudAPIEngine(InferenceEngine):
             self._http = httpx.AsyncClient(
                 base_url=self.base_url,
                 timeout=httpx.Timeout(connect=5.0, read=self.request_timeout_s, write=10.0, pool=5.0),
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=15.0),
             )
         return self._http
 
@@ -203,21 +232,90 @@ class CloudAPIEngine(InferenceEngine):
             except Exception:
                 pass
 
-        async def _load_piper() -> None:
-            if self.tts_backend in ("piper", "auto") and not self.piper.is_loaded:
+        async def _load_tts() -> None:
+            if self.tts_backend in ("kokoro", "auto") and not self.kokoro.is_loaded:
+                loaded_kokoro = await asyncio.to_thread(self.kokoro.load)
+                if loaded_kokoro and self.tts_backend == "kokoro":
+                    return
+            if self.tts_backend in ("piper", "auto", "kokoro") and not self.piper.is_loaded:
                 await asyncio.to_thread(self.piper.load)
 
-        await asyncio.gather(_load_piper(), _prewarm_tls())
+        await asyncio.gather(_load_tts(), _prewarm_tls())
         self._warmed_up = True
 
     async def _synthesize_clause(self, clause: str) -> bytes:
-        if self.tts_backend in ("piper", "auto") and self.piper.is_loaded:
-            pcm = await asyncio.to_thread(self.piper.synthesize_pcm24k, clause)
-            if pcm:
-                return pcm
+        if self.tts_backend in ("kokoro", "auto"):
+            if not self.kokoro.is_loaded and self.kokoro.is_available:
+                await asyncio.to_thread(self.kokoro.load)
+            if self.kokoro.is_loaded:
+                try:
+                    pcm = await asyncio.to_thread(self.kokoro.synthesize_pcm24k, clause, voice=self.tts_voice)
+                    if pcm:
+                        return pcm
+                except Exception:
+                    pass
+        if self.tts_backend in ("piper", "auto", "kokoro"):
+            if not self.piper.is_loaded and self.piper.is_available:
+                await asyncio.to_thread(self.piper.load)
+            if self.piper.is_loaded:
+                pcm = await asyncio.to_thread(self.piper.synthesize_pcm24k, clause)
+                if pcm:
+                    return pcm
         return prepare_utterance_pcm24k(
             synthesize_formant_speech_pcm24k(clause, sample_rate=OUTPUT_SAMPLE_RATE)
         )
+
+    async def synthesize_greeting(self, text: str, epoch: int = 0) -> AsyncIterator[AudioOutputChunk]:
+        """Stream spoken opening greeting chunks using the exact active Male Kokoro/Piper voice."""
+        if not self._warmed_up:
+            await self.warmup()
+        cancel_event = self._ensure_epoch_state(epoch)
+        try:
+            splitter = ClauseSplitter(
+                min_clause_chars=4,
+                min_comma_chars=12,
+                max_clause_chars=96,
+                first_clause_words=self.first_clause_words,
+            )
+            clauses = splitter.push(text.strip())
+            tail = splitter.flush()
+            if tail:
+                clauses.append(tail)
+
+            cursor_ms = 0.0
+            for idx, clause in enumerate(clauses):
+                if cancel_event.is_set() or self.is_epoch_cancelled(epoch):
+                    return
+                pcm = await self._synthesize_clause(clause)
+                if cancel_event.is_set() or self.is_epoch_cancelled(epoch):
+                    return
+                is_last = idx == len(clauses) - 1
+                sub_chunks = slice_pcm_into_chunks(
+                    epoch,
+                    pcm,
+                    clause + (" " if not is_last else ""),
+                    start_offset_ms=cursor_ms,
+                    chunk_duration_ms=self.chunk_duration_ms,
+                    mark_final=is_last,
+                )
+                for ch in sub_chunks:
+                    cursor_ms = ch.end_ms
+                    if cancel_event.is_set() or self.is_epoch_cancelled(epoch):
+                        return
+                    yield ch
+        finally:
+            self._clear_epoch_state(epoch)
+
+    def _should_attach_image(self, request: InferenceRequest) -> bool:
+        if not (self.vision_enabled and request.keyframes_jpeg):
+            return False
+        if "visual_changed" in request.metadata:
+            if bool(request.metadata.get("visual_changed")):
+                return True
+            if int(request.metadata.get("turn_index", 1) or 1) == 0:
+                return True
+            return is_explicit_visual_query(request.user_transcript)
+        return True
 
     async def stream_response(self, request: InferenceRequest) -> AsyncIterator[AudioOutputChunk]:
         if not self._warmed_up:
@@ -233,38 +331,42 @@ class CloudAPIEngine(InferenceEngine):
         clause_queue: asyncio.Queue[str | None] = asyncio.Queue()
         audio_queue: asyncio.Queue[AudioOutputChunk | BaseException | None] = asyncio.Queue()
 
+        attach_image = self._should_attach_image(request)
+        effective_kfs: list[bytes] = []
+        if attach_image and request.keyframes_jpeg:
+            compact = downscale_keyframe_jpeg(request.keyframes_jpeg[-1], max_dim=320, quality=78)
+            if compact:
+                effective_kfs = [compact]
+
         meta_scene = str(
             request.metadata.get("visual_summary") or request.metadata.get("scene_summary") or ""
         ).strip()
         scene_parts: list[str] = []
         if meta_scene:
             scene_parts.append(meta_scene)
-        if not self.vision_enabled and (request.keyframes_jpeg or request.face_state_summary):
+        if not attach_image and (request.keyframes_jpeg or request.face_state_summary):
             scene_parts.append(
-                "Live webcam active; use the live face/gaze/mouth state tags for visual awareness."
+                "Webcam stream steady; use live face, gaze, and mouth cues alongside earlier visual context."
             )
         scene_note = " ".join(scene_parts)
 
-        effective_request = request
-        if self.vision_enabled and request.keyframes_jpeg:
-            compact = downscale_keyframe_jpeg(request.keyframes_jpeg[-1], max_dim=256, quality=75)
-            effective_request = InferenceRequest(
-                epoch=request.epoch,
-                user_audio_pcm16=request.user_audio_pcm16,
-                user_transcript=request.user_transcript,
-                keyframes_jpeg=[compact] if compact else [],
-                face_state_summary=request.face_state_summary,
-                speaker_state_summary=request.speaker_state_summary,
-                conversation_history=request.conversation_history,
-                system_prompt=request.system_prompt,
-                sample_rate=request.sample_rate,
-                metadata=request.metadata,
-            )
+        effective_request = InferenceRequest(
+            epoch=request.epoch,
+            user_audio_pcm16=request.user_audio_pcm16,
+            user_transcript=request.user_transcript,
+            keyframes_jpeg=effective_kfs,
+            face_state_summary=request.face_state_summary,
+            speaker_state_summary=request.speaker_state_summary,
+            conversation_history=request.conversation_history,
+            system_prompt=request.system_prompt,
+            sample_rate=request.sample_rate,
+            metadata=request.metadata,
+        )
 
         messages = build_multimodal_messages(
             effective_request,
             scene_note=scene_note,
-            include_images=self.vision_enabled,
+            include_images=attach_image,
         )
         req_max_tokens = int(request.metadata.get("max_tokens", self.max_tokens))
         effective_max_tokens = (
@@ -442,6 +544,9 @@ class CloudAPIEngine(InferenceEngine):
             "vision_enabled": self.vision_enabled,
             "max_tokens": self.max_tokens,
             "tts_backend": self.tts_backend,
+            "tts_voice": self.tts_voice,
+            "kokoro_loaded": self.kokoro.is_loaded,
+            "kokoro_provider": self.kokoro.active_provider,
             "piper_loaded": self.piper.is_loaded,
             "piper_model": str(self.piper.onnx_path.name),
             **self.local_env_summary(),
@@ -451,3 +556,6 @@ class CloudAPIEngine(InferenceEngine):
         await super().close()
         if self._http is not None and not self._http.is_closed:
             await self._http.aclose()
+
+
+CloudAPIEngine = DeepSeekV4Engine

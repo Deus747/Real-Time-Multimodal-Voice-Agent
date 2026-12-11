@@ -27,7 +27,11 @@ logger = logging.getLogger(__name__)
 FRONTEND_DIR = REPO_ROOT / "frontend"
 
 _initial_cfg = load_config()
-_initial_cloud_prof = _initial_cfg.profiles.get("cloud_api", {})
+_initial_cloud_prof = (
+    _initial_cfg.profiles.get("deepseek_v4")
+    or _initial_cfg.profiles.get("cloud_api")
+    or {}
+)
 app_state: dict[str, Any] = {
     "config": _initial_cfg,
     "peer_connections": set(),
@@ -44,9 +48,11 @@ app_state: dict[str, Any] = {
         ),
         "reasoning_effort": str(
             os.environ.get("CLOUD_API_REASONING_EFFORT")
-            or _initial_cloud_prof.get("reasoning_effort", "low")
+            or _initial_cloud_prof.get("reasoning_effort", "none")
         ),
-        "vision_enabled": bool(_initial_cloud_prof.get("vision_enabled", False)),
+        "vision_enabled": bool(_initial_cloud_prof.get("vision_enabled", True)),
+        "tts_backend": str(_initial_cloud_prof.get("tts_backend", "kokoro")),
+        "tts_voice": str(_initial_cloud_prof.get("tts_voice", "am_michael")),
     },
 }
 
@@ -61,6 +67,8 @@ class CloudConfigRequest(BaseModel):
     model: str | None = None
     reasoning_effort: str | None = None
     vision_enabled: bool | None = None
+    tts_backend: str | None = None
+    tts_voice: str | None = None
     activate: bool = True
 
 
@@ -87,8 +95,10 @@ def _masked_cloud_status() -> dict[str, Any]:
         "api_key_set": key_set,
         "base_url": str(cloud.get("base_url", "https://api.deepseek.com/v1")),
         "model": str(cloud.get("model", "deepseek-flash")),
-        "reasoning_effort": str(cloud.get("reasoning_effort", "low")),
-        "vision_enabled": bool(cloud.get("vision_enabled", False)),
+        "reasoning_effort": str(cloud.get("reasoning_effort", "none")),
+        "vision_enabled": bool(cloud.get("vision_enabled", True)),
+        "tts_backend": str(cloud.get("tts_backend", "kokoro")),
+        "tts_voice": str(cloud.get("tts_voice", "am_michael")),
     }
 
 
@@ -101,14 +111,27 @@ def _apply_cloud_to_engine(engine: Any) -> None:
                 "model": cloud.get("model"),
                 "vision_enabled": cloud.get("vision_enabled"),
                 "reasoning_effort": cloud.get("reasoning_effort"),
+                "tts_backend": cloud.get("tts_backend"),
+                "tts_voice": cloud.get("tts_voice"),
             }
             if str(cloud.get("api_key", "")).strip():
                 kwargs["api_key"] = cloud.get("api_key")
-            try:
-                engine.configure(**kwargs)
-            except TypeError:
-                kwargs.pop("reasoning_effort", None)
-                engine.configure(**kwargs)
+            for _ in range(4):
+                try:
+                    engine.configure(**kwargs)
+                    break
+                except TypeError as exc:
+                    removed = False
+                    for opt in ("tts_backend", "tts_voice", "reasoning_effort"):
+                        if opt in str(exc) and opt in kwargs:
+                            kwargs.pop(opt, None)
+                            removed = True
+                    if not removed:
+                        kwargs.pop("tts_backend", None)
+                        kwargs.pop("tts_voice", None)
+                        kwargs.pop("reasoning_effort", None)
+                        engine.configure(**kwargs)
+                        break
         except Exception as exc:
             logger.warning("Cloud engine configure failed: %s", exc)
 
@@ -237,17 +260,33 @@ async def api_configure_cloud(body: CloudConfigRequest) -> dict[str, Any]:
         cloud["reasoning_effort"] = effort
     if body.vision_enabled is not None:
         cloud["vision_enabled"] = bool(body.vision_enabled)
+    if body.tts_backend is not None and body.tts_backend.strip():
+        backend_val = body.tts_backend.strip().lower()
+        if backend_val in ("kokoro", "piper"):
+            cloud["tts_backend"] = backend_val
+    if body.tts_voice is not None and body.tts_voice.strip():
+        cloud["tts_voice"] = body.tts_voice.strip()
 
-    cloud_prof = config.profiles.setdefault("cloud_api", {"engine": "cloud_api"})
-    cloud_prof["base_url"] = cloud["base_url"]
-    cloud_prof["model"] = cloud["model"]
-    cloud_prof["reasoning_effort"] = cloud["reasoning_effort"]
-    cloud_prof["vision_enabled"] = cloud["vision_enabled"]
+    target_profile = "deepseek_v4" if "deepseek_v4" in config.profiles else "cloud_api"
+    for prof_name in ("deepseek_v4", "cloud_api"):
+        if prof_name in config.profiles or prof_name == target_profile:
+            prof = config.profiles.setdefault(prof_name, {"engine": "cloud_api"})
+            prof["base_url"] = cloud["base_url"]
+            prof["model"] = cloud["model"]
+            prof["reasoning_effort"] = cloud["reasoning_effort"]
+            prof["vision_enabled"] = cloud["vision_enabled"]
+            prof["tts_backend"] = cloud["tts_backend"]
+            prof["tts_voice"] = cloud["tts_voice"]
 
     if body.activate:
-        config.active_profile = "cloud_api"
+        config.active_profile = target_profile
 
     for sess in list(app_state["sessions"]):
+        if body.activate and sess.active_profile not in ("deepseek_v4", "cloud_api"):
+            try:
+                await sess.switch_engine(target_profile)
+            except Exception as exc:
+                logger.warning("Live session hot-switch to %s failed: %s", target_profile, exc)
         sess.configure_cloud(cloud)
 
     return {

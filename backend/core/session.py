@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import logging
 import struct
 import time
@@ -149,6 +150,11 @@ class SessionOrchestrator:
         self._vision_caption_task: asyncio.Task[Any] | None = None
         self._last_vad_state: str = "IDLE"
         self._vad_silent_skip: int = 0
+        self._last_sent_keyframe_id: int = -1
+        self._latest_keyframe_id: int = 0
+        self._turn_index: int = 0
+        self._speaker_safe_mode: bool = False
+        self._base_barge_in_mode: str = self.barge_in.sensitivity_mode
         self._closed = False
         self._warmed_up = False
 
@@ -178,13 +184,24 @@ class SessionOrchestrator:
                 }
                 if str(self._cloud_config.get("api_key", "")).strip():
                     kwargs["api_key"] = self._cloud_config.get("api_key")
-                if "reasoning_effort" in self._cloud_config:
-                    kwargs["reasoning_effort"] = self._cloud_config.get("reasoning_effort")
-                try:
-                    engine.configure(**kwargs)
-                except TypeError:
-                    kwargs.pop("reasoning_effort", None)
-                    engine.configure(**kwargs)
+                for key in ("reasoning_effort", "tts_backend", "tts_voice"):
+                    if key in self._cloud_config and self._cloud_config.get(key) is not None:
+                        kwargs[key] = self._cloud_config.get(key)
+                for _ in range(4):
+                    try:
+                        engine.configure(**kwargs)
+                        break
+                    except TypeError as exc:
+                        removed = False
+                        for opt in ("tts_backend", "tts_voice", "reasoning_effort"):
+                            if opt in str(exc) and opt in kwargs:
+                                kwargs.pop(opt, None)
+                                removed = True
+                        if not removed:
+                            for opt in ("tts_backend", "tts_voice", "reasoning_effort"):
+                                kwargs.pop(opt, None)
+                            engine.configure(**kwargs)
+                            break
             except Exception as exc:
                 logger.warning("Failed to apply cloud_config to engine: %s", exc)
 
@@ -215,6 +232,7 @@ class SessionOrchestrator:
         self._speech_chunks.clear()
         self._speech_frames_count = 0
         self._pre_roll_pcm.clear()
+        self._last_sent_keyframe_id = -1
         await self.engine.close()
         self.active_profile = profile_name
         self.engine = create_engine(profile_name, self.config)
@@ -261,8 +279,29 @@ class SessionOrchestrator:
             await self.switch_engine(profile)
         elif msg_type == "set_barge_in_sensitivity":
             mode = str(msg.get("mode", "balanced"))
-            applied = self.barge_in.set_sensitivity(mode)
-            await self._send_json({"type": "barge_in_sensitivity", **applied})
+            self._base_barge_in_mode = mode.strip().lower() or "balanced"
+            effective = "strict" if self._speaker_safe_mode else self._base_barge_in_mode
+            applied = self.barge_in.set_sensitivity(effective)
+            await self._send_json(
+                {
+                    "type": "barge_in_sensitivity",
+                    **applied,
+                    "speaker_safe": self._speaker_safe_mode,
+                }
+            )
+        elif msg_type == "set_speaker_safe":
+            self._speaker_safe_mode = bool(msg.get("enabled", False))
+            effective = "strict" if self._speaker_safe_mode else self._base_barge_in_mode
+            applied = self.barge_in.set_sensitivity(effective)
+            await self._send_json(
+                {
+                    "type": "speaker_safe",
+                    "enabled": self._speaker_safe_mode,
+                    "barge_in": applied,
+                }
+            )
+        elif msg_type == "start_interview":
+            await self.handle_start_interview()
 
     async def _accept_asr_and_emit_partial(self, pcm16_bytes: bytes) -> None:
         if self.asr is None or not pcm16_bytes:
@@ -311,6 +350,13 @@ class SessionOrchestrator:
 
         # Evaluate Tri-Modal Barge-In whenever agent is speaking
         if self.barge_in.agent_speaking:
+            # In Speaker-Safe Mode, suppress acoustic-only triggers when face is absent
+            if self._speaker_safe_mode and (
+                self._latest_face is None or not self._latest_face.face_present
+            ):
+                if not self._speech_chunks:
+                    self._pre_roll_pcm.append(pcm16_bytes)
+                return
             cur_epoch = self.epoch_counter.current
             played_ms = self._played_ms_by_epoch.get(cur_epoch, 0.0)
             barge_event = await self.barge_in.process_step(
@@ -561,6 +607,7 @@ class SessionOrchestrator:
             )
 
         if keyframe is not None:
+            self._latest_keyframe_id = int(keyframe.frame_id)
             keyframes = self.visual_buffer.get_keyframes()
             self.context.update_keyframes(keyframes)
             self.profiler.record("visual_frame_drop_pct", keyframe.drop_rate_pct)
@@ -763,6 +810,14 @@ class SessionOrchestrator:
         self.barge_in.set_agent_speaking(True)
         self.vad.set_agent_speaking(True)
 
+        turn_index = self._turn_index
+        self._turn_index += 1
+        visual_changed = (turn_index == 0) or (
+            self._latest_keyframe_id > self._last_sent_keyframe_id
+        )
+        if visual_changed and self._latest_keyframe_id > 0:
+            self._last_sent_keyframe_id = self._latest_keyframe_id
+
         history = self.context.get_messages_for_llm(include_live_metadata=True)
         request = InferenceRequest(
             epoch=epoch,
@@ -774,6 +829,7 @@ class SessionOrchestrator:
             conversation_history=history[1:],  # exclude system prompt duplicated by builder
             system_prompt=history[0]["content"],
             sample_rate=self.config.audio.input_sample_rate,
+            metadata={"visual_changed": visual_changed, "turn_index": turn_index},
         )
 
         self._inference_task = self._spawn_task(
@@ -786,6 +842,118 @@ class SessionOrchestrator:
             )
         )
         return epoch
+
+    async def handle_start_interview(self) -> int:
+        """Speak Alex's warm opening interviewer greeting using the active engine's TTS."""
+        greeting = (
+            "Hi there! I'm Alex, thanks for joining me today. "
+            "To kick things off, could you introduce yourself and tell me a bit about "
+            "what you've been working on lately?"
+        )
+        await self._cancel_active_inference()
+        epoch = self.epoch_counter.next()
+        self._active_inference_epoch = epoch
+        self._played_ms_by_epoch[epoch] = 0.0
+
+        await self._send_json({"type": "epoch_sync", "epoch": epoch})
+        await self._send_json({"type": "agent_state", "state": "AGENT_SPEAKING"})
+        self.barge_in.set_agent_speaking(True)
+        self.vad.set_agent_speaking(True)
+
+        self._inference_task = self._spawn_task(
+            self._run_greeting(epoch=epoch, text=greeting)
+        )
+        return epoch
+
+    async def _run_greeting(self, *, epoch: int, text: str) -> None:
+        from backend.inference.base import AudioOutputChunk
+
+        try:
+            chunks_iter: Any = None
+            if hasattr(self.engine, "synthesize_greeting"):
+                res = self.engine.synthesize_greeting(text, epoch=epoch)
+                if hasattr(res, "__aiter__"):
+                    chunks_iter = res
+                else:
+                    chunks = await res
+                    async def _wrap_list(items: list[Any]) -> Any:
+                        for item in items:
+                            yield item
+                    chunks_iter = _wrap_list(chunks or [])
+            else:
+                # Fallback for engines without synthesize_greeting
+                pcm_bytes = b""
+                if hasattr(self.engine, "_tts") and self.engine._tts is not None:
+                    pcm_bytes = await asyncio.to_thread(
+                        self.engine._tts.synthesize_pcm24k, text
+                    )
+                if not pcm_bytes:
+                    pcm_bytes = np.zeros(int(24000 * 0.6), dtype=np.int16).tobytes()
+                chunk_bytes = 960  # 20ms @ 24kHz Int16
+                async def _wrap_pcm() -> Any:
+                    total = len(pcm_bytes)
+                    offset = 0
+                    idx = 0
+                    while offset < total:
+                        part = pcm_bytes[offset : offset + chunk_bytes]
+                        s_ms = idx * 20.0
+                        e_ms = s_ms + (len(part) / 48.0)
+                        yield AudioOutputChunk(
+                            epoch=epoch,
+                            text_delta=text if idx == 0 else "",
+                            pcm24k_bytes=part,
+                            start_ms=s_ms,
+                            end_ms=e_ms,
+                            is_final=(offset + chunk_bytes >= total),
+                        )
+                        offset += chunk_bytes
+                        idx += 1
+                        await asyncio.sleep(0.015)
+                chunks_iter = _wrap_pcm()
+
+            async for chunk in chunks_iter:
+                if self._closed or not self.epoch_counter.is_valid(epoch):
+                    break
+                self.context.record_assistant_chunk(
+                    epoch, chunk.text_delta, chunk.start_ms, chunk.end_ms
+                )
+                self._played_ms_by_epoch[epoch] = max(
+                    self._played_ms_by_epoch.get(epoch, 0.0), chunk.start_ms
+                )
+                if chunk.pcm24k_bytes:
+                    header = struct.pack(
+                        "<BIff",
+                        MSG_AUDIO_OUT,
+                        chunk.epoch,
+                        float(chunk.start_ms),
+                        float(chunk.end_ms),
+                    )
+                    await self._send_binary(header + chunk.pcm24k_bytes)
+                if self._closed or not self.epoch_counter.is_valid(epoch):
+                    break
+                if chunk.text_delta:
+                    await self._send_json(
+                        {
+                            "type": "transcript",
+                            "role": "assistant",
+                            "epoch": chunk.epoch,
+                            "text": chunk.text_delta,
+                            "is_delta": True,
+                            "interrupted": False,
+                        }
+                    )
+        except asyncio.CancelledError:
+            await self.engine.cancel(epoch)
+            raise
+        except Exception as exc:
+            if not self._closed and self.epoch_counter.is_valid(epoch):
+                logger.warning("Greeting turn %d error: %s", epoch, exc)
+        finally:
+            if self.epoch_counter.is_valid(epoch):
+                self.barge_in.set_agent_speaking(False)
+                self.vad.set_agent_speaking(False)
+                await self._send_json({"type": "stream_end", "epoch": epoch})
+                await self._send_json({"type": "agent_state", "state": "IDLE"})
 
     async def _run_inference(
         self,
@@ -930,6 +1098,7 @@ class SessionOrchestrator:
         self._speech_chunks.clear()
         self._speech_frames_count = 0
         self._pre_roll_pcm.clear()
+        self._last_sent_keyframe_id = -1
         await self.engine.close()
         self.face_extractor.close()
         self.bus.close()

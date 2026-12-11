@@ -99,14 +99,14 @@ def _make_scene_frame(seed: int, width: int = 640, height: int = 480) -> np.ndar
 # 1. Config & Local Cache Isolation
 # ---------------------------------------------------------------------------
 def test_config_forces_models_dir_and_profiles() -> None:
-    cfg = load_config(profile_override="lfm3_omni")
-    assert cfg.active_profile == "lfm3_omni"
+    cfg = load_config(profile_override="deepseek_v4")
+    assert cfg.active_profile == "deepseek_v4"
     assert Path(os.environ["MODELS_DIR"]).resolve() == MODELS_DIR.resolve()
     assert str(MODELS_DIR.resolve()) in str(Path(os.environ["HF_HOME"]).resolve())
     assert str(MODELS_DIR.resolve()) in str(Path(os.environ["TORCH_HOME"]).resolve())
     assert str(MODELS_DIR.resolve()) in str(Path(os.environ["XDG_CACHE_HOME"]).resolve())
 
-    for profile_name in ("lfm3_omni", "amphion_duplex", "cascaded", "simulation"):
+    for profile_name in ("deepseek_v4", "simulation"):
         assert profile_name in cfg.profiles
 
     resolved_vad = cfg.resolve_path(cfg.vad.silero_model)
@@ -853,4 +853,71 @@ async def test_session_preroll_pause_continuity_and_finalize_always_runs() -> No
         epoch=session.epoch_counter.current,
     )
     assert session.epoch_counter.current == launched_before
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_session_visual_change_gating_and_start_interview() -> None:
+    from backend.config import load_config
+    from backend.core.session import SessionOrchestrator
+
+    cfg = load_config()
+    cfg.profiles["simulation"]["use_kokoro_if_available"] = False
+    sent: list[dict] = []
+    sent_bin: list[bytes] = []
+
+    async def _send_json(msg: dict) -> None:
+        sent.append(msg)
+
+    async def _send_binary(buf: bytes) -> None:
+        sent_bin.append(buf)
+
+    session = SessionOrchestrator(
+        config=cfg,
+        profile="simulation",
+        send_json=_send_json,
+        send_binary=_send_binary,
+    )
+
+    captured_requests = []
+    orig_stream = session.engine.stream_response
+
+    async def _spy_stream(req):
+        captured_requests.append(req)
+        async for chunk in orig_stream(req):
+            yield chunk
+
+    session.engine.stream_response = _spy_stream  # type: ignore[method-assign]
+
+    # Start interview emits greeting transcript + audio
+    await session.handle_start_interview()
+    if session._inference_task is not None:
+        await session._inference_task
+    assert len(sent_bin) > 0
+    assert any(
+        m.get("type") == "transcript" and m.get("role") == "assistant" and "Alex" in m.get("text", "")
+        for m in sent
+    )
+
+    # Frame 1 -> Turn 0 sends visual_changed=True; Turn 1 without new keyframe sends visual_changed=False
+    await session.handle_video_frame(_make_scene_frame(seed=7), epoch=1)
+    await session.handle_text_turn("First answer")
+    if session._inference_task is not None:
+        await session._inference_task
+    assert captured_requests[-1].metadata["visual_changed"] is True
+    assert len(captured_requests[-1].keyframes_jpeg) >= 1
+
+    await session.handle_text_turn("Second answer with static scene")
+    if session._inference_task is not None:
+        await session._inference_task
+    assert captured_requests[-1].metadata["visual_changed"] is False
+
+    # Distinct new scene -> keyframe captured -> visual_changed=True again
+    await session.handle_video_frame(_make_scene_frame(seed=99), epoch=1)
+    await session.handle_text_turn("Third answer after scene change")
+    if session._inference_task is not None:
+        await session._inference_task
+    assert captured_requests[-1].metadata["visual_changed"] is True
+    assert len(captured_requests[-1].keyframes_jpeg) >= 1
+
     await session.close()

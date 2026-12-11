@@ -17,6 +17,7 @@ from backend.inference.base import (
     ClauseSplitter,
     InferenceEngine,
     InferenceRequest,
+    KokoroONNXSynthesizer,
     PiperONNXSynthesizer,
     float32_to_pcm16_bytes,
     prepare_utterance_pcm24k,
@@ -95,13 +96,13 @@ class SimulationEngine(InferenceEngine):
         self,
         *,
         simulated_ttfa_ms: float = 25.0,
-        chunk_duration_ms: int = 40,
+        chunk_duration_ms: int = 20,
         inter_chunk_delay_ms: float = 8.0,
         tts_backend: str = "piper",
         piper_model_dir: str = "models/tts/piper/vits-piper-en_US-ryan-medium-int8",
         tts_model_path: str = "models/tts/kokoro-v1.0.onnx",
         tts_voices_path: str = "models/tts/voices-v1.0.bin",
-        tts_voice: str = "af_heart",
+        tts_voice: str = "am_michael",
         use_kokoro_if_available: bool = False,
     ) -> None:
         super().__init__()
@@ -114,30 +115,19 @@ class SimulationEngine(InferenceEngine):
         self.tts_voices_path: Path = resolve_repo_path(tts_voices_path)
         self.tts_voice = tts_voice
         self.use_kokoro_if_available = bool(use_kokoro_if_available)
+        self.kokoro = KokoroONNXSynthesizer(tts_model_path, tts_voices_path, voice=tts_voice)
 
         self._kokoro: Any = None
         self._warmed_up: bool = False
 
     async def warmup(self) -> None:
-        """Load fast local Piper ONNX (or optional Kokoro) from models/tts/."""
+        """Load fast local Piper ONNX or GPU-accelerated Kokoro from models/tts/."""
         if self._warmed_up:
             return
-        if (
-            self.use_kokoro_if_available
-            and self.tts_model_path.is_file()
-            and self.tts_voices_path.is_file()
-        ):
-            try:
-                from kokoro_onnx import Kokoro
-
-                self._kokoro = await asyncio.to_thread(
-                    Kokoro,
-                    str(self.tts_model_path),
-                    str(self.tts_voices_path),
-                )
-            except Exception:
-                self._kokoro = None
-        elif self.tts_backend in ("piper", "auto") and self.piper.is_available:
+        if (self.use_kokoro_if_available or self.tts_backend == "kokoro") and self.kokoro.is_available:
+            if await asyncio.to_thread(self.kokoro.load):
+                self._kokoro = self.kokoro._kokoro
+        if self._kokoro is None and self.tts_backend in ("piper", "auto", "kokoro") and self.piper.is_available:
             await asyncio.to_thread(self.piper.load)
         self._warmed_up = True
 
@@ -197,29 +187,43 @@ class SimulationEngine(InferenceEngine):
         return " ".join(body.split())
 
     async def _synthesize_pcm24k(self, text: str) -> bytes:
-        if self._kokoro is not None:
+        if self.kokoro.is_loaded:
             try:
-                samples, sr = await asyncio.to_thread(
-                    self._kokoro.create,
-                    text,
-                    voice=self.tts_voice,
-                    speed=1.05,
-                    lang="en-us",
-                )
-                pcm = float32_to_pcm16_bytes(np.asarray(samples, dtype=np.float32))
-                if int(sr) != OUTPUT_SAMPLE_RATE:
-                    pcm = resample_pcm16_hq(pcm, int(sr), OUTPUT_SAMPLE_RATE)
+                pcm = await asyncio.to_thread(self.kokoro.synthesize_pcm24k, text, voice=self.tts_voice)
                 if pcm:
-                    return prepare_utterance_pcm24k(pcm)
+                    return pcm
             except Exception:
                 pass
-        if self.tts_backend in ("piper", "auto") and self.piper.is_loaded:
+        if self.tts_backend in ("piper", "auto", "kokoro") and self.piper.is_loaded:
             pcm = await asyncio.to_thread(self.piper.synthesize_pcm24k, text)
             if pcm:
                 return pcm
         return prepare_utterance_pcm24k(
             synthesize_formant_speech_pcm24k(text, sample_rate=OUTPUT_SAMPLE_RATE)
         )
+
+    async def synthesize_greeting(self, text: str, epoch: int = 0) -> AsyncIterator[AudioOutputChunk]:
+        """Stream spoken opening greeting chunks for offline Simulation mode."""
+        if not self._warmed_up:
+            await self.warmup()
+        cancel_event = self._ensure_epoch_state(epoch)
+        try:
+            pcm24k = await self._synthesize_pcm24k(text.strip())
+            if cancel_event.is_set() or self.is_epoch_cancelled(epoch):
+                return
+            for ch in slice_pcm_into_chunks(
+                epoch,
+                pcm24k,
+                text.strip(),
+                start_offset_ms=0.0,
+                chunk_duration_ms=self.chunk_duration_ms,
+                mark_final=True,
+            ):
+                if cancel_event.is_set() or self.is_epoch_cancelled(epoch):
+                    return
+                yield ch
+        finally:
+            self._clear_epoch_state(epoch)
 
     async def stream_response(self, request: InferenceRequest) -> AsyncIterator[AudioOutputChunk]:
         if not self._warmed_up:
@@ -231,10 +235,10 @@ class SimulationEngine(InferenceEngine):
             if not await _cancellable_sleep(self.simulated_ttfa_ms / 1000.0, cancel_event):
                 return
 
-            # Stream clause-by-clause when Piper ONNX is active so first audio arrives <180ms
-            if self.piper.is_loaded and self._kokoro is None and self.tts_backend in ("piper", "auto"):
+            # Stream clause-by-clause when local ONNX TTS is active so first audio arrives fast
+            if (self.piper.is_loaded or self.kokoro.is_loaded) and self.tts_backend in ("piper", "kokoro", "auto"):
                 splitter = ClauseSplitter(
-                    min_clause_chars=5, min_comma_chars=16, max_clause_chars=96, first_clause_words=4
+                    min_clause_chars=4, min_comma_chars=12, max_clause_chars=96, first_clause_words=3
                 )
                 clauses = splitter.push(reply_text)
                 tail = splitter.flush()

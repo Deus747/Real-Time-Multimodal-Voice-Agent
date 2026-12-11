@@ -45,7 +45,7 @@ import httpx  # noqa: E402
 @dataclass(frozen=True)
 class ModelSpec:
     name: str
-    tier: str  # "edge" | "lfm3" | "bin"
+    tier: str  # "edge"
     rel_path: str
     url: str
     min_bytes: int
@@ -53,8 +53,6 @@ class ModelSpec:
     required: bool = True
     verifier: str = "nonempty"
 
-
-LLAMA_CPP_TAG = "b13146"
 
 MODEL_SPECS: list[ModelSpec] = [
     ModelSpec(
@@ -113,24 +111,24 @@ MODEL_SPECS: list[ModelSpec] = [
         verifier="nonempty",
     ),
     ModelSpec(
-        name="piper_lessac_int8",
-        tier="edge",
-        rel_path="tts/piper/vits-piper-en_US-lessac-medium-int8.tar.bz2",
-        url="https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-lessac-medium-int8.tar.bz2",
-        min_bytes=18_000_000,
-        description="Piper VITS en_US-lessac-medium INT8 ONNX (~85-120ms CPU fallback TTS)",
-        required=False,
-        verifier="piper_tar",
-    ),
-    ModelSpec(
         name="piper_ryan_int8",
         tier="edge",
         rel_path="tts/piper/vits-piper-en_US-ryan-medium-int8.tar.bz2",
         url="https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-ryan-medium-int8.tar.bz2",
         min_bytes=18_000_000,
-        description="Piper VITS en_US-ryan-medium INT8 ONNX (male interviewer voice)",
+        description="Piper VITS en_US-ryan-medium INT8 ONNX (CPU fast male voice fallback)",
         required=True,
         verifier="piper_tar",
+    ),
+    ModelSpec(
+        name="parakeet_tdt_06b_v3_int8",
+        tier="edge",
+        rel_path="asr/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2",
+        url="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2",
+        min_bytes=450_000_000,
+        description="NVIDIA Parakeet TDT 0.6B v3 INT8 ONNX (high-accuracy punctuated ASR)",
+        required=True,
+        verifier="asr_tar",
     ),
     ModelSpec(
         name="zipformer_en_2023_06_26",
@@ -138,69 +136,9 @@ MODEL_SPECS: list[ModelSpec] = [
         rel_path="asr/sherpa-onnx-streaming-zipformer-en-2023-06-26.tar.bz2",
         url="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-2023-06-26.tar.bz2",
         min_bytes=250_000_000,
-        description="sherpa-onnx Streaming Zipformer English (2023-06-26, high-accuracy INT8+beam)",
-        required=True,
-        verifier="asr_tar",
-    ),
-    ModelSpec(
-        name="zipformer_en_20m",
-        tier="edge",
-        rel_path="asr/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17.tar.bz2",
-        url="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17.tar.bz2",
-        min_bytes=100_000_000,
-        description="sherpa-onnx Streaming Zipformer English 20M ASR (lightweight fallback)",
+        description="sherpa-onnx Streaming Zipformer English (2023-06-26, live partial captions)",
         required=False,
         verifier="asr_tar",
-    ),
-    ModelSpec(
-        name="lfm3_omni_q8",
-        tier="lfm3",
-        rel_path="lfm3/LFM3-Omni-2B-Q8_0.gguf",
-        url="https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF/resolve/main/LFM3-Omni-2B-Q8_0.gguf",
-        min_bytes=1_500_000_000,
-        description="LiquidAI LFM3-Omni-2B Q8_0 GGUF (~1.85 GB)",
-        required=False,
-        verifier="gguf",
-    ),
-    ModelSpec(
-        name="lfm3_mmproj_f16",
-        tier="lfm3",
-        rel_path="lfm3/mmproj-LFM3-Omni-2B-F16.gguf",
-        url="https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF/resolve/main/mmproj-LFM3-Omni-2B-F16.gguf",
-        min_bytes=800_000_000,
-        description="LiquidAI LFM3-Omni-2B multimodal projector F16 GGUF (~950 MB)",
-        required=False,
-        verifier="gguf",
-    ),
-    ModelSpec(
-        name="llama_cpp_win_vulkan",
-        tier="bin",
-        rel_path=f"bin_vulkan/llama-{LLAMA_CPP_TAG}-bin-win-vulkan-x64.zip",
-        url=f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_TAG}/llama-{LLAMA_CPP_TAG}-bin-win-vulkan-x64.zip",
-        min_bytes=25_000_000,
-        description=f"llama.cpp {LLAMA_CPP_TAG} Windows Vulkan x64 binaries (zero-JIT Blackwell support)",
-        required=False,
-        verifier="zip",
-    ),
-    ModelSpec(
-        name="llama_cpp_win_cuda",
-        tier="bin",
-        rel_path=f"bin/llama-{LLAMA_CPP_TAG}-bin-win-cuda-12.4-x64.zip",
-        url=f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_TAG}/llama-{LLAMA_CPP_TAG}-bin-win-cuda-12.4-x64.zip",
-        min_bytes=300_000_000,
-        description=f"llama.cpp {LLAMA_CPP_TAG} Windows CUDA 12.4 x64 binaries",
-        required=False,
-        verifier="zip",
-    ),
-    ModelSpec(
-        name="llama_cpp_cudart",
-        tier="bin",
-        rel_path=f"bin/cudart-llama-bin-win-cuda-12.4-x64.zip",
-        url=f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_TAG}/cudart-llama-bin-win-cuda-12.4-x64.zip",
-        min_bytes=300_000_000,
-        description=f"llama.cpp {LLAMA_CPP_TAG} CUDA 12.4 runtime DLLs",
-        required=False,
-        verifier="zip",
     ),
 ]
 
@@ -274,10 +212,10 @@ def verify_artifact(spec: ModelSpec, path: Path) -> tuple[bool, str]:
             stem = path.name.replace(".tar.bz2", "")
             sub_dir = path.parent / stem
             tokens = sub_dir / "tokens.txt"
-            encoders = list(sub_dir.glob("encoder-*.onnx")) if sub_dir.is_dir() else []
+            encoders = list(sub_dir.glob("encoder*.onnx")) if sub_dir.is_dir() else []
             if not (tokens.is_file() and encoders):
                 return False, f"extracted ASR files missing in {sub_dir}"
-            return True, f"streaming zipformer ok ({len(list(sub_dir.glob('*.onnx')))} onnx files)"
+            return True, f"asr ok ({len(list(sub_dir.glob('*.onnx')))} onnx files)"
 
         return True, f"ok ({size / (1024**2):.1f} MiB)"
     except Exception as exc:
@@ -291,11 +229,27 @@ def verify_kokoro_pair() -> tuple[bool, str]:
     if not model_path.is_file() or not voices_path.is_file():
         return False, "kokoro files missing"
     try:
+        import onnxruntime as ort
         from kokoro_onnx import Kokoro
 
-        kokoro = Kokoro(str(model_path), str(voices_path))
+        if hasattr(ort, "preload_dlls"):
+            try:
+                ort.preload_dlls()
+            except Exception:
+                pass
+        avail = ort.get_available_providers()
+        providers = (
+            [("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"}), "CPUExecutionProvider"]
+            if "CUDAExecutionProvider" in avail
+            else ["CPUExecutionProvider"]
+        )
+        opts = ort.SessionOptions()
+        opts.log_severity_level = 3
+        sess = ort.InferenceSession(str(model_path), sess_options=opts, providers=providers)
+        kokoro = Kokoro.from_session(sess, str(voices_path))
         voices = list(kokoro.get_voices()) if hasattr(kokoro, "get_voices") else []
-        return True, f"Kokoro initialized ({len(voices)} voices)"
+        ep = sess.get_providers()[0] if sess.get_providers() else "CPUExecutionProvider"
+        return True, f"Kokoro initialized ({len(voices)} voices, provider={ep})"
     except Exception as exc:
         return False, f"Kokoro init failed: {exc}"
 

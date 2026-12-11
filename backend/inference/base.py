@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import threading
 import wave
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
@@ -20,6 +21,20 @@ import numpy as np
 from backend.config import MODELS_DIR, ensure_local_model_env, resolve_repo_path
 
 ensure_local_model_env()
+
+
+def preload_cuda_onnx_dlls() -> None:
+    """Preload site-packages CUDA/cuDNN DLLs before any ORT InferenceSession initializes."""
+    try:
+        import onnxruntime as _ort
+
+        if hasattr(_ort, "preload_dlls"):
+            _ort.preload_dlls()
+    except Exception:
+        pass
+
+
+preload_cuda_onnx_dlls()
 
 OUTPUT_SAMPLE_RATE = 24000
 INPUT_SAMPLE_RATE = 16000
@@ -529,6 +544,157 @@ class PiperONNXSynthesizer:
         pcm = float32_to_pcm16_bytes(audio)
         if self._sample_rate != OUTPUT_SAMPLE_RATE:
             pcm = resample_pcm16_hq(pcm, self._sample_rate, OUTPUT_SAMPLE_RATE)
+        return prepare_utterance_pcm24k(pcm, peak_limit=0.88, fade_ms=3.0, sample_rate=OUTPUT_SAMPLE_RATE)
+
+
+def is_explicit_visual_query(text: str) -> bool:
+    """Return True when the user explicitly asks to inspect the live camera frame."""
+    if not text:
+        return False
+    return bool(
+        re.search(
+            r"\b(see|seeing|look|looking|watch|watching|holding|hold|wear|wearing|"
+            r"shirt|color|colors|background|behind|frame|camera|describe|show|showing|"
+            r"desk|room|object|face|glasses|clothes)\b",
+            text,
+            re.IGNORECASE,
+        )
+    )
+
+
+def downscale_keyframe_jpeg(jpeg_bytes: bytes, *, max_dim: int = 320, quality: int = 78) -> bytes:
+    """Downscale a JPEG keyframe so its longest edge is <= max_dim."""
+    if not jpeg_bytes:
+        return b""
+    try:
+        import cv2
+
+        arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None or img.size == 0:
+            return jpeg_bytes
+        h, w = img.shape[:2]
+        if max(h, w) <= max_dim:
+            return jpeg_bytes
+        scale = float(max_dim) / float(max(h, w))
+        resized = cv2.resize(
+            img,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+        ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        if ok:
+            return buf.tobytes()
+    except Exception:
+        pass
+    return jpeg_bytes
+
+
+class KokoroONNXSynthesizer:
+    """Self-contained GPU-accelerated Kokoro v1.0 ONNX TTS synthesizer (am_michael default)."""
+
+    def __init__(
+        self,
+        model_path: str | Path = "models/tts/kokoro-v1.0.onnx",
+        voices_path: str | Path = "models/tts/voices-v1.0.bin",
+        *,
+        voice: str = "am_michael",
+        speed: float = 1.05,
+        lang: str = "en-us",
+    ) -> None:
+        self.model_path: Path = resolve_repo_path(model_path)
+        self.voices_path: Path = resolve_repo_path(voices_path)
+        self.voice: str = voice
+        self.speed: float = float(speed)
+        self.lang: str = lang
+        self._lock = threading.Lock()
+        self._kokoro: Any = None
+        self.active_provider: str = "unloaded"
+
+    @property
+    def is_available(self) -> bool:
+        return self.model_path.is_file() and self.voices_path.is_file()
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._kokoro is not None
+
+    def load(self) -> bool:
+        with self._lock:
+            if self.is_loaded:
+                return True
+            if not self.is_available:
+                return False
+            try:
+                import onnxruntime as ort
+                from kokoro_onnx import Kokoro
+
+                if hasattr(ort, "preload_dlls"):
+                    try:
+                        ort.preload_dlls()
+                    except Exception:
+                        pass
+
+                avail = ort.get_available_providers()
+                candidate_chains: list[list[Any]] = []
+                if "CUDAExecutionProvider" in avail:
+                    candidate_chains.append(
+                        [
+                            (
+                                "CUDAExecutionProvider",
+                                {
+                                    "cudnn_conv_algo_search": "HEURISTIC",
+                                    "do_copy_in_default_stream": True,
+                                },
+                            ),
+                            "CPUExecutionProvider",
+                        ]
+                    )
+                if "DmlExecutionProvider" in avail:
+                    candidate_chains.append(["DmlExecutionProvider", "CPUExecutionProvider"])
+                candidate_chains.append(["CPUExecutionProvider"])
+
+                opts = ort.SessionOptions()
+                opts.log_severity_level = 3
+
+                for providers in candidate_chains:
+                    try:
+                        sess = ort.InferenceSession(
+                            str(self.model_path),
+                            sess_options=opts,
+                            providers=providers,
+                        )
+                        kokoro = Kokoro.from_session(sess, str(self.voices_path))
+                        # Smoke-test 1 clause to verify selected execution provider executes cleanly
+                        kokoro.create("Ready.", voice=self.voice, speed=self.speed, lang=self.lang)
+                        self._kokoro = kokoro
+                        loaded_providers = sess.get_providers()
+                        self.active_provider = str(loaded_providers[0]) if loaded_providers else "CPUExecutionProvider"
+                        return True
+                    except Exception:
+                        self._kokoro = None
+                        continue
+            except Exception:
+                self._kokoro = None
+                self.active_provider = "unavailable"
+            return False
+
+    def synthesize_pcm24k(self, text: str, *, voice: str | None = None) -> bytes:
+        if not self.is_loaded or not text.strip():
+            return b""
+        chosen_voice = (voice or self.voice or "am_michael").strip()
+        samples, sr = self._kokoro.create(
+            text,
+            voice=chosen_voice,
+            speed=self.speed,
+            lang=self.lang,
+        )
+        arr = np.atleast_1d(np.asarray(samples, dtype=np.float32).squeeze()).reshape(-1)
+        if arr.size == 0:
+            return b""
+        pcm = float32_to_pcm16_bytes(arr)
+        if int(sr) != OUTPUT_SAMPLE_RATE:
+            pcm = resample_pcm16_hq(pcm, int(sr), OUTPUT_SAMPLE_RATE)
         return prepare_utterance_pcm24k(pcm, peak_limit=0.88, fade_ms=3.0, sample_rate=OUTPUT_SAMPLE_RATE)
 
 

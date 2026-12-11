@@ -66,7 +66,13 @@ def test_api_health_engine_switch_and_frontend_static() -> None:
         assert 'id="avatar-canvas"' in idx.text
         assert 'id="btn-test-avatar"' in idx.text
         assert 'rel="icon"' in idx.text
-        assert 'value="cloud_api"' in idx.text
+        assert 'value="deepseek_v4"' in idx.text
+        assert 'value="simulation"' in idx.text
+        assert 'id="btn-start-interview"' in idx.text
+        assert 'id="speaker-safe-toggle"' in idx.text
+        assert 'id="mic-meter"' in idx.text
+        assert 'id="deepseek-ready-badge"' in idx.text
+        assert 'id="cloud-voice-select"' in idx.text
         assert 'id="btn-save-cloud"' in idx.text
         assert 'id="cloud-reasoning-effort"' in idx.text
         assert 'value="deepseek-flash"' in idx.text
@@ -112,19 +118,23 @@ def test_cloud_api_config_endpoint_and_key_masking() -> None:
                 "api_key": "sk-secret-test-key-1234",
                 "base_url": "https://api.deepseek.com/v1/",
                 "model": "deepseek-flash",
-                "reasoning_effort": "low",
+                "reasoning_effort": "none",
                 "vision_enabled": True,
+                "tts_backend": "kokoro",
+                "tts_voice": "am_michael",
                 "activate": True,
             },
         )
         assert resp.status_code == 200
         data = resp.json()
-        assert data["active_profile"] == "cloud_api"
+        assert data["active_profile"] in ("deepseek_v4", "cloud_api")
         assert data["cloud_api"]["api_key_set"] is True
         assert data["cloud_api"]["base_url"] == "https://api.deepseek.com/v1"
         assert data["cloud_api"]["model"] == "deepseek-flash"
-        assert data["cloud_api"]["reasoning_effort"] == "low"
+        assert data["cloud_api"]["reasoning_effort"] == "none"
         assert data["cloud_api"]["vision_enabled"] is True
+        assert data["cloud_api"]["tts_backend"] == "kokoro"
+        assert data["cloud_api"]["tts_voice"] == "am_michael"
         assert "sk-secret-test-key-1234" not in json.dumps(data)
 
         health_resp = client.get("/api/health")
@@ -170,12 +180,21 @@ def test_websocket_stream_av_and_barge_in_truncation() -> None:
             assert "bbox" in face_msg and "mouth_box" in face_msg
             assert "mouth_points" in face_msg and "landmarks_subset" in face_msg
 
-            # 2) Send barge-in sensitivity toggle (strict) and verify ACK
+            # 2) Send barge-in sensitivity toggle (strict) + speaker-safe toggle and verify ACKs
             ws.send_text(json.dumps({"type": "set_barge_in_sensitivity", "mode": "strict"}))
             sens_msg = json.loads(ws.receive_text())
             assert sens_msg["type"] == "barge_in_sensitivity"
             assert sens_msg["mode"] == "strict"
             assert sens_msg["onset_frames_required"] == 5
+
+            ws.send_text(json.dumps({"type": "set_speaker_safe", "enabled": True}))
+            safe_msg = json.loads(ws.receive_text())
+            assert safe_msg["type"] == "speaker_safe"
+            assert safe_msg["enabled"] is True
+            ws.send_text(json.dumps({"type": "set_speaker_safe", "enabled": False}))
+            safe_off = json.loads(ws.receive_text())
+            assert safe_off["type"] == "speaker_safe"
+            assert safe_off["enabled"] is False
 
             # 3) Send a speech frame (binary 0x01) to verify VAD telemetry
             speech_frame = _make_speech_frames(1)[0]

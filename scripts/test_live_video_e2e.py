@@ -1,10 +1,11 @@
 """Full real-YouTube-video live end-to-end verification script.
 
-Boots real `llama-server.exe` (LFM3-Omni-2B on RTX 5060 Ti) and `uvicorn backend.main:app`,
-streams audio + video from `benchmarks/fixtures/youtube_test.mp4` over WebSocket,
-verifies Phases 1-4 (Silero VAD, Zipformer ASR, ERes2NetV2, MediaPipe FaceLandmarker,
-DynamicVisualBuffer, LFM3-Omni-2B + Cascaded TTFAB, and mid-stream barge-in),
-and asserts zero unhandled errors in server logs.
+Boots `uvicorn backend.main:app` directly (zero local LLM server), streams real
+audio + video from `benchmarks/fixtures/youtube_test.mp4` over WebSocket,
+verifies Phases 1-4 (Silero VAD, Parakeet TDT 0.6B v3 + Zipformer ASR, ERes2NetV2,
+MediaPipe FaceLandmarker, DynamicVisualBuffer, DeepSeek V4.1 Multimodal + Kokoro
+am_michael TTFAB, Start Interview greeting, and mid-stream barge-in), and asserts
+zero unhandled errors in server logs.
 """
 
 from __future__ import annotations
@@ -12,9 +13,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -89,80 +92,13 @@ def load_youtube_av_streams(
     return audio_frames_32ms, video_jpegs, meta
 
 
-def _detect_nvidia_vulkan_device(exe: Path, env: dict[str, str]) -> str:
-    try:
-        out = subprocess.check_output(
-            [str(exe), "--list-devices"],
-            env=env,
-            text=True,
-            stderr=subprocess.STDOUT,
-            timeout=10,
-        )
-        for line in out.splitlines():
-            upper = line.upper()
-            if "VULKAN" in upper and any(tag in upper for tag in ("NVIDIA", "GEFORCE", "RTX")):
-                return line.strip().split(":", 1)[0].strip()
-    except Exception:
-        pass
-    return "Vulkan0"
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
 
 
-def start_llama_server(port: int = 8081) -> subprocess.Popen[str]:
-    vulkan_dir = MODELS_DIR / "bin_vulkan"
-    exe = vulkan_dir / "llama-server.exe"
-    model = MODELS_DIR / "lfm3" / "LFM3-Omni-2B-Q8_0.gguf"
-    mmproj = MODELS_DIR / "lfm3" / "mmproj-LFM3-Omni-2B-F16.gguf"
-    if not exe.is_file() or not model.is_file() or not mmproj.is_file():
-        raise FileNotFoundError(f"Missing LFM3 Vulkan artifacts: {exe}, {model}, {mmproj}")
-
-    env = os.environ.copy()
-    env["PATH"] = f"{vulkan_dir};{env.get('PATH', '')}"
-    env["MODELS_DIR"] = str(MODELS_DIR)
-    env["HF_HOME"] = str(MODELS_DIR / "hf_cache")
-    env["TORCH_HOME"] = str(MODELS_DIR / "torch_cache")
-    env["XDG_CACHE_HOME"] = str(MODELS_DIR / "cache")
-
-    vulkan_dev = _detect_nvidia_vulkan_device(exe, env)
-    print(f"[E2E] Selected Vulkan device for llama-server: {vulkan_dev}")
-
-    cmd = [
-        str(exe),
-        "--device",
-        vulkan_dev,
-        "-m",
-        str(model),
-        "--mmproj",
-        str(mmproj),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-        "--ctx-size",
-        "8192",
-        "--n-gpu-layers",
-        "99",
-        "--reasoning",
-        "off",
-        "--temp",
-        "0",
-        "--flash-attn",
-        "on",
-        "--parallel",
-        "2",
-    ]
-    return subprocess.Popen(
-        cmd,
-        cwd=str(REPO_ROOT),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-
-
-def start_uvicorn_server(port: int = 8000) -> subprocess.Popen[str]:
+def start_uvicorn_server(port: int = 8000) -> tuple[subprocess.Popen[str], Path]:
     env = os.environ.copy()
     env["MODELS_DIR"] = str(MODELS_DIR)
     env["HF_HOME"] = str(MODELS_DIR / "hf_cache")
@@ -172,6 +108,10 @@ def start_uvicorn_server(port: int = 8000) -> subprocess.Popen[str]:
     env["TF_CPP_MIN_LOG_LEVEL"] = "2"
     env["ABSL_MIN_LOG_LEVEL"] = "2"
 
+    log_tmp = tempfile.NamedTemporaryFile(
+        mode="w+", prefix="uvicorn_e2e_", suffix=".log", delete=False, encoding="utf-8", errors="replace"
+    )
+    log_path = Path(log_tmp.name)
     cmd = [
         sys.executable,
         "-m",
@@ -184,30 +124,44 @@ def start_uvicorn_server(port: int = 8000) -> subprocess.Popen[str]:
         "--log-level",
         "info",
     ]
-    return subprocess.Popen(
+    proc = subprocess.Popen(
         cmd,
         cwd=str(REPO_ROOT),
         env=env,
-        stdout=subprocess.PIPE,
+        stdout=log_tmp,
         stderr=subprocess.STDOUT,
         text=True,
         encoding="utf-8",
         errors="replace",
     )
+    log_tmp.close()
+    return proc, log_path
+
+
+def _read_log_file(log_path: Path | None) -> str:
+    if log_path is None:
+        return ""
+    try:
+        return log_path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return ""
 
 
 async def wait_for_http_ok(
     url: str,
     *,
     proc: subprocess.Popen[str] | None = None,
-    timeout_s: float = 90.0,
+    log_path: Path | None = None,
+    timeout_s: float = 45.0,
 ) -> dict[str, Any]:
     deadline = time.monotonic() + timeout_s
     async with httpx.AsyncClient(timeout=2.0) as client:
         while time.monotonic() < deadline:
             if proc is not None and proc.poll() is not None:
-                out, _ = proc.communicate()
-                raise RuntimeError(f"Process exited early ({proc.returncode}) for {url}:\n{(out or '')[-2000:]}")
+                out = _read_log_file(log_path)
+                raise RuntimeError(
+                    f"Process exited early ({proc.returncode}) for {url}:\n{out[-2000:]}"
+                )
             try:
                 resp = await client.get(url)
                 if resp.status_code == 200:
@@ -216,32 +170,41 @@ async def wait_for_http_ok(
                         return data
             except Exception:
                 pass
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(0.3)
     raise TimeoutError(f"Service did not become healthy at {url} within {timeout_s}s")
 
 
-def terminate_proc(proc: subprocess.Popen[str] | None, name: str) -> str:
-    if proc is None:
-        return ""
-    if proc.poll() is None:
-        proc.terminate()
+def terminate_proc(proc: subprocess.Popen[str] | None, log_path: Path | None = None) -> str:
+    if proc is not None:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+    text = _read_log_file(log_path)
+    if log_path is not None:
         try:
-            out, _ = proc.communicate(timeout=8)
-            return out or ""
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            out, _ = proc.communicate(timeout=5)
-            return out or ""
-    out, _ = proc.communicate()
-    return out or ""
+            log_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return text
 
 
 async def run_ws_session_test(
     audio_frames: list[bytes],
     video_jpegs: list[bytes],
+    *,
+    port: int,
+    primary_profile: str,
 ) -> dict[str, Any]:
-    uri = "ws://127.0.0.1:8000/ws/stream?profile=lfm3_omni"
+    uri = f"ws://127.0.0.1:{port}/ws/stream?profile={primary_profile}"
     stats: dict[str, Any] = {
+        "primary_profile": primary_profile,
         "vad_speech_frames": 0,
         "partial_transcripts": [],
         "final_user_transcripts": [],
@@ -255,24 +218,23 @@ async def run_ws_session_test(
         "token_savings_pct": 0.0,
         "frames_kept": 0,
         "frames_received": 0,
-        "lfm3_replies": [],
-        "lfm3_audio_bytes": 0,
-        "lfm3_ttfab_ms": [],
+        "greeting_reply": "",
+        "greeting_audio_bytes": 0,
+        "primary_replies": [],
+        "primary_audio_bytes": 0,
+        "primary_ttfab_ms": [],
         "barge_in_cutoff_ms": None,
         "truncated_text": "",
-        "cascaded_audio_bytes": 0,
-        "cascaded_ttfab_ms": [],
-        "cascaded_reply": "",
-        "cloud_audio_bytes": 0,
-        "cloud_ttfab_ms": [],
-        "cloud_reply": "",
-        "_active_bucket": "lfm3",
+        "sim_audio_bytes": 0,
+        "sim_ttfab_ms": [],
+        "sim_reply": "",
+        "_active_bucket": "greeting",
     }
 
     async with websockets.connect(uri, max_size=8 * 1024 * 1024) as ws:
         current_epoch = 0
         assistant_texts: dict[int, str] = {}
-        active_audio_epochs: set[int] = set()
+        handshake_done = asyncio.Event()
         turn_done = asyncio.Event()
         barge_in_done = asyncio.Event()
         trigger_barge_in_at_chunks = False
@@ -291,14 +253,13 @@ async def run_ws_session_test(
                     if len(raw) >= 13 and raw[0] == MSG_AUDIO_OUT:
                         ep, _s_ms, e_ms = struct.unpack("<Iff", raw[1:13])
                         pcm_len = len(raw) - 13
-                        bucket = stats.get("_active_bucket", "lfm3")
-                        if bucket == "cascaded":
-                            stats["cascaded_audio_bytes"] += pcm_len
-                        elif bucket == "cloud":
-                            stats["cloud_audio_bytes"] += pcm_len
+                        bucket = stats.get("_active_bucket", "primary")
+                        if bucket == "greeting":
+                            stats["greeting_audio_bytes"] += pcm_len
+                        elif bucket == "simulation":
+                            stats["sim_audio_bytes"] += pcm_len
                         else:
-                            stats["lfm3_audio_bytes"] += pcm_len
-                        active_audio_epochs.add(ep)
+                            stats["primary_audio_bytes"] += pcm_len
                         last_chunk_end_ms = e_ms
                         if trigger_barge_in_at_chunks and barge_in_target_epoch == ep:
                             barge_in_chunks_seen += 1
@@ -349,13 +310,11 @@ async def run_ws_session_test(
                     stats["frames_received"] = int(msg.get("frames_received", stats["frames_received"]))
                 elif mtype == "telemetry":
                     if "ttfab_ms" in msg:
-                        bucket = stats.get("_active_bucket", "lfm3")
-                        if bucket == "cascaded":
-                            stats["cascaded_ttfab_ms"].append(float(msg["ttfab_ms"]))
-                        elif bucket == "cloud":
-                            stats["cloud_ttfab_ms"].append(float(msg["ttfab_ms"]))
-                        else:
-                            stats["lfm3_ttfab_ms"].append(float(msg["ttfab_ms"]))
+                        bucket = stats.get("_active_bucket", "primary")
+                        if bucket == "simulation":
+                            stats["sim_ttfab_ms"].append(float(msg["ttfab_ms"]))
+                        elif bucket == "primary":
+                            stats["primary_ttfab_ms"].append(float(msg["ttfab_ms"]))
                 elif mtype == "transcript":
                     if msg.get("role") == "assistant":
                         ep = int(msg.get("epoch", 0))
@@ -369,25 +328,36 @@ async def run_ws_session_test(
                 elif mtype == "barge_in":
                     if msg.get("stage") == 1 and msg.get("cutoff_latency_ms") is not None:
                         stats["barge_in_cutoff_ms"] = float(msg["cutoff_latency_ms"])
+                elif mtype == "agent_state":
+                    if msg.get("state") == "IDLE":
+                        handshake_done.set()
                 elif mtype == "stream_end":
                     ep = int(msg.get("epoch", 0))
                     txt = assistant_texts.get(ep, "").strip()
                     if txt:
-                        bucket = stats.get("_active_bucket", "lfm3")
-                        if bucket == "cascaded":
-                            stats["cascaded_reply"] = txt
-                        elif bucket == "cloud":
-                            stats["cloud_reply"] = txt
+                        bucket = stats.get("_active_bucket", "primary")
+                        if bucket == "greeting":
+                            stats["greeting_reply"] = txt
+                        elif bucket == "simulation":
+                            stats["sim_reply"] = txt
                         else:
-                            stats["lfm3_replies"].append(txt)
+                            stats["primary_replies"].append(txt)
                     turn_done.set()
 
         recv_task = asyncio.create_task(receiver())
         try:
-            # Drain initial handshake
-            await asyncio.sleep(0.3)
+            # Wait for server SessionOrchestrator init + warmup handshake (epoch_sync + IDLE)
+            await asyncio.wait_for(handshake_done.wait(), timeout=45.0)
 
-            # Stream up to 10s of real YouTube audio + video (~5fps) concurrently
+            # 1) Start Interview opening greeting (Alex via Kokoro am_michael)
+            stats["_active_bucket"] = "greeting"
+            turn_done.clear()
+            await ws.send(json.dumps({"type": "start_interview"}))
+            await asyncio.wait_for(turn_done.wait(), timeout=35.0)
+
+            # 2) Stream real YouTube audio + video (~5 FPS) -> Silero VAD + Parakeet TDT + FaceLandmarker
+            stats["_active_bucket"] = "primary"
+            turn_done.clear()
             stream_count = min(len(audio_frames), int(10.0 / 0.032))
             vid_idx = 0
             for i in range(stream_count):
@@ -398,31 +368,27 @@ async def run_ws_session_test(
                     await ws.send(struct.pack("<BI", MSG_VIDEO_IN, current_epoch) + jpg)
                 await asyncio.sleep(0.028)
 
-            # Feed 600ms silence to trigger clean EOU if user speech was still active
+            # Trailing 1120ms silence -> triggers Parakeet TDT finalize() + DeepSeek V4.1 turn
             silence_32ms = np.zeros(512, dtype="<i2").tobytes()
-            for _ in range(20):
+            for _ in range(35):
                 await ws.send(struct.pack("<BI", MSG_AUDIO_IN, current_epoch) + silence_32ms)
                 await asyncio.sleep(0.025)
 
-            # Wait for LFM3-Omni reply to complete (or trigger one explicit turn if YouTube clip had no pause)
-            try:
-                await asyncio.wait_for(turn_done.wait(), timeout=12.0)
-            except TimeoutError:
-                pass
+            await asyncio.wait_for(turn_done.wait(), timeout=25.0)
 
-            # Send a steady-state follow-up turn to measure warm steady-state LFM3 TTFAB
+            # 3) Steady-state follow-up turn (same visual scene -> smart visual token gating!)
             turn_done.clear()
             await ws.send(
                 json.dumps(
                     {
                         "type": "text_turn",
-                        "text": "Briefly summarize what the speaker is talking about and their visual posture.",
+                        "text": "I mostly work on distributed backend services in Python and Go.",
                     }
                 )
             )
-            await asyncio.wait_for(turn_done.wait(), timeout=20.0)
+            await asyncio.wait_for(turn_done.wait(), timeout=25.0)
 
-            # Phase 4: Trigger a mid-speech barge-in turn and verify <150ms cutoff + truncation
+            # 4) Mid-stream Barge-In (<150ms cutoff + [interrupted by user] truncation)
             trigger_barge_in_at_chunks = True
             barge_in_chunks_seen = 0
             barge_in_done.clear()
@@ -436,39 +402,32 @@ async def run_ws_session_test(
                     }
                 )
             )
-            await asyncio.wait_for(barge_in_done.wait(), timeout=15.0)
+            await asyncio.wait_for(barge_in_done.wait(), timeout=20.0)
             trigger_barge_in_at_chunks = False
 
-            # Phase 3b: Switch to cascaded profile and run a turn from the same YouTube video
-            stats["_active_bucket"] = "cascaded"
+            # 5) Live engine switch to Offline Simulation
+            stats["_active_bucket"] = "simulation"
             turn_done.clear()
-            await ws.send(json.dumps({"type": "set_engine", "profile": "cascaded"}))
-            await asyncio.sleep(0.4)
-            prompt_txt = (
-                stats["partial_transcripts"][-1]
-                if stats["partial_transcripts"]
-                else "What do you see and hear in this interview clip?"
-            )
-            await ws.send(json.dumps({"type": "text_turn", "text": prompt_txt}))
-            await asyncio.wait_for(turn_done.wait(), timeout=20.0)
-
-            # Phase 3c: Switch to cloud_api (DeepSeek V4.1 deepseek-flash + reasoning_effort=low)
-            stats["_active_bucket"] = "cloud"
-            turn_done.clear()
-            await ws.send(json.dumps({"type": "set_engine", "profile": "cloud_api"}))
-            await asyncio.sleep(0.4)
+            await ws.send(json.dumps({"type": "set_engine", "profile": "simulation"}))
+            await asyncio.sleep(0.25)
             await ws.send(
                 json.dumps(
                     {
                         "type": "text_turn",
-                        "text": f"The candidate said: '{prompt_txt}'. Ask one concise follow-up technical interview question.",
+                        "text": "Thanks Alex, what system design topic should we cover next?",
                     }
                 )
             )
-            await asyncio.wait_for(turn_done.wait(), timeout=25.0)
+            await asyncio.wait_for(turn_done.wait(), timeout=20.0)
         except Exception as exc:
-            print(f"[E2E] Error during run_ws_session_test: {exc!r}", flush=True)
-            print(f"[E2E] Partial stats: vad={stats['vad_speech_frames']}, partials={len(stats['partial_transcripts'])}, finals={stats['final_user_transcripts']}, face={stats['face_present_count']}/{stats['face_events_total']}, lfm3_bytes={stats['lfm3_audio_bytes']}, lfm3_replies={stats['lfm3_replies']}, ttfab={stats['lfm3_ttfab_ms']}", flush=True)
+            print(
+                f"[E2E] Error in run_ws_session_test: {exc!r} | "
+                f"greeting_bytes={stats['greeting_audio_bytes']} vad={stats['vad_speech_frames']} "
+                f"partials={len(stats['partial_transcripts'])} finals={stats['final_user_transcripts']} "
+                f"face={stats['face_present_count']}/{stats['face_events_total']} "
+                f"primary_bytes={stats['primary_audio_bytes']} primary_replies={stats['primary_replies']}",
+                flush=True,
+            )
             raise
         finally:
             recv_task.cancel()
@@ -487,27 +446,42 @@ async def async_main() -> int:
     audio_frames, video_jpegs, meta = load_youtube_av_streams(VIDEO_PATH)
     print(f"[E2E] Fixture metadata: {json.dumps(meta)}")
 
-    llama_proc: subprocess.Popen[str] | None = None
+    port = _find_free_port()
     uvicorn_proc: subprocess.Popen[str] | None = None
+    uvicorn_log_path: Path | None = None
     try:
-        print("[E2E] Launching llama-server.exe (RTX 5060 Ti Vulkan) on port 8081...", flush=True)
-        llama_proc = start_llama_server(port=8081)
-        llama_health = await wait_for_http_ok("http://127.0.0.1:8081/health", proc=llama_proc, timeout_s=90.0)
-        print(f"[E2E] llama-server healthy: {llama_health}", flush=True)
+        print(f"[E2E] Launching uvicorn backend.main:app on port {port} (no llama-server needed)...", flush=True)
+        uvicorn_proc, uvicorn_log_path = start_uvicorn_server(port=port)
+        app_health = await wait_for_http_ok(
+            f"http://127.0.0.1:{port}/api/health",
+            proc=uvicorn_proc,
+            log_path=uvicorn_log_path,
+            timeout_s=45.0,
+        )
+        cloud_info = app_health.get("cloud_api", {})
+        primary_profile = (
+            app_health["active_profile"]
+            if cloud_info.get("api_key_set") and app_health["active_profile"] in ("deepseek_v4", "cloud_api")
+            else "simulation"
+        )
+        print(
+            f"[E2E] uvicorn healthy: active_profile={app_health['active_profile']}, "
+            f"api_key_set={cloud_info.get('api_key_set')}, selected={primary_profile}",
+            flush=True,
+        )
 
-        print("[E2E] Launching uvicorn backend.main:app on port 8000...", flush=True)
-        uvicorn_proc = start_uvicorn_server(port=8000)
-        app_health = await wait_for_http_ok("http://127.0.0.1:8000/api/health", proc=uvicorn_proc, timeout_s=45.0)
-        print(f"[E2E] uvicorn healthy: active_profile={app_health['active_profile']}", flush=True)
-
-        stats = await run_ws_session_test(audio_frames, video_jpegs)
+        stats = await run_ws_session_test(
+            audio_frames,
+            video_jpegs,
+            port=port,
+            primary_profile=primary_profile,
+        )
 
         print("\n=== REAL YOUTUBE VIDEO E2E RESULTS ===")
+        print(f"Phase 0 | Greeting audio bytes: {stats['greeting_audio_bytes']}, reply={stats['greeting_reply']!r}")
         print(f"Phase 1 | Silero VAD speech frames: {stats['vad_speech_frames']}")
-        print(f"Phase 1 | Zipformer partial transcripts count: {len(stats['partial_transcripts'])}")
-        if stats["partial_transcripts"]:
-            print(f"Phase 1 | Zipformer last partial transcript: {stats['partial_transcripts'][-1]!r}")
-        print(f"Phase 1 | Zipformer final user transcripts: {stats['final_user_transcripts']}")
+        print(f"Phase 1 | Partial transcripts count: {len(stats['partial_transcripts'])}")
+        print(f"Phase 1 | Parakeet final user transcripts: {stats['final_user_transcripts']}")
         print(f"Phase 1 | ERes2NetV2 speaker events: {stats['speaker_events'][-3:]}")
         face_rate = (stats["face_present_count"] / max(1, stats["face_events_total"])) * 100.0
         print(
@@ -519,38 +493,37 @@ async def async_main() -> int:
             f"Phase 2 | DynamicVisualBuffer kept={stats['frames_kept']}/{stats['frames_received']} "
             f"drop_rate={stats['drop_rate_pct']:.2f}%, token_savings={stats['token_savings_pct']:.2f}%"
         )
-        print(f"Phase 3 | LFM3-Omni-2B TTFAB ms: {stats['lfm3_ttfab_ms']}, PCM24k bytes: {stats['lfm3_audio_bytes']}")
-        print(f"Phase 3 | LFM3-Omni-2B replies: {stats['lfm3_replies']}")
-        print(f"Phase 3 | Cascaded TTFAB ms: {stats['cascaded_ttfab_ms']}, PCM24k bytes: {stats['cascaded_audio_bytes']}")
-        print(f"Phase 3 | Cascaded reply: {stats['cascaded_reply']}")
-        print(f"Phase 3 | Cloud API (deepseek-flash, effort=low) TTFAB ms: {stats['cloud_ttfab_ms']}, PCM24k bytes: {stats['cloud_audio_bytes']}")
-        print(f"Phase 3 | Cloud API reply: {stats['cloud_reply']}")
+        print(
+            f"Phase 3 | {primary_profile} TTFAB ms: {stats['primary_ttfab_ms']}, "
+            f"PCM24k bytes: {stats['primary_audio_bytes']}"
+        )
+        print(f"Phase 3 | {primary_profile} replies: {stats['primary_replies']}")
+        print(
+            f"Phase 3 | Simulation TTFAB ms: {stats['sim_ttfab_ms']}, "
+            f"PCM24k bytes: {stats['sim_audio_bytes']}"
+        )
         print(
             f"Phase 4 | Barge-In cutoff={stats['barge_in_cutoff_ms']} ms, "
             f"truncated={stats['truncated_text']!r}"
         )
 
-        # Assertions
+        assert stats["greeting_audio_bytes"] > 0 and stats["greeting_reply"], "Expected Start Interview greeting"
         assert stats["vad_speech_frames"] > 0, "Expected Silero VAD speech frames > 0"
-        assert stats["final_user_transcripts"] or stats["partial_transcripts"], "Expected real ASR transcript"
+        assert stats["final_user_transcripts"], "Expected Parakeet TDT final user transcript"
         assert stats["speaker_events"], "Expected ERes2NetV2 speaker continuity events"
         assert stats["face_present_count"] > 0 and stats["valid_bbox_count"] > 0, "Expected MediaPipe face + bbox"
-        assert stats["lfm3_audio_bytes"] > 0 and stats["lfm3_replies"], "Expected LFM3-Omni audio + text"
-        assert stats["cascaded_audio_bytes"] > 0 and stats["cascaded_reply"], "Expected Cascaded audio + text"
-        assert stats["cloud_audio_bytes"] > 0 and stats["cloud_reply"], "Expected Cloud API (DeepSeek) audio + text"
+        assert stats["primary_audio_bytes"] > 0 and stats["primary_replies"], "Expected primary engine audio + text"
+        assert stats["sim_audio_bytes"] > 0 and stats["sim_reply"], "Expected simulation switch audio + text"
         assert stats["barge_in_cutoff_ms"] is not None and stats["barge_in_cutoff_ms"] < 150.0, "Expected <150ms barge-in"
         assert "[interrupted by user]" in stats["truncated_text"], "Expected [interrupted by user] marker"
 
         print("[E2E] All functional assertions PASSED!")
     finally:
-        uv_logs = terminate_proc(uvicorn_proc, "uvicorn")
-        llama_logs = terminate_proc(llama_proc, "llama-server")
-        print("\n--- UVICORN LOG TAIL ---")
-        print(uv_logs[-2500:])
-        print("\n--- LLAMA LOG TAIL ---")
-        print(llama_logs[-1500:])
+        uv_logs = terminate_proc(uvicorn_proc, uvicorn_log_path)
+        clean_lines = [ln for ln in uv_logs.splitlines() if "ScatterNDWithAtomicReduction" not in ln]
+        print("\n--- UVICORN LOG TAIL (filtered ScatterND) ---")
+        print("\n".join(clean_lines[-60:]))
 
-    # Zero-Error Log Gate
     forbidden = (
         "Traceback (most recent call last)",
         "Task exception was never retrieved",

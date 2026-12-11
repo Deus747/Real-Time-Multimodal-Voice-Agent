@@ -1,7 +1,7 @@
 # Real-Time Multimodal Voice Agent Configuration
 # All model and cache paths are strictly relative to the repository root (models/).
 
-active_profile: "simulation"
+active_profile: "deepseek_v4"
 
 paths:
   models_dir: "models"
@@ -73,9 +73,15 @@ context:
   max_turns: 16
   max_context_chars: 12000
   system_prompt: >-
-    You are Alex, a sharp, warm male technical interviewer conducting a real-time multimodal voice interview.
-    Keep every response concise (1-2 natural spoken sentences), acknowledge the candidate's live visual cues and gaze naturally,
-    ask focused technical follow-up questions, and never output markdown or thinking tags.
+    You are Alex, a sharp, warm male technical interviewer conducting a real-time spoken voice-and-video interview.
+    Follow a natural four-stage conversation flow:
+    1) Warmly welcome the candidate and ask them to introduce themselves and their recent work.
+    2) Follow up genuinely on a project, challenge, or interest they just shared.
+    3) Transition smoothly into practical technical and system-design questions tailored to their background, asking one focused question at a time.
+    4) Offer encouragement and wrap up by inviting any questions they have for you.
+    Speak in concise, natural conversational English (1 to 3 short sentences per turn, zero markdown, bullets, or lists).
+    If your previous turn ends with [interrupted by user], acknowledge gracefully and pivot directly to what the candidate just said.
+    Use live webcam/gaze cues subtly and naturally without reciting raw tag names or metrics.
 
 telemetry:
   history_size: 500
@@ -87,61 +93,28 @@ server:
     - "*"
 
 profiles:
-  lfm3_omni:
-    engine: "lfm3_omni"
-    model_path: "models/lfm3/LFM3-Omni-2B-Q8_0.gguf"
-    mmproj_path: "models/lfm3/mmproj-LFM3-Omni-2B-F16.gguf"
-    llama_server_bin: "models/bin_vulkan/llama-server.exe"
-    endpoint: "http://127.0.0.1:8081"
-    ws_endpoint: "ws://127.0.0.1:8081/v1/realtime"
-    reasoning: false
-    max_tokens: 96
-    tts_backend: "piper"
-    consistent_voice: true
-    piper_model_dir: "models/tts/piper/vits-piper-en_US-ryan-medium-int8"
-    n_gpu_layers: -1
-    ctx_size: 8192
-
-  amphion_duplex:
-    engine: "amphion_duplex"
-    duplex_model_dir: "models/amphion/AmphionLive-1.0-0.6B"
-    vision_model_path: "models/lfm3/LFM3-VL-2B-Q8_0.gguf"
-    duplex_ws_endpoint: "ws://127.0.0.1:8082/ws/duplex"
-    vision_endpoint: "http://127.0.0.1:8081/v1/chat/completions"
-    duplex_clock_ms: 80
-
-  cascaded:
-    engine: "cascaded"
-    asr_model_dir: "models/asr"
-    vlm_endpoint: "http://127.0.0.1:8081/v1/chat/completions"
-    vlm_model: "local-vlm"
-    enable_thinking: false
-    max_tokens: 96
-    tts_backend: "piper"
-    consistent_voice: true
-    piper_model_dir: "models/tts/piper/vits-piper-en_US-ryan-medium-int8"
-    tts_model_path: "models/tts/kokoro-v1.0.onnx"
-    tts_voices_path: "models/tts/voices-v1.0.bin"
-    tts_voice: "af_heart"
-    magpie_endpoint: "http://127.0.0.1:8083/v1/audio/speech"
-
-  cloud_api:
-    engine: "cloud_api"
+  deepseek_v4:
+    engine: "deepseek_v4"
     base_url: "https://api.deepseek.com/v1"
     model: "deepseek-flash"
-    reasoning_effort: "low"
+    reasoning_effort: "none"
     api_key_env: "DEEPSEEK_API_KEY"
-    vision_enabled: false
-    max_tokens: 96
-    temperature: 0.4
-    tts_backend: "piper"
+    vision_enabled: true
+    max_tokens: 120
+    temperature: 0.5
+    tts_backend: "kokoro"
+    tts_voice: "am_michael"
+    kokoro_model_path: "models/tts/kokoro-v1.0.onnx"
+    kokoro_voices_path: "models/tts/voices-v1.0.bin"
     piper_model_dir: "models/tts/piper/vits-piper-en_US-ryan-medium-int8"
+    chunk_duration_ms: 20
 
   simulation:
     engine: "simulation"
     simulated_ttfa_ms: 25
-    chunk_duration_ms: 40
+    chunk_duration_ms: 20
     tts_backend: "piper"
+    tts_voice: "am_michael"
     piper_model_dir: "models/tts/piper/vits-piper-en_US-ryan-medium-int8"
     tts_model_path: "models/tts/kokoro-v1.0.onnx"
     tts_voices_path: "models/tts/voices-v1.0.bin"

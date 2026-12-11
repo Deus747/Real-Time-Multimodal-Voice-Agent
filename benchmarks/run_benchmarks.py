@@ -12,9 +12,18 @@ import time
 from pathlib import Path
 from typing import Any
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 import httpx
 import numpy as np
 
+from backend.inference.base import preload_cuda_onnx_dlls
+
+preload_cuda_onnx_dlls()
+
+from backend.audio.asr import StreamingASREngine
 from backend.audio.speaker_id import SpeakerContinuityTracker
 from backend.audio.turn_detector import TurnDetector
 from backend.audio.vad import VoiceActivityDetector
@@ -24,10 +33,10 @@ from backend.core.context import INTERRUPTION_MARKER, ConversationContextManager
 from backend.core.events import EpochCounter, FaceStateEvent, VADEvent
 from backend.core.telemetry import StageProfiler
 from backend.inference import (
-    CascadedEngine,
+    DeepSeekV4Engine,
     InferenceEngine,
     InferenceRequest,
-    LFM3OmniEngine,
+    KokoroONNXSynthesizer,
     SimulationEngine,
 )
 from backend.vision.face_features import FaceFeatureExtractor
@@ -325,6 +334,7 @@ async def benchmark_phase4(clips: SpeakerClipSet, runs: int) -> dict[str, Any]:
         config=cfg.barge_in,
         speaker_tracker=spk,
         profiler=StageProfiler(),
+        grace_period_ms=0.0,
     )
 
     # 1. Closed-mouth false barge-in suppression
@@ -345,7 +355,7 @@ async def benchmark_phase4(clips: SpeakerClipSet, runs: int) -> dict[str, Any]:
     await sim.warmup()
     cutoff_ms_list: list[float] = []
     face_open = FaceStateEvent(
-        epoch=1, face_present=True, mouth_state="actively_speaking", lip_motion_energy=0.015
+        epoch=1, face_present=True, mouth_state="actively_speaking", lip_motion_energy=0.015, jaw_open=0.25
     )
 
     for i in range(runs):
@@ -372,12 +382,13 @@ async def benchmark_phase4(clips: SpeakerClipSet, runs: int) -> dict[str, Any]:
             cancelled_epoch = True
 
         ctrl._cancel_callbacks = [_on_cancel]
+        voiced_frame = (np.sin(np.linspace(0, 20 * np.pi, 512)) * 9000).astype("<i2").tobytes()
         for _step in range(cfg.barge_in.onset_frames_required):
             vad_ev = VADEvent(epoch=cur_epoch, is_speech=True, probability=0.95, state="USER_SPEAKING")
             await ctrl.process_step(
                 vad_event=vad_ev,
                 face_state=face_open,
-                audio_pcm16=clips.speaker_b_test[:1024],
+                audio_pcm16=voiced_frame,
                 played_ms=80.0,
             )
         try:
@@ -412,94 +423,6 @@ async def benchmark_phase4(clips: SpeakerClipSet, runs: int) -> dict[str, Any]:
     }
 
 
-def start_managed_llama_server(port: int = 18081) -> tuple[subprocess.Popen[bytes], str]:
-    """Start llama-server.exe (Vulkan1 preferred on Blackwell, CUDA fallback) and wait until ready."""
-    vulkan_bin = MODELS_DIR / "bin_vulkan" / "llama-server.exe"
-    cuda_bin = MODELS_DIR / "bin" / "llama-server.exe"
-    if vulkan_bin.is_file():
-        bin_path = vulkan_bin
-        backend = "vulkan"
-    elif cuda_bin.is_file():
-        bin_path = cuda_bin
-        backend = "cuda"
-    else:
-        raise FileNotFoundError("Neither models/bin_vulkan/llama-server.exe nor models/bin/llama-server.exe exists")
-
-    model_path = MODELS_DIR / "lfm3" / "LFM3-Omni-2B-Q8_0.gguf"
-    mmproj_path = MODELS_DIR / "lfm3" / "mmproj-LFM3-Omni-2B-F16.gguf"
-    if not (model_path.is_file() and mmproj_path.is_file()):
-        raise FileNotFoundError("LFM3-Omni-2B GGUF or mmproj missing in models/lfm3/")
-
-    env = os.environ.copy()
-    env["PATH"] = f"{bin_path.parent};{env.get('PATH', '')}"
-
-    cmd = [
-        str(bin_path),
-        "-m",
-        str(model_path),
-        "--mmproj",
-        str(mmproj_path),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-        "--ctx-size",
-        "4096",
-        "--n-gpu-layers",
-        "99",
-        "--reasoning",
-        "off",
-        "--temp",
-        "0",
-        "--flash-attn",
-        "on",
-        "--parallel",
-        "2",
-    ]
-    if backend == "vulkan":
-        cmd.extend(["--device", "Vulkan1"])
-
-    log_path = REPO_ROOT / "benchmarks" / "results" / "llama_server_bench.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_fh = log_path.open("wb")
-
-    proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
-    proc._bench_log_fh = log_fh  # type: ignore[attr-defined]
-
-    url = f"http://127.0.0.1:{port}/health"
-    for _ in range(120):
-        if proc.poll() is not None:
-            raise RuntimeError(f"llama-server exited prematurely with code {proc.returncode}")
-        try:
-            if httpx.get(url, timeout=1.0).status_code == 200:
-                return proc, backend
-        except Exception:
-            pass
-        time.sleep(0.5)
-
-    proc.terminate()
-    raise TimeoutError("Timed out waiting for llama-server /health")
-
-
-def stop_managed_llama_server(proc: subprocess.Popen[bytes] | None) -> None:
-    if proc is None:
-        return
-    try:
-        proc.terminate()
-        proc.wait(timeout=5)
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-    fh = getattr(proc, "_bench_log_fh", None)
-    if fh is not None:
-        try:
-            fh.close()
-        except Exception:
-            pass
-
-
 def render_markdown_report(summary: dict[str, Any]) -> str:
     """Format benchmark_summary.json into a clean Markdown report table."""
     lines: list[str] = [
@@ -508,10 +431,10 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         f"- **Mode:** `{summary['mode']}`",
         f"- **Runs per Phase-3/4 metric:** `{summary['runs']}`",
         f"- **GPU:** `{summary['gpu'].get('name', 'N/A')}` "
-        f"(VRAM peak during LFM3-Omni-2B: `{summary.get('gpu_with_lfm3', {}).get('vram_used_mib', 'N/A')} / "
-        f"{summary['gpu'].get('vram_total_mib', 'N/A')} MiB`)",
+        f"(VRAM free: `{summary['gpu'].get('vram_total_mib', 'N/A')} MiB` total)",
+        f"- **Kokoro ONNX Provider:** `{summary.get('kokoro_provider', 'N/A')}`",
         "",
-        "## Phase 1: Audio Ingestion, VAD, Speaker Continuity & Turn Detection",
+        "## Phase 1: Audio Ingestion, VAD, Parakeet ASR, Speaker Continuity & Turn Detection",
         "",
         "| Module | Backend | Key Metric | Result |",
         "| :--- | :--- | :--- | :--- |",
@@ -522,6 +445,11 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         f"{p1['vad']['latency_ms']['p50']} ms / {p1['vad']['latency_ms']['p95']} ms "
         f"(speech detect {p1['vad']['speech_detection_rate_pct']}%) |"
     )
+    if "asr" in p1:
+        lines.append(
+            f"| Local Punctuated ASR | `{p1['asr']['backend']}` | Utterance finalize latency | "
+            f"{p1['asr']['finalize_ms']} ms |"
+        )
     lines.append(
         f"| Speaker Continuity | `{p1['speaker_id']['backend']}` | Same vs Diff cosine mean | "
         f"{p1['speaker_id']['same_speaker_mean_score']} vs {p1['speaker_id']['diff_speaker_mean_score']} "
@@ -592,76 +520,81 @@ async def run_all(mode: str, runs: int) -> dict[str, Any]:
     phase4 = await benchmark_phase4(clips, runs=max(10, runs))
 
     phase3: list[dict[str, Any]] = []
-    # Deterministic simulation baseline
-    sim_formant = SimulationEngine(simulated_ttfa_ms=25.0, inter_chunk_delay_ms=2.0, use_kokoro_if_available=False)
+    # 1. Deterministic Simulation with Male Piper Ryan
+    sim_piper = SimulationEngine(
+        simulated_ttfa_ms=25.0,
+        inter_chunk_delay_ms=2.0,
+        tts_backend="piper",
+        use_kokoro_if_available=False,
+    )
     phase3.append(
         await benchmark_inference_engine(
-            sim_formant, label="simulation_formant", runs=runs, include_image=True, warmup_turns=1
+            sim_piper, label="simulation_piper_ryan", runs=runs, include_image=True, warmup_turns=1
         )
     )
-    await sim_formant.close()
+    await sim_piper.close()
 
-    gpu_with_lfm3: dict[str, Any] = {}
-    server_backend = "none"
+    # 2. GPU-accelerated Kokoro ONNX (am_michael) single-clause & streaming benchmark
+    kokoro_provider = "unloaded"
+    kokoro = KokoroONNXSynthesizer(voice="am_michael")
+    if kokoro.is_available and await asyncio.to_thread(kokoro.load):
+        kokoro_provider = kokoro.active_provider
+        sim_kokoro = SimulationEngine(
+            simulated_ttfa_ms=15.0,
+            inter_chunk_delay_ms=2.0,
+            tts_backend="kokoro",
+            tts_voice="am_michael",
+            use_kokoro_if_available=True,
+        )
+        phase3.append(
+            await benchmark_inference_engine(
+                sim_kokoro, label="simulation_kokoro_gpu_am_michael", runs=runs, include_image=False, warmup_turns=2
+            )
+        )
+        await sim_kokoro.close()
+
+    # 3. Live DeepSeek V4.1 (deepseek-flash, reasoning_effort="none", native Vision + Kokoro am_michael)
     if mode == "full":
-        proc: subprocess.Popen[bytes] | None = None
-        port = 18081
-        try:
-            proc, server_backend = start_managed_llama_server(port=port)
-            gpu_with_lfm3 = query_gpu_info()
-            print(f"[BENCH] llama-server ready ({server_backend}), VRAM={gpu_with_lfm3.get('vram_used_mib')} MiB", flush=True)
+        ds_engine = DeepSeekV4Engine(
+            model="deepseek-flash",
+            reasoning_effort="none",
+            vision_enabled=True,
+            tts_backend="kokoro",
+            tts_voice="am_michael",
+        )
+        if ds_engine.api_key_set:
+            res_ds = await benchmark_inference_engine(
+                ds_engine, label="deepseek_v4_flash_vision_kokoro", runs=runs, include_image=True, warmup_turns=2
+            )
+            print(
+                f"[BENCH] deepseek_v4_flash_vision_kokoro P50={res_ds['ttfab_ms']['p50']}ms "
+                f"P95={res_ds['ttfab_ms']['p95']}ms",
+                flush=True,
+            )
+            phase3.append(res_ds)
+        await ds_engine.close()
 
-            # 1. LFM3-Omni-2B persistent warm /v1/realtime + speculative visual state cache
-            lfm_rt = LFM3OmniEngine(
-                endpoint=f"http://127.0.0.1:{port}",
-                ws_endpoint=f"ws://127.0.0.1:{port}/v1/realtime",
-                prefer_realtime_ws=True,
-            )
-            await lfm_rt.warmup()
-            await lfm_rt.update_visual_context([make_sample_jpeg((45, 175, 70), size=384)])
-            res_rt = await benchmark_inference_engine(
-                lfm_rt, label="lfm3_omni_realtime_warm", runs=runs, include_image=True, warmup_turns=2
-            )
-            print(f"[BENCH] lfm3_omni_realtime_warm P50={res_rt['ttfab_ms']['p50']}ms P95={res_rt['ttfab_ms']['p95']}ms", flush=True)
-            phase3.append(res_rt)
-            await lfm_rt.close()
-
-            # 2. LFM3-Omni-2B cold-keyframe HTTP SSE multimodal + micro-clause Piper TTS
-            lfm_mm = LFM3OmniEngine(
-                endpoint=f"http://127.0.0.1:{port}",
-                ws_endpoint=f"ws://127.0.0.1:{port}/v1/realtime",
-                prefer_realtime_ws=False,
-            )
-            res_mm = await benchmark_inference_engine(
-                lfm_mm, label="lfm3_omni_http_piper", runs=runs, include_image=True, warmup_turns=2
-            )
-            print(f"[BENCH] lfm3_omni_http_piper P50={res_mm['ttfab_ms']['p50']}ms P95={res_mm['ttfab_ms']['p95']}ms", flush=True)
-            phase3.append(res_mm)
-            await lfm_mm.close()
-
-            # 3. Cascaded VLM streaming + micro-clause ClauseSplitter + fast Piper ONNX TTS
-            cascaded_piper = CascadedEngine(
-                vlm_endpoint=f"http://127.0.0.1:{port}/v1/chat/completions",
-                vlm_model="LFM3-Omni-2B",
-                enable_thinking=False,
-                tts_backend="piper",
-                first_clause_words=4,
-            )
-            res_cas = await benchmark_inference_engine(
-                cascaded_piper, label="cascaded_vlm_piper", runs=runs, include_image=True, warmup_turns=2
-            )
-            print(f"[BENCH] cascaded_vlm_piper P50={res_cas['ttfab_ms']['p50']}ms P95={res_cas['ttfab_ms']['p95']}ms", flush=True)
-            phase3.append(res_cas)
-            await cascaded_piper.close()
-        finally:
-            stop_managed_llama_server(proc)
+    # Record Parakeet TDT latency on a 2s clip
+    asr = StreamingASREngine()
+    if asr.is_ready:
+        sample_pcm = (
+            clips.speaker_a_enroll[: 16000 * 2 * 2]
+            if getattr(clips, "speaker_a_enroll", b"")
+            else np.zeros(16000, dtype=np.int16).tobytes()
+        )
+        asr.accept_pcm16(sample_pcm)
+        t_asr0 = time.perf_counter()
+        _ = asr.finalize()
+        phase1["asr"] = {
+            "backend": asr.backend,
+            "finalize_ms": round((time.perf_counter() - t_asr0) * 1000.0, 2),
+        }
 
     summary: dict[str, Any] = {
         "mode": mode,
         "runs": runs,
-        "llama_server_backend": server_backend,
+        "kokoro_provider": kokoro_provider,
         "gpu": gpu_baseline,
-        "gpu_with_lfm3": gpu_with_lfm3,
         "phase1": phase1,
         "phase2": phase2,
         "phase3": phase3,

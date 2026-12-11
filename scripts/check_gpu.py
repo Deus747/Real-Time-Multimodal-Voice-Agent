@@ -95,9 +95,9 @@ def check_models_inventory() -> dict[str, Any]:
         "smart_turn_v3": MODELS_DIR / "turn" / "smart_turn_v3.onnx",
         "kokoro_onnx": MODELS_DIR / "tts" / "kokoro-v1.0.onnx",
         "kokoro_voices": MODELS_DIR / "tts" / "voices-v1.0.bin",
-        "lfm3_omni_gguf": MODELS_DIR / "lfm3" / "LFM3-Omni-2B-Q8_0.gguf",
-        "lfm3_mmproj": MODELS_DIR / "lfm3" / "mmproj-LFM3-Omni-2B-F16.gguf",
-        "llama_server_bin": MODELS_DIR / "bin" / "llama-server.exe",
+        "piper_ryan": MODELS_DIR / "tts" / "piper" / "vits-piper-en_US-ryan-medium-int8" / "en_US-ryan-medium.onnx",
+        "parakeet_tdt": MODELS_DIR / "asr" / "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8" / "encoder.int8.onnx",
+        "zipformer_partials": MODELS_DIR / "asr" / "sherpa-onnx-streaming-zipformer-en-2023-06-26" / "tokens.txt",
     }
     inventory: dict[str, Any] = {}
     for key, path in expected.items():
