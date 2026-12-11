@@ -22,8 +22,8 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     this._activeEpoch = 0;
     this._playedSourceSamples = 0;
 
-    // 60ms jitter pre-buffer (1440 samples @ 24kHz)
-    this._prebufferSamples = Math.round(this._sourceRate * 0.06);
+    // 24ms jitter pre-buffer (576 samples @ 24kHz) for snappy first-audio start
+    this._prebufferSamples = Math.round(this._sourceRate * 0.024);
     this._buffering = true;
     this._streamEnded = false;
 

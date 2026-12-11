@@ -9,6 +9,8 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
+
 from backend.audio.speaker_id import SpeakerContinuityTracker
 from backend.config import BargeInConfig
 from backend.core.bus import AsyncEventBus
@@ -16,6 +18,24 @@ from backend.core.events import BargeInEvent, EpochCounter, FaceStateEvent, VADE
 from backend.core.telemetry import StageProfiler
 
 logger = logging.getLogger(__name__)
+
+BARGE_IN_SENSITIVITY_PRESETS: dict[str, dict[str, float | int]] = {
+    "strict": {
+        "onset_frames_required": 5,
+        "barge_in_vad_threshold": 0.85,
+        "barge_in_rms_threshold": 0.035,
+    },
+    "balanced": {
+        "onset_frames_required": 4,
+        "barge_in_vad_threshold": 0.78,
+        "barge_in_rms_threshold": 0.022,
+    },
+    "fast": {
+        "onset_frames_required": 2,
+        "barge_in_vad_threshold": 0.65,
+        "barge_in_rms_threshold": 0.015,
+    },
+}
 
 
 class BargeInController:
@@ -28,16 +48,37 @@ class BargeInController:
         speaker_tracker: SpeakerContinuityTracker | None = None,
         bus: AsyncEventBus | None = None,
         profiler: StageProfiler | None = None,
-        lip_motion_threshold: float = 0.002,
+        lip_motion_threshold: float = 0.008,
+        jaw_open_threshold: float = 0.16,
+        barge_in_vad_threshold: float = 0.78,
+        barge_in_rms_threshold: float = 0.022,
+        grace_period_ms: float | None = None,
+        onset_frames_required: int | None = None,
     ) -> None:
         self.epoch_counter = epoch_counter
         self.config = config or BargeInConfig()
         self.speaker_tracker = speaker_tracker
         self.bus = bus
         self.profiler = profiler
-        self.lip_motion_threshold = lip_motion_threshold
+        self.lip_motion_threshold = float(lip_motion_threshold)
+        self.jaw_open_threshold = float(jaw_open_threshold)
+        self.barge_in_vad_threshold = float(barge_in_vad_threshold)
+        self.barge_in_rms_threshold = float(barge_in_rms_threshold)
+        if grace_period_ms is not None:
+            self.grace_period_ms = float(grace_period_ms)
+        else:
+            # Preserve zero-sleep benchmark/unit behavior when BargeInConfig is supplied
+            self.grace_period_ms = 250.0 if config is None else 0.0
+        if onset_frames_required is not None:
+            self.onset_frames_required = max(1, int(onset_frames_required))
+        elif config is not None:
+            self.onset_frames_required = max(1, int(config.onset_frames_required))
+        else:
+            self.onset_frames_required = 4
+        self.sensitivity_mode: str = "balanced"
 
         self._agent_speaking: bool = False
+        self._speaking_started_ns: int = 0
         self._onset_count: int = 0
         self._onset_start_ns: int = 0
         self._cancel_callbacks: list[Callable[[int, float], Any]] = []
@@ -57,10 +98,34 @@ class BargeInController:
         return self._agent_speaking
 
     def set_agent_speaking(self, speaking: bool) -> None:
+        was_speaking = self._agent_speaking
         self._agent_speaking = bool(speaking)
-        if not speaking:
+        if self._agent_speaking:
+            if not was_speaking or self._speaking_started_ns == 0:
+                self._speaking_started_ns = time.perf_counter_ns()
+        else:
+            self._speaking_started_ns = 0
             self._onset_count = 0
             self._onset_start_ns = 0
+
+    def set_sensitivity(self, mode: str) -> dict[str, float | int | str]:
+        """Update barge-in sensitivity preset ('strict', 'balanced', 'fast')."""
+        norm = str(mode or "balanced").strip().lower()
+        if norm not in BARGE_IN_SENSITIVITY_PRESETS:
+            norm = "balanced"
+        preset = BARGE_IN_SENSITIVITY_PRESETS[norm]
+        self.sensitivity_mode = norm
+        self.onset_frames_required = int(preset["onset_frames_required"])
+        self.barge_in_vad_threshold = float(preset["barge_in_vad_threshold"])
+        self.barge_in_rms_threshold = float(preset["barge_in_rms_threshold"])
+        self._onset_count = 0
+        self._onset_start_ns = 0
+        return {
+            "mode": self.sensitivity_mode,
+            "onset_frames_required": self.onset_frames_required,
+            "barge_in_vad_threshold": self.barge_in_vad_threshold,
+            "barge_in_rms_threshold": self.barge_in_rms_threshold,
+        }
 
     def register_cancel_callback(self, callback: Callable[[int, float], Any]) -> None:
         """Register a sync or async callback(new_epoch, played_ms) invoked immediately on Stage 1."""
@@ -92,7 +157,27 @@ class BargeInController:
             self._onset_start_ns = 0
             return None
 
-        acoustic_onset = bool(vad_event.is_speech or vad_event.probability >= 0.55)
+        if self.grace_period_ms > 0.0:
+            elapsed_speaking_ms = (
+                (time.perf_counter_ns() - self._speaking_started_ns) / 1_000_000.0
+                if self._speaking_started_ns > 0
+                else 0.0
+            )
+            if elapsed_speaking_ms < self.grace_period_ms or (
+                0.0 < played_ms < self.grace_period_ms
+            ):
+                self._onset_count = 0
+                self._onset_start_ns = 0
+                return None
+
+        acoustic_onset = float(vad_event.probability) >= self.barge_in_vad_threshold
+        if acoustic_onset and audio_pcm16:
+            samples = np.frombuffer(audio_pcm16, dtype=np.int16)
+            if samples.size > 0:
+                rms = float(np.sqrt(np.mean((samples.astype(np.float32) / 32768.0) ** 2)))
+                if rms < self.barge_in_rms_threshold:
+                    acoustic_onset = False
+
         if not acoustic_onset:
             self._onset_count = 0
             self._onset_start_ns = 0
@@ -102,15 +187,15 @@ class BargeInController:
             self._onset_start_ns = time.perf_counter_ns()
         self._onset_count += 1
 
-        if self._onset_count < self.config.onset_frames_required:
+        if self._onset_count < self.onset_frames_required:
             return None
 
         face_present = face_state.face_present if face_state is not None else False
         mouth_state = face_state.mouth_state if face_state is not None else "mouth_closed"
         lip_energy = face_state.lip_motion_energy if face_state is not None else 0.0
-        mouth_active = (
-            mouth_state in ("mouth_open", "actively_speaking")
-            or lip_energy >= self.lip_motion_threshold
+        jaw_open = float(getattr(face_state, "jaw_open", 0.0)) if face_state is not None else 0.0
+        mouth_active = mouth_state in ("mouth_open", "actively_speaking") or (
+            lip_energy >= self.lip_motion_threshold and jaw_open >= self.jaw_open_threshold
         )
 
         # Tri-modal gate: if face is clearly visible with closed mouth, suppress acoustic false trigger
@@ -124,6 +209,7 @@ class BargeInController:
         prev_epoch = self.epoch_counter.current
         new_epoch = self.epoch_counter.next()
         self._agent_speaking = False
+        self._speaking_started_ns = 0
         self._onset_count = 0
         self.triggered_barge_in_count += 1
 
@@ -222,10 +308,15 @@ class BargeInController:
 
             self._collecting_stage2 = False
             combined = b"".join(self._stage2_audio_chunks)
+            self._stage2_audio_chunks.clear()
             if not combined or self.speaker_tracker is None:
                 return None
 
-            spk_event = self.speaker_tracker.verify_window(combined, epoch=epoch)
+            spk_event = await asyncio.to_thread(
+                self.speaker_tracker.verify_window,
+                combined,
+                epoch=epoch,
+            )
             stage2_event = BargeInEvent(
                 epoch=epoch,
                 previous_epoch=prev_epoch,

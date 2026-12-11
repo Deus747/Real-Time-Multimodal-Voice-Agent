@@ -18,6 +18,7 @@
   const btnClearLog = document.getElementById("btn-clear-log");
   const transportSelect = document.getElementById("transport-select");
   const engineSelect = document.getElementById("engine-select");
+  const bargeInSelect = document.getElementById("barge-in-select");
   const connBadge = document.getElementById("conn-badge");
   const connDot = document.getElementById("connection-dot");
 
@@ -45,6 +46,7 @@
 
   // State
   let connected = false;
+  let connecting = false;
   let muted = false;
   let activeEpoch = 0;
   let currentPlayedMs = 0;
@@ -60,6 +62,7 @@
   let captureNode = null;
   let playbackCtx = null;
   let playbackNode = null;
+  let playbackMixDest = null;
   let videoTimer = null;
   let videoSendCanvas = document.createElement("canvas");
   let videoSendCtx = videoSendCanvas.getContext("2d");
@@ -69,6 +72,10 @@
   let userSelectedEngine = false;
   let trackerTarget = null;
   let trackerSmooth = null;
+  let lastRmsDomAt = 0;
+  let lastVadDomAt = 0;
+  let lastFaceDomAt = 0;
+  const DOM_THROTTLE_MS = 66; // ~15Hz DOM updates keep 60fps Canvas crisp
 
   // Global Wave 3 Avatar Hooks
   const avatarListeners = {
@@ -94,6 +101,22 @@
       if (avatarListeners[hookName]) {
         avatarListeners[hookName].push(fn);
       }
+    },
+  };
+
+  window.AgentRecorderBridge = {
+    getSnapshot() {
+      return {
+        connected,
+        engine: engineSelect ? engineSelect.value : "simulation",
+        bargeInMode: bargeInSelect ? bargeInSelect.value : "balanced",
+        activeEpoch,
+        agentState: currentAgentState,
+        agentRms: currentAgentRms,
+        faceState: currentFaceState,
+        micStream: mediaStream,
+        playbackMixStream: playbackMixDest ? playbackMixDest.stream : null,
+      };
     },
   };
 
@@ -135,16 +158,24 @@
     await playbackCtx.audioWorklet.addModule("/worklets/playback-processor.js");
     playbackNode = new AudioWorkletNode(playbackCtx, "playback-processor");
     playbackNode.connect(playbackCtx.destination);
+    if (typeof playbackCtx.createMediaStreamDestination === "function") {
+      playbackMixDest = playbackCtx.createMediaStreamDestination();
+      playbackNode.connect(playbackMixDest);
+    }
     playbackNode.port.postMessage({ type: "set_epoch", epoch: activeEpoch });
 
     playbackNode.port.onmessage = (ev) => {
       const msg = ev.data;
       if (!msg) return;
       if (msg.type === "rms") {
-        document.getElementById("rms-badge").textContent = `RMS: ${msg.rms.toFixed(2)}`;
-        document.getElementById("played-ms-badge").textContent = `Played: ${Math.round(msg.playedMs)} ms`;
         currentPlayedMs = msg.playedMs;
         window.AgentAvatarHooks.onAgentRms(msg.rms);
+        const now = performance.now();
+        if (now - lastRmsDomAt >= DOM_THROTTLE_MS) {
+          lastRmsDomAt = now;
+          document.getElementById("rms-badge").textContent = `RMS: ${msg.rms.toFixed(2)}`;
+          document.getElementById("played-ms-badge").textContent = `Played: ${Math.round(msg.playedMs)} ms`;
+        }
       } else if (msg.type === "ack") {
         currentPlayedMs = msg.playedMs;
         sendJsonControl({ type: "playback_ack", epoch: msg.epoch, played_ms: msg.playedMs });
@@ -231,6 +262,32 @@
     rtcDataChannel = rtcPc.createDataChannel("av_control", { ordered: true });
     rtcDataChannel.binaryType = "arraybuffer";
     rtcDataChannel.onmessage = handleServerMessage;
+    rtcDataChannel.onclose = () => {
+      if (connected) disconnect();
+    };
+    rtcPc.onconnectionstatechange = () => {
+      if (
+        rtcPc &&
+        (rtcPc.connectionState === "failed" ||
+          rtcPc.connectionState === "closed" ||
+          rtcPc.connectionState === "disconnected") &&
+        connected
+      ) {
+        disconnect();
+      }
+    };
+
+    const dcReady = new Promise((resolve) => {
+      if (rtcDataChannel.readyState === "open") {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(resolve, 2500);
+      rtcDataChannel.onopen = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
 
     if (mediaStream) {
       mediaStream.getTracks().forEach((track) => rtcPc.addTrack(track, mediaStream));
@@ -254,6 +311,7 @@
     }
     const answer = await resp.json();
     await rtcPc.setRemoteDescription(new RTCSessionDescription(answer));
+    await dcReady;
   }
 
   function handleServerMessage(event) {
@@ -369,6 +427,10 @@
     vadHistory.push(prob);
     if (vadHistory.length > 120) vadHistory.shift();
 
+    const now = performance.now();
+    if (now - lastVadDomAt < DOM_THROTTLE_MS) return;
+    lastVadDomAt = now;
+
     document.getElementById("kpi-vad-prob").textContent = prob.toFixed(2);
     const pill = document.getElementById("vad-state-pill");
     pill.textContent = data.state || "IDLE";
@@ -376,6 +438,13 @@
   }
 
   function updateFaceHud(data) {
+    trackerTarget = data;
+    window.AgentAvatarHooks.onFaceState(data);
+
+    const now = performance.now();
+    if (now - lastFaceDomAt < DOM_THROTTLE_MS) return;
+    lastFaceDomAt = now;
+
     const present = Boolean(data.face_present);
     const badge = document.getElementById("face-present-badge");
     badge.textContent = present ? "FACE LOCKED" : "NO FACE";
@@ -388,9 +457,6 @@
     document.getElementById("pose-roll").textContent = `${Number(data.roll || 0).toFixed(1)}°`;
     document.getElementById("pose-mar").textContent =
       `${Number(data.mar || 0).toFixed(2)} / ${Number(data.jaw_open || 0).toFixed(2)}`;
-
-    trackerTarget = data;
-    window.AgentAvatarHooks.onFaceState(data);
   }
 
   function lerpVal(a, b, t) {
@@ -833,6 +899,8 @@
   }
 
   async function connect() {
+    if (connecting || connected) return;
+    connecting = true;
     setConnectionUI(false, "CONNECTING...");
     if (!userSelectedEngine) {
       await syncActiveEngineFromServer();
@@ -865,6 +933,9 @@
         await connectWebSocket();
       }
       setConnectionUI(true, `LIVE (${transportSelect.value.toUpperCase()})`);
+      if (bargeInSelect) {
+        sendJsonControl({ type: "set_barge_in_sensitivity", mode: bargeInSelect.value });
+      }
       if (mediaStream) {
         startVideoFramePump();
       }
@@ -873,31 +944,56 @@
       await disconnect();
       connBadge.textContent = "ERROR";
       connBadge.className = "pill pill-danger";
+    } finally {
+      connecting = false;
     }
   }
 
   async function disconnect() {
     connected = false;
+    muted = false;
+    btnMute.textContent = "Mute Mic";
+    trackerTarget = null;
+    trackerSmooth = null;
+    lastRmsDomAt = 0;
+    lastVadDomAt = 0;
+    lastFaceDomAt = 0;
     if (videoTimer) {
       clearInterval(videoTimer);
       videoTimer = null;
     }
     if (ws) {
+      ws.onclose = null;
+      ws.onmessage = null;
       ws.close();
       ws = null;
     }
     if (rtcDataChannel) {
+      rtcDataChannel.onclose = null;
+      rtcDataChannel.onmessage = null;
       rtcDataChannel.close();
       rtcDataChannel = null;
     }
     if (rtcPc) {
+      rtcPc.onconnectionstatechange = null;
       rtcPc.close();
       rtcPc = null;
+    }
+    if (captureNode) {
+      captureNode.port.onmessage = null;
+      try { captureNode.disconnect(); } catch (_) {}
+      captureNode = null;
     }
     if (captureCtx) {
       await captureCtx.close();
       captureCtx = null;
     }
+    if (playbackNode) {
+      playbackNode.port.onmessage = null;
+      try { playbackNode.disconnect(); } catch (_) {}
+      playbackNode = null;
+    }
+    playbackMixDest = null;
     if (playbackCtx) {
       await playbackCtx.close();
       playbackCtx = null;
@@ -977,6 +1073,14 @@
       connBadge.textContent = `READY (${profile.toUpperCase()})`;
     }
   });
+
+  if (bargeInSelect) {
+    bargeInSelect.addEventListener("change", () => {
+      if (connected) {
+        sendJsonControl({ type: "set_barge_in_sensitivity", mode: bargeInSelect.value });
+      }
+    });
+  }
 
   if (btnCloudDrawer && cloudDrawer) {
     btnCloudDrawer.addEventListener("click", () => {

@@ -70,6 +70,9 @@ def test_api_health_engine_switch_and_frontend_static() -> None:
         assert 'id="btn-save-cloud"' in idx.text
         assert 'id="cloud-reasoning-effort"' in idx.text
         assert 'value="deepseek-flash"' in idx.text
+        assert 'id="barge-in-select"' in idx.text
+        assert 'id="btn-record"' in idx.text
+        assert 'id="rec-mode-select"' in idx.text
         assert "AI Technical Interviewer" in idx.text
 
         app_js = client.get("/app.js")
@@ -80,6 +83,10 @@ def test_api_health_engine_switch_and_frontend_static() -> None:
         avatar_js = client.get("/avatar.js")
         assert avatar_js.status_code == 200
         assert "AvatarRigActive" in avatar_js.text
+
+        recorder_js = client.get("/recorder.js")
+        assert recorder_js.status_code == 200
+        assert "multimodal_voice_agent_demo_" in recorder_js.text
 
         for name in ("neutral", "blink", "mouth_mid", "mouth_open", "eyes_left", "eyes_right"):
             asset_resp = client.get(f"/assets/avatar/{name}.jpg")
@@ -163,7 +170,14 @@ def test_websocket_stream_av_and_barge_in_truncation() -> None:
             assert "bbox" in face_msg and "mouth_box" in face_msg
             assert "mouth_points" in face_msg and "landmarks_subset" in face_msg
 
-            # 2) Send a speech frame (binary 0x01) to verify VAD telemetry
+            # 2) Send barge-in sensitivity toggle (strict) and verify ACK
+            ws.send_text(json.dumps({"type": "set_barge_in_sensitivity", "mode": "strict"}))
+            sens_msg = json.loads(ws.receive_text())
+            assert sens_msg["type"] == "barge_in_sensitivity"
+            assert sens_msg["mode"] == "strict"
+            assert sens_msg["onset_frames_required"] == 5
+
+            # 3) Send a speech frame (binary 0x01) to verify VAD telemetry
             speech_frame = _make_speech_frames(1)[0]
             ws.send_bytes(struct.pack("<BI", 0x01, m1["epoch"]) + speech_frame)
             vad_msg = json.loads(ws.receive_text())

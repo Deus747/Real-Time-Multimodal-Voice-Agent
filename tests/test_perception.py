@@ -325,6 +325,30 @@ def test_turn_detector_av_mouth_fusion() -> None:
     assert ev_closed.is_turn_complete is True
     assert ev_open.is_turn_complete is False
 
+    # Short-circuit <80ms silence in <1ms without running ONNX
+    ev_short = detector.evaluate(
+        audio,
+        silence_duration_ms=40.0,
+        speech_duration_ms=500.0,
+        face_state=face_closed,
+        epoch=1,
+    )
+    assert ev_short.is_turn_complete is False
+    assert ev_short.eou_reason == "silence_below_min"
+    assert ev_short.latency_ms < 1.0
+
+    # Deterministic upper-bound commit in <1ms
+    ev_upper = detector.evaluate(
+        audio,
+        silence_duration_ms=350.0,
+        speech_duration_ms=500.0,
+        face_state=face_closed,
+        epoch=1,
+    )
+    assert ev_upper.is_turn_complete is True
+    assert ev_upper.eou_reason == "silence_upper_bound"
+    assert ev_upper.latency_ms < 1.0
+
 
 # ---------------------------------------------------------------------------
 # 8. Dynamic Visual Buffer (>85% Static Drop + 100% Scene Change Capture)
@@ -562,3 +586,143 @@ async def test_barge_in_audio_only_fallback_when_face_absent() -> None:
     assert ev.epoch == 6
     assert ev.reason == "audio_only_face_absent"
     await controller.close()
+
+
+@pytest.mark.asyncio
+async def test_barge_in_balanced_sensitivity_rejects_echo_and_transients() -> None:
+    epoch_counter = EpochCounter(initial=1)
+    controller = BargeInController(epoch_counter=epoch_counter, grace_period_ms=0.0)
+    assert controller.onset_frames_required == 4
+    assert controller.barge_in_vad_threshold == pytest.approx(0.78)
+    assert controller.barge_in_rms_threshold == pytest.approx(0.022)
+
+    loud_voice = _synth_voice_pcm16(130.0, duration_s=0.3, amplitude=0.30, seed=21)
+    quiet_echo = _synth_voice_pcm16(130.0, duration_s=0.3, amplitude=0.005, seed=22)
+    open_face = FaceStateEvent(
+        epoch=1, face_present=True, mouth_state="actively_speaking", lip_motion_energy=0.012, jaw_open=0.30
+    )
+    micro_face = FaceStateEvent(
+        epoch=1, face_present=True, mouth_state="mouth_closed", lip_motion_energy=0.005, jaw_open=0.10
+    )
+
+    controller.set_agent_speaking(True)
+
+    # 1) Low-RMS residual speaker echo rejected even if VAD probability is high
+    high_vad = VADEvent(epoch=1, is_speech=True, probability=0.90, state="USER_SPEAKING")
+    for _ in range(6):
+        assert (
+            await controller.process_step(
+                vad_event=high_vad, face_state=open_face, audio_pcm16=quiet_echo[:1024], played_ms=400.0
+            )
+            is None
+        )
+
+    # 2) Moderate VAD probability (<0.78) rejected even when is_speech=True
+    mid_vad = VADEvent(epoch=1, is_speech=True, probability=0.60, state="USER_SPEAKING")
+    for _ in range(6):
+        assert (
+            await controller.process_step(
+                vad_event=mid_vad, face_state=open_face, audio_pcm16=loud_voice[:1024], played_ms=420.0
+            )
+            is None
+        )
+
+    # 3) 2-frame transient rejected under balanced 4-frame onset requirement
+    for _ in range(2):
+        assert (
+            await controller.process_step(
+                vad_event=high_vad, face_state=open_face, audio_pcm16=loud_voice[:1024], played_ms=440.0
+            )
+            is None
+        )
+    silence_vad = VADEvent(epoch=1, is_speech=False, probability=0.05, state="SILENT")
+    await controller.process_step(vad_event=silence_vad, face_state=open_face)
+
+    # 4) Closed-mouth micro-expression suppressed
+    for _ in range(4):
+        assert (
+            await controller.process_step(
+                vad_event=high_vad, face_state=micro_face, audio_pcm16=loud_voice[:1024], played_ms=460.0
+            )
+            is None
+        )
+    assert controller.suppressed_false_barge_in >= 1
+    await controller.process_step(vad_event=silence_vad, face_state=micro_face)
+
+    # 5) 4 consecutive loud open-mouth frames trigger in <150ms
+    t0 = time.perf_counter_ns()
+    triggered = None
+    for idx in range(4):
+        chunk = loud_voice[idx * 1024 : (idx + 1) * 1024]
+        triggered = await controller.process_step(
+            vad_event=high_vad, face_state=open_face, audio_pcm16=chunk, played_ms=500.0 + idx * 32.0
+        )
+    elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+    assert triggered is not None
+    assert elapsed_ms < 150.0
+
+    # 6) AEC grace window + sensitivity preset updates
+    grace_ctrl = BargeInController(epoch_counter=EpochCounter(1), grace_period_ms=250.0)
+    grace_ctrl.set_agent_speaking(True)
+    for _ in range(5):
+        assert (
+            await grace_ctrl.process_step(
+                vad_event=high_vad, face_state=open_face, audio_pcm16=loud_voice[:1024], played_ms=120.0
+            )
+            is None
+        )
+    strict_cfg = grace_ctrl.set_sensitivity("strict")
+    assert strict_cfg["onset_frames_required"] == 5
+    assert strict_cfg["barge_in_vad_threshold"] == pytest.approx(0.85)
+    assert strict_cfg["barge_in_rms_threshold"] == pytest.approx(0.035)
+    fast_cfg = grace_ctrl.set_sensitivity("fast")
+    assert fast_cfg["onset_frames_required"] == 2
+    assert fast_cfg["barge_in_vad_threshold"] == pytest.approx(0.65)
+    assert fast_cfg["barge_in_rms_threshold"] == pytest.approx(0.015)
+
+    await controller.close()
+    await grace_ctrl.close()
+
+
+@pytest.mark.asyncio
+async def test_session_handle_audio_frame_nonblocking() -> None:
+    from backend.config import load_config
+    from backend.core.session import SessionOrchestrator
+
+    cfg = load_config()
+    cfg.profiles["simulation"]["use_kokoro_if_available"] = False
+    sent: list[dict] = []
+
+    async def _send_json(msg: dict) -> None:
+        sent.append(msg)
+
+    async def _send_binary(_buf: bytes) -> None:
+        return None
+
+    session = SessionOrchestrator(
+        config=cfg,
+        profile="simulation",
+        send_json=_send_json,
+        send_binary=_send_binary,
+    )
+    orig_push = session.speaker_tracker.push_speech_frame
+
+    def _slow_push(pcm16: bytes, *, epoch: int = 0) -> None:
+        time.sleep(0.03)
+        orig_push(pcm16, epoch=epoch)
+
+    session.speaker_tracker.push_speech_frame = _slow_push  # type: ignore[method-assign]
+
+    speech_chunk = _synth_voice_pcm16(150.0, duration_s=0.32, amplitude=0.35, seed=31)[:1024]
+    silence_chunk = bytes(1024)
+
+    max_call_ms = 0.0
+    for frame in [speech_chunk] * 8 + [silence_chunk] * 4:
+        t0 = time.perf_counter_ns()
+        await session.handle_audio_frame(frame, epoch=1)
+        elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+        max_call_ms = max(max_call_ms, elapsed_ms)
+
+    # Even with a 30ms synchronous speaker encoder, handle_audio_frame stays non-blocking
+    assert max_call_ms < 20.0
+    await session.close()

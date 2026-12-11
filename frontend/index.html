@@ -41,10 +41,28 @@
         </select>
       </label>
 
+      <label class="control-group">
+        <span>Barge-In</span>
+        <select id="barge-in-select">
+          <option value="strict">Strict</option>
+          <option value="balanced" selected>Balanced</option>
+          <option value="fast">Fast</option>
+        </select>
+      </label>
+
       <button id="btn-cloud-drawer" class="btn btn-secondary" type="button">Cloud API</button>
       <button id="btn-connect" class="btn btn-primary">Connect</button>
       <button id="btn-mute" class="btn btn-secondary" disabled>Mute Mic</button>
       <button id="btn-barge-in" class="btn btn-danger" disabled>Simulate Barge-In</button>
+      <label class="control-group">
+        <span>Rec Mode</span>
+        <select id="rec-mode-select">
+          <option value="composite" selected>Studio Composite</option>
+          <option value="tab">Full Tab</option>
+        </select>
+      </label>
+      <button id="btn-record" class="btn btn-secondary" type="button">Record Demo</button>
+      <span id="rec-badge" class="pill pill-rec hidden">● REC 00:00</span>
       <span id="conn-badge" class="pill pill-muted">DISCONNECTED</span>
     </div>
   </header>
@@ -258,7 +276,10 @@
     </section>
   </main>
 
+  <div id="rec-toast" class="rec-toast hidden" role="status" aria-live="polite"></div>
+
   <script src="/app.js"></script>
   <script src="/avatar.js"></script>
+  <script src="/recorder.js"></script>
 </body>
 </html>

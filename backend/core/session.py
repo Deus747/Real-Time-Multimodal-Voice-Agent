@@ -110,7 +110,12 @@ class SessionOrchestrator:
             speaker_tracker=self.speaker_tracker,
             bus=self.bus,
             profiler=self.profiler,
-            lip_motion_threshold=self.config.vision.lip_motion_var_threshold,
+            lip_motion_threshold=max(0.008, float(self.config.vision.lip_motion_var_threshold)),
+            jaw_open_threshold=0.16,
+            barge_in_vad_threshold=0.78,
+            barge_in_rms_threshold=0.022,
+            grace_period_ms=250.0,
+            onset_frames_required=4,
         )
         self.barge_in.register_cancel_callback(self._on_server_barge_in_cancel)
         self.barge_in.register_stage2_callback(self._on_stage2_verified)
@@ -125,6 +130,12 @@ class SessionOrchestrator:
         self._latest_speaker: SpeakerIDEvent | None = None
         self._speech_chunks: list[bytes] = []
         self._last_partial_transcript: str = ""
+        self._last_partial_change_ns: int = 0
+        self._silence_onset_ns: int = 0
+        self._last_eou_eval_ns: int = 0
+        self._eou_task: asyncio.Task[Any] | None = None
+        self._speaker_pending_pcm: list[bytes] = []
+        self._speaker_task: asyncio.Task[Any] | None = None
         self._played_ms_by_epoch: dict[int, float] = {}
         self._inference_task: asyncio.Task[None] | None = None
         self._active_inference_epoch: int | None = None
@@ -191,7 +202,12 @@ class SessionOrchestrator:
         await self._send_json({"type": "agent_state", "state": "IDLE"})
 
     async def switch_engine(self, profile_name: str) -> dict[str, Any]:
+        if profile_name not in self.config.profiles:
+            logger.warning("Ignoring unknown engine profile switch request: %s", profile_name)
+            return {"status": "error", "error": f"Unknown profile '{profile_name}'"}
         await self._cancel_active_inference()
+        self.barge_in.set_agent_speaking(False)
+        self.vad.set_agent_speaking(False)
         await self.engine.close()
         self.active_profile = profile_name
         self.engine = create_engine(profile_name, self.config)
@@ -199,6 +215,7 @@ class SessionOrchestrator:
         await self.engine.warmup()
         self._warmed_up = True
         health = await self.engine.health()
+        await self._send_json({"type": "agent_state", "state": "IDLE"})
         await self._send_json({"type": "engine_switched", "profile": profile_name, "health": health})
         return health
 
@@ -235,6 +252,10 @@ class SessionOrchestrator:
         elif msg_type == "set_engine":
             profile = str(msg.get("profile", "simulation"))
             await self.switch_engine(profile)
+        elif msg_type == "set_barge_in_sensitivity":
+            mode = str(msg.get("mode", "balanced"))
+            applied = self.barge_in.set_sensitivity(mode)
+            await self._send_json({"type": "barge_in_sensitivity", **applied})
 
     async def handle_audio_frame(self, pcm16_bytes: bytes, *, epoch: int = 0) -> None:
         if self._closed or not pcm16_bytes:
@@ -269,18 +290,22 @@ class SessionOrchestrator:
                 if self.asr is not None:
                     self.asr.reset()
                     self._last_partial_transcript = ""
+                    self._last_partial_change_ns = 0
                     self.asr.accept_pcm16(pcm16_bytes)
+                self._silence_onset_ns = 0
                 await self._emit_barge_in_event(barge_event)
                 # Preserve onset speech chunk for the interrupting user's turn
                 self._speech_chunks = [pcm16_bytes]
                 return
 
         if vad_event.is_speech:
+            self._silence_onset_ns = 0
             self._speech_chunks.append(pcm16_bytes)
             if self.asr is not None:
                 partial = self.asr.accept_pcm16(pcm16_bytes)
                 if partial and partial != self._last_partial_transcript:
                     self._last_partial_transcript = partial
+                    self._last_partial_change_ns = time.perf_counter_ns()
                     await self._send_json(
                         {
                             "type": "user_transcript",
@@ -289,12 +314,56 @@ class SessionOrchestrator:
                             "epoch": self.epoch_counter.current,
                         }
                     )
-            spk_ev = self.speaker_tracker.push_speech_frame(
-                pcm16_bytes,
-                epoch=self.epoch_counter.current,
-                is_speech=True,
+            self._speaker_pending_pcm.append(pcm16_bytes)
+            if self._speaker_task is None or self._speaker_task.done():
+                batch = b"".join(self._speaker_pending_pcm)
+                self._speaker_pending_pcm.clear()
+                self._speaker_task = self._spawn_task(
+                    self._run_speaker_step(batch, self.epoch_counter.current)
+                )
+        elif self._speech_chunks:
+            now_ns = time.perf_counter_ns()
+            if self._silence_onset_ns == 0:
+                self._silence_onset_ns = now_ns
+            if vad_event.silence_duration_ms < 80.0:
+                return
+            if (now_ns - self._last_eou_eval_ns) < 100_000_000:
+                return
+            if self._eou_task is not None and not self._eou_task.done():
+                return
+
+            self._last_eou_eval_ns = now_ns
+            audio_snapshot = b"".join(self._speech_chunks)
+            speech_dur = max(vad_event.speech_duration_ms, 32.0 * len(self._speech_chunks))
+            self._eou_task = self._spawn_task(
+                self._evaluate_and_commit_eou(
+                    audio_snapshot=audio_snapshot,
+                    silence_duration_ms=vad_event.silence_duration_ms,
+                    speech_duration_ms=speech_dur,
+                    vad_ms=vad_event.latency_ms,
+                    epoch=self.epoch_counter.current,
+                )
             )
-            if spk_ev is not None:
+
+    async def _run_speaker_step(self, pcm_batch: bytes, epoch: int) -> None:
+        if self._closed or not pcm_batch:
+            return
+        try:
+            def _eval() -> SpeakerIDEvent | None:
+                frame_bytes = self.config.audio.frame_samples * 2
+                last_ev: SpeakerIDEvent | None = None
+                for off in range(0, len(pcm_batch), frame_bytes):
+                    chunk = pcm_batch[off : off + frame_bytes]
+                    if chunk:
+                        ev = self.speaker_tracker.push_speech_frame(
+                            chunk, epoch=epoch, is_speech=True
+                        )
+                        if ev is not None:
+                            last_ev = ev
+                return last_ev
+
+            spk_ev = await asyncio.to_thread(_eval)
+            if spk_ev is not None and not self._closed:
                 self._latest_speaker = spk_ev
                 self.context.update_speaker_state(spk_ev)
                 await self._send_json(
@@ -305,40 +374,85 @@ class SessionOrchestrator:
                         "enrolled": spk_ev.speaker_enrolled,
                     }
                 )
-        elif self._speech_chunks:
-            # Evaluate End-of-Turn on pause/silence
-            combined_audio = b"".join(self._speech_chunks)
-            turn_ev = self.turn_detector.evaluate(
-                combined_audio,
-                silence_duration_ms=vad_event.silence_duration_ms,
-                speech_duration_ms=max(vad_event.speech_duration_ms, 32.0 * len(self._speech_chunks)),
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Background speaker step error: %s", exc)
+
+    async def _evaluate_and_commit_eou(
+        self,
+        *,
+        audio_snapshot: bytes,
+        silence_duration_ms: float,
+        speech_duration_ms: float,
+        vad_ms: float,
+        epoch: int,
+    ) -> None:
+        if self._closed or self._silence_onset_ns == 0:
+            return
+        try:
+            t_eou0 = time.perf_counter_ns()
+            turn_ev = await asyncio.to_thread(
+                self.turn_detector.evaluate,
+                audio_snapshot,
+                silence_duration_ms=silence_duration_ms,
+                speech_duration_ms=speech_duration_ms,
                 face_state=self._latest_face,
-                epoch=self.epoch_counter.current,
+                epoch=epoch,
             )
-            self.profiler.record("eou_ms", turn_ev.latency_ms)
-            if turn_ev.is_turn_complete:
-                self._speech_chunks.clear()
-                self.vad.reset_states()
-                final_transcript = ""
-                if self.asr is not None:
-                    final_transcript = self.asr.finalize() or self._last_partial_transcript
-                    self._last_partial_transcript = ""
-                transcript_text = final_transcript.strip() or turn_ev.transcript_hint
-                if transcript_text:
-                    await self._send_json(
-                        {
-                            "type": "user_transcript",
-                            "text": transcript_text,
-                            "is_final": True,
-                            "epoch": self.epoch_counter.current,
-                        }
-                    )
-                await self._launch_turn_inference(
-                    user_audio_pcm16=turn_ev.audio_pcm16,
-                    user_transcript=transcript_text,
-                    vad_ms=vad_event.latency_ms,
-                    eou_ms=turn_ev.latency_ms,
+            eou_ms = (time.perf_counter_ns() - t_eou0) / 1_000_000.0
+            self.profiler.record("eou_ms", eou_ms)
+
+            # Abort if user resumed speaking or session closed while EOU evaluated off-loop
+            if not turn_ev.is_turn_complete or self._closed or self._silence_onset_ns == 0 or not self._speech_chunks:
+                return
+
+            silence_onset_ns = self._silence_onset_ns
+            self._speech_chunks.clear()
+            self._silence_onset_ns = 0
+            self.vad.reset_states()
+
+            t_asr0 = time.perf_counter_ns()
+            final_transcript = ""
+            if self.asr is not None:
+                now_ns = time.perf_counter_ns()
+                if (
+                    self._last_partial_transcript
+                    and self._last_partial_change_ns > 0
+                    and (now_ns - self._last_partial_change_ns) >= 100_000_000
+                ):
+                    final_transcript = self._last_partial_transcript
+                    self.asr.reset()
+                else:
+                    final_transcript = (
+                        await asyncio.to_thread(self.asr.finalize)
+                    ) or self._last_partial_transcript
+                self._last_partial_transcript = ""
+                self._last_partial_change_ns = 0
+            asr_ms = (time.perf_counter_ns() - t_asr0) / 1_000_000.0
+
+            transcript_text = final_transcript.strip() or turn_ev.transcript_hint
+            if transcript_text:
+                await self._send_json(
+                    {
+                        "type": "user_transcript",
+                        "text": transcript_text,
+                        "is_final": True,
+                        "epoch": self.epoch_counter.current,
+                    }
                 )
+            await self._launch_turn_inference(
+                user_audio_pcm16=turn_ev.audio_pcm16,
+                user_transcript=transcript_text,
+                vad_ms=vad_ms,
+                eou_ms=eou_ms,
+                asr_ms=asr_ms,
+                silence_onset_ns=silence_onset_ns,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Background EOU evaluation error: %s", exc)
 
     async def handle_video_frame(
         self,
@@ -580,6 +694,8 @@ class SessionOrchestrator:
         user_transcript: str,
         vad_ms: float,
         eou_ms: float,
+        asr_ms: float = 0.0,
+        silence_onset_ns: int = 0,
     ) -> int:
         await self._cancel_active_inference()
 
@@ -619,7 +735,13 @@ class SessionOrchestrator:
         )
 
         self._inference_task = self._spawn_task(
-            self._run_inference(request, vad_ms=vad_ms, eou_ms=eou_ms)
+            self._run_inference(
+                request,
+                vad_ms=vad_ms,
+                eou_ms=eou_ms,
+                asr_ms=asr_ms,
+                silence_onset_ns=silence_onset_ns,
+            )
         )
         return epoch
 
@@ -629,6 +751,8 @@ class SessionOrchestrator:
         *,
         vad_ms: float,
         eou_ms: float,
+        asr_ms: float = 0.0,
+        silence_onset_ns: int = 0,
     ) -> None:
         epoch = request.epoch
         t_start_ns = time.perf_counter_ns()
@@ -640,8 +764,22 @@ class SessionOrchestrator:
 
                 if first_chunk:
                     first_chunk = False
-                    ttfa_ms = (time.perf_counter_ns() - t_start_ns) / 1_000_000.0
-                    ttfab_ms = vad_ms + eou_ms + ttfa_ms
+                    now_ns = time.perf_counter_ns()
+                    ttfa_ms = (now_ns - t_start_ns) / 1_000_000.0
+                    ttfab_ms = vad_ms + eou_ms + asr_ms + ttfa_ms
+                    total_from_silence_ms = (
+                        (now_ns - silence_onset_ns) / 1_000_000.0
+                        if silence_onset_ns > 0
+                        else ttfab_ms
+                    )
+                    logger.info(
+                        "[TURN] profile=%s eou=%.1fms asr=%.1fms ttfab=%.1fms total_from_silence=%.1fms",
+                        self.active_profile,
+                        eou_ms,
+                        asr_ms,
+                        ttfab_ms,
+                        total_from_silence_ms,
+                    )
                     self.profiler.record_turn_waterfall(
                         epoch=epoch,
                         vad_ms=vad_ms,
@@ -655,9 +793,11 @@ class SessionOrchestrator:
                             "type": "telemetry",
                             "vad_ms": round(vad_ms, 2),
                             "eou_ms": round(eou_ms, 2),
+                            "asr_ms": round(asr_ms, 2),
                             "vlm_ttft_ms": round(ttfa_ms * 0.55, 2),
                             "tts_ttfa_ms": round(ttfa_ms * 0.45, 2),
                             "ttfab_ms": round(ttfab_ms, 2),
+                            "total_from_silence_ms": round(total_from_silence_ms, 2),
                             "summary": self.profiler.summary(),
                         }
                     )
@@ -724,11 +864,17 @@ class SessionOrchestrator:
             except Exception as exc:
                 logger.debug("Active inference task ended on cancel: %s", exc)
         self._inference_task = None
+        self._active_inference_epoch = None
 
     async def close(self) -> None:
         self._closed = True
         self._video_event.set()
-        for bg in (self._video_worker_task, self._vision_caption_task):
+        for bg in (
+            self._video_worker_task,
+            self._vision_caption_task,
+            self._speaker_task,
+            self._eou_task,
+        ):
             if bg is not None and not bg.done():
                 bg.cancel()
                 try:

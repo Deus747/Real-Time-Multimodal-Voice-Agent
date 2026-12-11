@@ -74,15 +74,28 @@ class TurnDetector:
     ) -> TurnCommitEvent:
         """Decide whether the user has finished speaking or is only pausing mid-thought."""
         t0 = time.perf_counter_ns()
+        face_present = bool(face_state.face_present) if face_state else False
+        mouth_closed = (face_state.mouth_state == "mouth_closed") if face_state else True
+
+        # Fast short-circuit (<0.05 ms, no ONNX) before minimum pause duration
+        if silence_duration_ms < 80.0:
+            latency_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+            return TurnCommitEvent(
+                epoch=epoch,
+                is_turn_complete=False,
+                probability=0.0,
+                eou_reason="silence_below_min",
+                audio_pcm16=b"",
+                transcript_hint=transcript_hint,
+                mouth_closed=mouth_closed,
+                latency_ms=latency_ms,
+            )
+
         pcm_bytes = (
             bytes(audio_pcm16)
             if isinstance(audio_pcm16, (bytes, bytearray, memoryview))
             else np.asarray(audio_pcm16, dtype=np.int16).tobytes()
         )
-        audio_f32 = self._to_float32(audio_pcm16)
-
-        face_present = bool(face_state.face_present) if face_state else False
-        mouth_closed = (face_state.mouth_state == "mouth_closed") if face_state else True
 
         if face_present:
             silence_threshold_ms = (
@@ -92,6 +105,23 @@ class TurnDetector:
             )
         else:
             silence_threshold_ms = self.config.silence_ms_default
+
+        # Deterministic upper bound: commit immediately without letting ONNX stall the user
+        silence_upper_ms = max(float(silence_threshold_ms) * 1.5, 200.0)
+        if speech_duration_ms > 0.0 and silence_duration_ms >= silence_upper_ms:
+            latency_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+            return TurnCommitEvent(
+                epoch=epoch,
+                is_turn_complete=True,
+                probability=0.95,
+                eou_reason="silence_upper_bound",
+                audio_pcm16=pcm_bytes,
+                transcript_hint=transcript_hint,
+                mouth_closed=mouth_closed,
+                latency_ms=latency_ms,
+            )
+
+        audio_f32 = self._to_float32(audio_pcm16)
 
         onnx_prob: float | None = None
         if self._session is not None and audio_f32.size >= int(self.sample_rate * 0.25):
