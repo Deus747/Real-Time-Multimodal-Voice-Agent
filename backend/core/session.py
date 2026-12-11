@@ -283,7 +283,17 @@ class SessionOrchestrator:
                     "mouth_state": face_ev.mouth_state,
                     "jaw_open": face_ev.jaw_open,
                     "mar": face_ev.mar,
+                    "lip_motion_energy": face_ev.lip_motion_energy,
                     "context_tag": face_ev.context_tag,
+                    "bbox": face_ev.bbox,
+                    "left_eye": face_ev.left_eye,
+                    "right_eye": face_ev.right_eye,
+                    "left_iris": face_ev.left_iris,
+                    "right_iris": face_ev.right_iris,
+                    "nose_tip": face_ev.nose_tip,
+                    "mouth_box": face_ev.mouth_box,
+                    "mouth_points": face_ev.mouth_points,
+                    "landmarks_subset": face_ev.landmarks_subset,
                 }
             )
 

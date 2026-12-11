@@ -57,15 +57,20 @@ def test_api_health_engine_switch_and_frontend_static() -> None:
         sw_bad = client.post("/api/config/engine", json={"profile": "does_not_exist"})
         assert sw_bad.status_code == 400
 
-        # Verify static frontend, avatar rig & AudioWorklets serve cleanly
+        # Verify static frontend, favicon, avatar rig & AudioWorklets serve cleanly
+        fav = client.get("/favicon.ico")
+        assert fav.status_code == 204
+
         idx = client.get("/")
         assert idx.status_code == 200
         assert 'id="avatar-canvas"' in idx.text
         assert 'id="btn-test-avatar"' in idx.text
+        assert 'rel="icon"' in idx.text
 
         app_js = client.get("/app.js")
         assert app_js.status_code == 200
         assert "AgentAvatarHooks" in app_js.text
+        assert "syncActiveEngineFromServer" in app_js.text
 
         avatar_js = client.get("/avatar.js")
         assert avatar_js.status_code == 200
@@ -98,15 +103,21 @@ def test_websocket_stream_av_and_barge_in_truncation() -> None:
             ws.send_bytes(pkt_vid)
 
             seen_types: set[str] = set()
+            face_msg = None
             for _ in range(4):
                 raw = ws.receive()
                 if "text" in raw and raw["text"]:
                     msg = json.loads(raw["text"])
                     seen_types.add(msg["type"])
+                    if msg["type"] == "face_state":
+                        face_msg = msg
                     if "face_state" in seen_types and "keyframe" in seen_types:
                         break
             assert "face_state" in seen_types
             assert "keyframe" in seen_types
+            assert face_msg is not None
+            assert "bbox" in face_msg and "mouth_box" in face_msg
+            assert "mouth_points" in face_msg and "landmarks_subset" in face_msg
 
             # 2) Send a speech frame (binary 0x01) to verify VAD telemetry
             speech_frame = _make_speech_frames(1)[0]

@@ -15,8 +15,11 @@ from backend.config import resolve_repo_path
 from backend.inference.base import (
     OUTPUT_SAMPLE_RATE,
     AudioOutputChunk,
+    ClauseSplitter,
     InferenceEngine,
     InferenceRequest,
+    PiperONNXSynthesizer,
+    StreamingThinkFilter,
     build_multimodal_messages,
     float32_to_pcm16_bytes,
     pcm16_to_wav_bytes,
@@ -27,164 +30,6 @@ from backend.inference.simulation import synthesize_formant_speech_pcm24k
 
 VLMTokenStreamFn = Callable[[InferenceRequest], AsyncIterator[str]]
 ClauseTTSFn = Callable[[str], Awaitable[bytes]]
-
-
-class ClauseSplitter:
-    """Incremental text buffer that flushes speakable clauses on punctuation or micro-clause boundaries."""
-
-    HARD_DELIMITERS = frozenset({".", "!", "?", ";", ":", "\n"})
-    SOFT_DELIMITERS = frozenset({","})
-
-    def __init__(
-        self,
-        *,
-        min_clause_chars: int = 8,
-        min_comma_chars: int = 24,
-        max_clause_chars: int = 120,
-        first_clause_words: int = 0,
-    ) -> None:
-        self.min_clause_chars = int(min_clause_chars)
-        self.min_comma_chars = int(min_comma_chars)
-        self.max_clause_chars = int(max_clause_chars)
-        self.first_clause_words = max(0, int(first_clause_words))
-        self._buf: str = ""
-        self._clauses_emitted: int = 0
-
-    def push(self, token: str) -> list[str]:
-        """Push a streaming VLM token delta and return zero or more completed clauses."""
-        if not token:
-            return []
-        out: list[str] = []
-        for ch in token:
-            self._buf += ch
-            stripped = self._buf.strip()
-            if not stripped:
-                continue
-
-            if ch in self.HARD_DELIMITERS and len(stripped) >= self.min_clause_chars:
-                out.append(stripped)
-                self._buf = ""
-                self._clauses_emitted += 1
-            elif ch in self.SOFT_DELIMITERS and len(stripped) >= self.min_comma_chars:
-                out.append(stripped)
-                self._buf = ""
-                self._clauses_emitted += 1
-            elif (
-                self._clauses_emitted == 0
-                and self.first_clause_words > 0
-                and ch.isspace()
-                and len(stripped.split()) >= self.first_clause_words
-            ):
-                out.append(stripped)
-                self._buf = ""
-                self._clauses_emitted += 1
-            elif len(stripped) >= self.max_clause_chars and ch.isspace():
-                out.append(stripped)
-                self._buf = ""
-                self._clauses_emitted += 1
-        return out
-
-    def flush(self) -> str | None:
-        """Flush any remaining buffered text at end-of-stream."""
-        rem = self._buf.strip()
-        self._buf = ""
-        return rem or None
-
-
-class PiperONNXSynthesizer:
-    """Fast local CPU Piper VITS INT8 ONNX synthesizer (~85-120ms per short clause)."""
-
-    def __init__(
-        self,
-        model_dir: str | Path = "models/tts/piper/vits-piper-en_US-lessac-medium-int8",
-        *,
-        num_threads: int = 4,
-        speed: float = 1.05,
-    ) -> None:
-        self.model_dir: Path = resolve_repo_path(model_dir)
-        self.onnx_path: Path = self.model_dir / "en_US-lessac-medium.onnx"
-        self.meta_path: Path = self.model_dir / "en_US-lessac-medium.onnx.json"
-        self.num_threads = int(num_threads)
-        self.speed = float(speed)
-
-        self._session: Any = None
-        self._phoneme_map: dict[str, list[int]] = {}
-        self._sample_rate: int = 22050
-        self._espeak: Any = None
-        self._has_sid: bool = False
-
-    @property
-    def is_available(self) -> bool:
-        return self.onnx_path.is_file() and self.meta_path.is_file()
-
-    @property
-    def is_loaded(self) -> bool:
-        return self._session is not None and self._espeak is not None
-
-    def load(self) -> bool:
-        if self.is_loaded:
-            return True
-        if not self.is_available:
-            return False
-        try:
-            import espeakng_loader
-            import onnxruntime as ort
-            from phonemizer.backend import EspeakBackend
-            from phonemizer.backend.espeak.wrapper import EspeakWrapper
-
-            EspeakWrapper.set_library(espeakng_loader.get_library_path())
-            EspeakWrapper.set_data_path(espeakng_loader.get_data_path())
-            self._espeak = EspeakBackend("en-us", preserve_punctuation=True, with_stress=True)
-
-            meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
-            self._phoneme_map = dict(meta.get("phoneme_id_map", {}))
-            self._sample_rate = int((meta.get("audio") or {}).get("sample_rate", 22050))
-
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = self.num_threads
-            opts.inter_op_num_threads = 1
-            opts.log_severity_level = 3
-            self._session = ort.InferenceSession(
-                str(self.onnx_path),
-                sess_options=opts,
-                providers=["CPUExecutionProvider"],
-            )
-            self._has_sid = any(inp.name == "sid" for inp in self._session.get_inputs())
-            # Warmup dummy run to prime ONNX threadpool & espeak cache
-            self.synthesize_pcm24k("Ready.")
-            return True
-        except Exception:
-            self._session = None
-            self._espeak = None
-            return False
-
-    def synthesize_pcm24k(self, text: str) -> bytes:
-        if not self.is_loaded or not text.strip():
-            return b""
-        phonemes = self._espeak.phonemize([text], strip=True)[0]
-        pmap = self._phoneme_map
-        ids: list[int] = list(pmap.get("^", [1]))
-        pad = pmap.get("_", [0])
-        for ch in phonemes:
-            mapped = pmap.get(ch)
-            if mapped:
-                ids.extend(mapped)
-                ids.extend(pad)
-        ids.extend(pmap.get("$", [2]))
-
-        x = np.array([ids], dtype=np.int64)
-        xl = np.array([len(ids)], dtype=np.int64)
-        length_scale = 1.0 / max(0.5, min(2.0, self.speed))
-        scales = np.array([0.667, length_scale, 0.8], dtype=np.float32)
-        feeds: dict[str, Any] = {"input": x, "input_lengths": xl, "scales": scales}
-        if self._has_sid:
-            feeds["sid"] = np.array([0], dtype=np.int64)
-
-        audio = np.asarray(self._session.run(None, feeds)[0], dtype=np.float32).squeeze()
-        pcm = float32_to_pcm16_bytes(audio)
-        if self._sample_rate != OUTPUT_SAMPLE_RATE:
-            pcm = resample_linear_pcm16(pcm, self._sample_rate, OUTPUT_SAMPLE_RATE)
-        return pcm
 
 
 class StreamingASRAdapter:
@@ -236,6 +81,7 @@ class CascadedEngine(InferenceEngine):
         vlm_endpoint: str = "http://127.0.0.1:8081/v1/chat/completions",
         vlm_model: str = "local-vlm",
         enable_thinking: bool = False,
+        max_tokens: int = 96,
         asr_model_dir: str = "models/asr",
         asr_endpoint: str | None = None,
         tts_backend: str = "piper",  # "piper" | "kokoro" | "magpie" | "formant"
@@ -253,6 +99,7 @@ class CascadedEngine(InferenceEngine):
         self.vlm_endpoint = vlm_endpoint
         self.vlm_model = vlm_model
         self.enable_thinking = bool(enable_thinking)
+        self.max_tokens = int(max_tokens)
         self.asr = StreamingASRAdapter(asr_model_dir=asr_model_dir, asr_endpoint=asr_endpoint)
         self.tts_backend = tts_backend.lower()
         self.tts_model_path: Path = resolve_repo_path(tts_model_path)
@@ -320,7 +167,7 @@ class CascadedEngine(InferenceEngine):
             "messages": messages,
             "stream": True,
             "temperature": 0.0,
-            "max_tokens": int(request.metadata.get("max_tokens", 64)),
+            "max_tokens": int(request.metadata.get("max_tokens", self.max_tokens)),
             "reasoning": self.enable_thinking,
             "chat_template_kwargs": {"enable_thinking": self.enable_thinking},
         }
@@ -416,6 +263,7 @@ class CascadedEngine(InferenceEngine):
             metadata=request.metadata,
         )
 
+        think_filter = StreamingThinkFilter()
         splitter = ClauseSplitter(
             min_clause_chars=5,
             min_comma_chars=16,
@@ -428,8 +276,15 @@ class CascadedEngine(InferenceEngine):
                 async for tok in self._stream_vlm_tokens(effective_request, cancel_event):
                     if cancel_event.is_set():
                         return
-                    for clause in splitter.push(tok):
-                        await clause_queue.put(clause)
+                    clean_tok = think_filter.push(tok) if not self.enable_thinking else tok
+                    if clean_tok:
+                        for clause in splitter.push(clean_tok):
+                            await clause_queue.put(clause)
+                if not self.enable_thinking:
+                    rem_tok = think_filter.flush()
+                    if rem_tok:
+                        for clause in splitter.push(rem_tok):
+                            await clause_queue.put(clause)
                 tail = splitter.flush()
                 if tail and not cancel_event.is_set():
                     await clause_queue.put(tail)
@@ -526,6 +381,7 @@ class CascadedEngine(InferenceEngine):
             else "degraded",
             "vlm_endpoint": self.vlm_endpoint,
             "enable_thinking": self.enable_thinking,
+            "max_tokens": self.max_tokens,
             "tts_backend": self.tts_backend,
             "piper_loaded": self.piper.is_loaded,
             "piper_model_exists": self.piper.is_available,

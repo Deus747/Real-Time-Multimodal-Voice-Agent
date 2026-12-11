@@ -27,6 +27,8 @@ def ensure_local_model_env() -> dict[str, str]:
     }
     for key, value in env_map.items():
         os.environ[key] = value
+    os.environ.setdefault("GLOG_minloglevel", "2")
+    os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
     return env_map
 
 

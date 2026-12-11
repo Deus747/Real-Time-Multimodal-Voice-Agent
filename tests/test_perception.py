@@ -426,6 +426,32 @@ def test_face_features_extraction_and_fallback() -> None:
         pitch=0.0,
     )
     assert ev_away.gaze_direction == "user_away"
+
+    # Normalized tracking geometry extraction from 478 landmarks
+    class _Lm:
+        def __init__(self, x: float, y: float) -> None:
+            self.x = x
+            self.y = y
+
+    mock_lms = [_Lm(0.3 + 0.4 * ((i % 17) / 16.0), 0.25 + 0.5 * ((i // 17) / 28.0)) for i in range(478)]
+    geom = FaceFeatureExtractor.extract_tracking_geometry(mock_lms)
+    assert geom["bbox"] is not None and len(geom["bbox"]) == 4
+    assert geom["left_eye"] is not None and geom["right_eye"] is not None
+    assert geom["left_iris"] is not None and geom["right_iris"] is not None
+    assert geom["nose_tip"] is not None
+    assert geom["mouth_box"] is not None and len(geom["mouth_box"]) == 4
+    assert len(geom["mouth_points"]) == 12
+    assert len(geom["landmarks_subset"]) == 20
+
+    ev_geom = extractor.build_state_from_features(
+        epoch=1,
+        face_present=True,
+        blendshapes={"jawOpen": 0.0},
+        geometry=geom,
+    )
+    assert ev_geom.bbox == geom["bbox"]
+    assert ev_geom.mouth_box == geom["mouth_box"]
+    assert len(ev_geom.mouth_points) == 12
     extractor.close()
 
 

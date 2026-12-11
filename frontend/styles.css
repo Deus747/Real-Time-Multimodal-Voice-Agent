@@ -236,6 +236,10 @@ select {
   object-fit: cover;
 }
 
+#webcam-video {
+  transform: scaleX(-1);
+}
+
 .overlay-badges {
   position: absolute;
   left: 8px;

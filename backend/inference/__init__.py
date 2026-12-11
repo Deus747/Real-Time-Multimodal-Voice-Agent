@@ -36,8 +36,13 @@ def create_engine(profile_name: str | None = None, config: AppConfig | None = No
             ws_endpoint=str(prof.get("ws_endpoint", "ws://127.0.0.1:8081/v1/realtime")),
             model_path=str(prof.get("model_path", "models/lfm3/LFM3-Omni-2B-Q8_0.gguf")),
             mmproj_path=str(prof.get("mmproj_path", "models/lfm3/mmproj-LFM3-Omni-2B-F16.gguf")),
-            llama_server_bin=str(prof.get("llama_server_bin", "models/bin/llama-server.exe")),
+            llama_server_bin=str(prof.get("llama_server_bin", "models/bin_vulkan/llama-server.exe")),
             reasoning=bool(prof.get("reasoning", False)),
+            max_tokens=int(prof.get("max_tokens", 96)),
+            tts_backend=str(prof.get("tts_backend", "piper")),
+            piper_model_dir=str(
+                prof.get("piper_model_dir", "models/tts/piper/vits-piper-en_US-lessac-medium-int8")
+            ),
         )
 
     if engine_type == "amphion_duplex":
@@ -54,8 +59,12 @@ def create_engine(profile_name: str | None = None, config: AppConfig | None = No
             vlm_endpoint=str(prof.get("vlm_endpoint", "http://127.0.0.1:8081/v1/chat/completions")),
             vlm_model=str(prof.get("vlm_model", "local-vlm")),
             enable_thinking=bool(prof.get("enable_thinking", False)),
+            max_tokens=int(prof.get("max_tokens", 96)),
             asr_model_dir=str(prof.get("asr_model_dir", "models/asr")),
-            tts_backend=str(prof.get("tts_backend", "kokoro")),
+            tts_backend=str(prof.get("tts_backend", "piper")),
+            piper_model_dir=str(
+                prof.get("piper_model_dir", "models/tts/piper/vits-piper-en_US-lessac-medium-int8")
+            ),
             tts_model_path=str(prof.get("tts_model_path", "models/tts/kokoro-v1.0.onnx")),
             tts_voices_path=str(prof.get("tts_voices_path", "models/tts/voices-v1.0.bin")),
             tts_voice=str(prof.get("tts_voice", "af_heart")),
@@ -63,9 +72,13 @@ def create_engine(profile_name: str | None = None, config: AppConfig | None = No
         )
 
     return SimulationEngine(
-        simulated_ttfa_ms=float(prof.get("simulated_ttfa_ms", 45.0)),
+        simulated_ttfa_ms=float(prof.get("simulated_ttfa_ms", 25.0)),
         chunk_duration_ms=int(prof.get("chunk_duration_ms", 40)),
+        tts_backend=str(prof.get("tts_backend", "piper")),
+        piper_model_dir=str(
+            prof.get("piper_model_dir", "models/tts/piper/vits-piper-en_US-lessac-medium-int8")
+        ),
         tts_model_path=str(prof.get("tts_model_path", "models/tts/kokoro-v1.0.onnx")),
         tts_voices_path=str(prof.get("tts_voices_path", "models/tts/voices-v1.0.bin")),
-        use_kokoro_if_available=bool(prof.get("use_kokoro_if_available", True)),
+        use_kokoro_if_available=bool(prof.get("use_kokoro_if_available", False)),
     )

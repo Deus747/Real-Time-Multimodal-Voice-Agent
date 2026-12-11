@@ -90,10 +90,13 @@ profiles:
     engine: "lfm3_omni"
     model_path: "models/lfm3/LFM3-Omni-2B-Q8_0.gguf"
     mmproj_path: "models/lfm3/mmproj-LFM3-Omni-2B-F16.gguf"
-    llama_server_bin: "models/bin/llama-server.exe"
+    llama_server_bin: "models/bin_vulkan/llama-server.exe"
     endpoint: "http://127.0.0.1:8081"
     ws_endpoint: "ws://127.0.0.1:8081/v1/realtime"
     reasoning: false
+    max_tokens: 96
+    tts_backend: "piper"
+    piper_model_dir: "models/tts/piper/vits-piper-en_US-lessac-medium-int8"
     n_gpu_layers: -1
     ctx_size: 8192
 
@@ -111,7 +114,9 @@ profiles:
     vlm_endpoint: "http://127.0.0.1:8081/v1/chat/completions"
     vlm_model: "local-vlm"
     enable_thinking: false
-    tts_backend: "kokoro"
+    max_tokens: 96
+    tts_backend: "piper"
+    piper_model_dir: "models/tts/piper/vits-piper-en_US-lessac-medium-int8"
     tts_model_path: "models/tts/kokoro-v1.0.onnx"
     tts_voices_path: "models/tts/voices-v1.0.bin"
     tts_voice: "af_heart"
@@ -119,8 +124,10 @@ profiles:
 
   simulation:
     engine: "simulation"
-    simulated_ttfa_ms: 45
+    simulated_ttfa_ms: 25
     chunk_duration_ms: 40
+    tts_backend: "piper"
+    piper_model_dir: "models/tts/piper/vits-piper-en_US-lessac-medium-int8"
     tts_model_path: "models/tts/kokoro-v1.0.onnx"
     tts_voices_path: "models/tts/voices-v1.0.bin"
-    use_kokoro_if_available: true
+    use_kokoro_if_available: false

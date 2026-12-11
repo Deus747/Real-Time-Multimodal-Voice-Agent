@@ -18,16 +18,19 @@ from backend.config import resolve_repo_path
 from backend.inference.base import (
     OUTPUT_SAMPLE_RATE,
     AudioOutputChunk,
+    ClauseSplitter,
     InferenceEngine,
     InferenceRequest,
+    PiperONNXSynthesizer,
+    StreamingThinkFilter,
     build_multimodal_messages,
     float32_to_pcm16_bytes,
     pcm16_duration_ms,
     pcm16_to_wav_bytes,
     resample_linear_pcm16,
     slice_pcm_into_chunks,
+    strip_thinking_tags,
 )
-from backend.inference.cascaded import ClauseSplitter, PiperONNXSynthesizer
 from backend.inference.simulation import synthesize_formant_speech_pcm24k
 
 
@@ -52,6 +55,8 @@ class LFM3OmniEngine(InferenceEngine):
         mmproj_path: str = "models/lfm3/mmproj-LFM3-Omni-2B-F16.gguf",
         llama_server_bin: str = "models/bin_vulkan/llama-server.exe",
         reasoning: bool = False,
+        max_tokens: int = 96,
+        tts_backend: str = "piper",
         voice: str = "female",
         prefer_realtime_ws: bool = True,
         tts_model_path: str = "models/tts/kokoro-v1.0.onnx",
@@ -68,6 +73,8 @@ class LFM3OmniEngine(InferenceEngine):
         self.mmproj_path: Path = resolve_repo_path(mmproj_path)
         self.llama_server_bin: Path = resolve_repo_path(llama_server_bin)
         self.reasoning = bool(reasoning)
+        self.max_tokens = int(max_tokens)
+        self.tts_backend = tts_backend.lower()
         self.voice = voice
         self.prefer_realtime_ws = bool(prefer_realtime_ws)
         self.tts_model_path: Path = resolve_repo_path(tts_model_path)
@@ -168,11 +175,11 @@ class LFM3OmniEngine(InferenceEngine):
         except Exception:
             self._server_reachable = False
 
-        if self.piper.is_available and not self.piper.is_loaded:
+        if self.tts_backend in ("piper", "auto") and self.piper.is_available and not self.piper.is_loaded:
             await asyncio.to_thread(self.piper.load)
 
         if (
-            not self.piper.is_loaded
+            (self.tts_backend == "kokoro" or (self.tts_backend == "auto" and not self.piper.is_loaded))
             and self._kokoro is None
             and self.tts_model_path.is_file()
             and self.tts_voices_path.is_file()
@@ -238,7 +245,8 @@ class LFM3OmniEngine(InferenceEngine):
             )
             resp.raise_for_status()
             choices = resp.json().get("choices") or []
-            scene = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+            raw_scene = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+            scene = strip_thinking_tags(raw_scene)
             if scene:
                 self._latest_visual_scene = scene
             return scene
@@ -411,13 +419,14 @@ class LFM3OmniEngine(InferenceEngine):
             "messages": messages,
             "stream": True,
             "temperature": 0.0,
-            "max_tokens": int(request.metadata.get("max_tokens", 64)),
+            "max_tokens": int(request.metadata.get("max_tokens", self.max_tokens)),
             "reasoning": self.reasoning,
             "chat_template_kwargs": {"enable_thinking": self.reasoning},
         }
 
         clause_queue: asyncio.Queue[str | None] = asyncio.Queue()
         audio_queue: asyncio.Queue[AudioOutputChunk | BaseException | None] = asyncio.Queue()
+        think_filter = StreamingThinkFilter()
         splitter = ClauseSplitter(
             min_clause_chars=5,
             min_comma_chars=16,
@@ -457,7 +466,7 @@ class LFM3OmniEngine(InferenceEngine):
                                 AudioOutputChunk(
                                     epoch=request.epoch,
                                     pcm24k_bytes=pcm,
-                                    text_delta=txt,
+                                    text_delta=strip_thinking_tags(txt) if not self.reasoning else txt,
                                     start_ms=round(cursor_ms, 3),
                                     end_ms=round(end_ms, 3),
                                     is_final=False,
@@ -465,9 +474,16 @@ class LFM3OmniEngine(InferenceEngine):
                             )
                             cursor_ms = end_ms
                         elif txt:
-                            for clause in splitter.push(txt):
-                                await clause_queue.put(clause)
+                            clean_txt = think_filter.push(txt) if not self.reasoning else txt
+                            if clean_txt:
+                                for clause in splitter.push(clean_txt):
+                                    await clause_queue.put(clause)
                     if not saw_native_audio:
+                        if not self.reasoning:
+                            rem = think_filter.flush()
+                            if rem:
+                                for clause in splitter.push(rem):
+                                    await clause_queue.put(clause)
                         tail = splitter.flush()
                         if tail and not cancel_event.is_set():
                             await clause_queue.put(tail)
@@ -563,11 +579,11 @@ class LFM3OmniEngine(InferenceEngine):
             tts_task.cancel()
 
     async def _fallback_tts(self, text: str) -> bytes:
-        if self.piper.is_loaded:
+        if self.tts_backend in ("piper", "auto") and self.piper.is_loaded:
             pcm = await asyncio.to_thread(self.piper.synthesize_pcm24k, text)
             if pcm:
                 return pcm
-        if self._kokoro is not None:
+        if self.tts_backend in ("kokoro", "auto") and self._kokoro is not None:
             try:
                 samples, sr = await asyncio.to_thread(
                     self._kokoro.create,

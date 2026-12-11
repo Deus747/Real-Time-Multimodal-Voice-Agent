@@ -29,6 +29,7 @@ from backend.inference import (
     SimulationEngine,
     create_engine,
 )
+from backend.inference.base import StreamingThinkFilter, strip_thinking_tags
 
 
 def test_local_cache_env_containment() -> None:
@@ -55,6 +56,57 @@ async def test_protocol_compliance_across_all_four_engines() -> None:
         assert Path(info["MODELS_DIR"]).resolve() == MODELS_DIR.resolve()
         assert str(Path(info["HF_HOME"]).resolve()).startswith(str(MODELS_DIR.resolve()))
         await engine.close()
+    # Verify CascadedEngine & LFM3OmniEngine defaults from config/default.yaml
+    cas = create_engine("cascaded", cfg)
+    assert isinstance(cas, CascadedEngine)
+    assert cas.tts_backend == "piper"
+    assert cas.enable_thinking is False
+    assert cas.max_tokens == 96
+    await cas.close()
+
+    lfm = create_engine("lfm3_omni", cfg)
+    assert isinstance(lfm, LFM3OmniEngine)
+    assert lfm.tts_backend == "piper"
+    assert lfm.reasoning is False
+    assert lfm.max_tokens == 96
+    await lfm.close()
+
+
+def test_streaming_think_filter_and_strip() -> None:
+    """StreamingThinkFilter removes split <think>...</think> blocks cleanly."""
+    flt = StreamingThinkFilter()
+    tokens = ["<thi", "nk>internal", " reasoning</thi", "nk>Hello ", "world!"]
+    out = "".join(flt.push(t) for t in tokens) + flt.flush()
+    assert out == "Hello world!"
+    assert strip_thinking_tags("<think>hidden</think>Visible answer.") == "Visible answer."
+
+
+@pytest.mark.asyncio
+async def test_simulation_engine_piper_fast_ttfa() -> None:
+    """Default SimulationEngine with Piper ONNX achieves <180ms warm TTFA."""
+    cfg = load_config()
+    engine = create_engine("simulation", cfg)
+    assert isinstance(engine, SimulationEngine)
+    assert engine.use_kokoro_if_available is False
+    assert engine.tts_backend == "piper"
+    await engine.warmup()
+    info = await engine.health()
+    if info["piper_loaded"]:
+        req = InferenceRequest(
+            epoch=99,
+            user_transcript="What is the status?",
+            face_state_summary="[User: looking_at_camera, mouth_closed]",
+        )
+        t0 = time.perf_counter()
+        ttfa_ms = None
+        chunks: list[AudioOutputChunk] = []
+        async for ch in engine.stream_response(req):
+            if ttfa_ms is None and ch.pcm24k_bytes:
+                ttfa_ms = (time.perf_counter() - t0) * 1000.0
+            chunks.append(ch)
+        assert ttfa_ms is not None and ttfa_ms < 180.0, f"Piper sim TTFA={ttfa_ms:.1f}ms"
+        assert chunks[-1].is_final is True
+    await engine.close()
 
 
 def test_clause_splitter_punctuation_and_comma_flushing() -> None:
@@ -176,6 +228,7 @@ async def test_simulation_engine_contextual_and_fast_cancel() -> None:
         simulated_ttfa_ms=25.0,
         chunk_duration_ms=40,
         inter_chunk_delay_ms=10.0,
+        tts_backend="formant",
         use_kokoro_if_available=False,
     )
     await engine.warmup()

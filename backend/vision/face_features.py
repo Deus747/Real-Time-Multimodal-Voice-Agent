@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import math
+import os
 import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+
+# Suppress verbose absl/LiteRT/TF C++ initialization logs before importing mediapipe
+os.environ.setdefault("GLOG_minloglevel", "2")
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+os.environ.setdefault("ABSL_MIN_LOG_LEVEL", "2")
 
 import cv2
 import numpy as np
@@ -57,6 +63,13 @@ class _SharedFaceLandmarkerRuntime:
     @staticmethod
     def _create_on_worker(model_path: Path) -> tuple[Any, Any]:
         try:
+            try:
+                from absl import logging as absl_logging
+
+                absl_logging.set_verbosity(absl_logging.ERROR)
+                absl_logging.set_stderrthreshold("error")
+            except Exception:
+                pass
             import mediapipe as mp
             from mediapipe.tasks import python as mp_python
             from mediapipe.tasks.python import vision as mp_vision
@@ -92,6 +105,13 @@ class FaceFeatureExtractor:
     _MOUTH_LEFT = 78
     _MOUTH_RIGHT = 308
     _LIP_PAIRS = ((82, 87), (13, 14), (312, 317))
+    _MOUTH_CONTOUR_IDX = (61, 40, 37, 0, 267, 270, 291, 321, 314, 17, 84, 91)
+    _RIGHT_EYE_RING_IDX = (33, 133, 159, 145)
+    _LEFT_EYE_RING_IDX = (362, 263, 386, 374)
+    _LANDMARK_SUBSET_IDX = (
+        10, 152, 234, 454, 103, 332, 58, 288, 136, 365,
+        70, 63, 105, 66, 107, 336, 296, 334, 293, 300,
+    )
 
     def __init__(self, config: VisionConfig | None = None) -> None:
         self.config = config or VisionConfig()
@@ -147,6 +167,8 @@ class FaceFeatureExtractor:
             mat = np.asarray(result.facial_transformation_matrixes[0], dtype=np.float64)
             yaw, pitch, roll = self.extract_euler_from_matrix(mat)
 
+        geometry = self.extract_tracking_geometry(landmarks)
+
         return self.build_state_from_features(
             epoch=epoch,
             face_present=True,
@@ -155,6 +177,7 @@ class FaceFeatureExtractor:
             yaw=yaw,
             pitch=pitch,
             roll=roll,
+            geometry=geometry,
             start_ns=t0,
         )
 
@@ -168,6 +191,7 @@ class FaceFeatureExtractor:
         yaw: float = 0.0,
         pitch: float = 0.0,
         roll: float = 0.0,
+        geometry: dict[str, Any] | None = None,
         timestamp_ns: int | None = None,
         start_ns: int | None = None,
     ) -> FaceStateEvent:
@@ -206,6 +230,7 @@ class FaceFeatureExtractor:
             tags.append("brow_furrowed")
         context_tag = f"[User: {', '.join(tags)}]"
 
+        geom = geometry or {}
         latency_ms = max(0.0, (time.perf_counter_ns() - t0) / 1_000_000.0)
         return FaceStateEvent(
             epoch=epoch,
@@ -224,7 +249,73 @@ class FaceFeatureExtractor:
             context_tag=context_tag,
             latency_ms=latency_ms,
             timestamp_ns=now_ns,
+            bbox=geom.get("bbox"),
+            left_eye=geom.get("left_eye"),
+            right_eye=geom.get("right_eye"),
+            left_iris=geom.get("left_iris"),
+            right_iris=geom.get("right_iris"),
+            nose_tip=geom.get("nose_tip"),
+            mouth_box=geom.get("mouth_box"),
+            mouth_points=geom.get("mouth_points", []),
+            landmarks_subset=geom.get("landmarks_subset", []),
         )
+
+    @classmethod
+    def extract_tracking_geometry(cls, landmarks: list[Any]) -> dict[str, Any]:
+        """Extract normalized [0..1] bounding box, eye/iris, nose, mouth & subset points."""
+        n = len(landmarks)
+        if n == 0:
+            return {}
+
+        def _pt(idx: int) -> list[float]:
+            lm = landmarks[idx]
+            return [round(max(0.0, min(1.0, float(lm.x))), 4), round(max(0.0, min(1.0, float(lm.y))), 4)]
+
+        def _mean_pts(indices: tuple[int, ...]) -> list[float] | None:
+            valid = [landmarks[i] for i in indices if i < n]
+            if not valid:
+                return None
+            mx = sum(float(p.x) for p in valid) / len(valid)
+            my = sum(float(p.y) for p in valid) / len(valid)
+            return [round(max(0.0, min(1.0, mx)), 4), round(max(0.0, min(1.0, my)), 4)]
+
+        xs = [max(0.0, min(1.0, float(lm.x))) for lm in landmarks]
+        ys = [max(0.0, min(1.0, float(lm.y))) for lm in landmarks]
+        bbox = [round(min(xs), 4), round(min(ys), 4), round(max(xs), 4), round(max(ys), 4)]
+
+        # Subject's right eye (landmarks 33..133, iris 468) and left eye (362..263, iris 473)
+        right_eye = _mean_pts(cls._RIGHT_EYE_RING_IDX)
+        left_eye = _mean_pts(cls._LEFT_EYE_RING_IDX)
+        right_iris = _pt(468) if n > 468 else right_eye
+        left_iris = _pt(473) if n > 473 else left_eye
+        nose_tip = _pt(1) if n > 1 else None
+
+        mouth_points = [_pt(i) for i in cls._MOUTH_CONTOUR_IDX if i < n]
+        mouth_box: list[float] | None = None
+        if mouth_points:
+            mxs = [p[0] for p in mouth_points]
+            mys = [p[1] for p in mouth_points]
+            pad = 0.008
+            mouth_box = [
+                round(max(0.0, min(mxs) - pad), 4),
+                round(max(0.0, min(mys) - pad), 4),
+                round(min(1.0, max(mxs) + pad), 4),
+                round(min(1.0, max(mys) + pad), 4),
+            ]
+
+        landmarks_subset = [_pt(i) for i in cls._LANDMARK_SUBSET_IDX if i < n]
+
+        return {
+            "bbox": bbox,
+            "left_eye": left_eye,
+            "right_eye": right_eye,
+            "left_iris": left_iris,
+            "right_iris": right_iris,
+            "nose_tip": nose_tip,
+            "mouth_box": mouth_box,
+            "mouth_points": mouth_points,
+            "landmarks_subset": landmarks_subset,
+        }
 
     def classify_mouth_state(
         self,

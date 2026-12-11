@@ -121,6 +121,16 @@ class FaceStateEvent(BaseEvent):
     brow_furrowed: bool = False
     context_tag: str = "[User: user_away, mouth_closed]"
     latency_ms: float = 0.0
+    # Normalized [0..1] tracking geometry for HUD overlay
+    bbox: list[float] | None = None
+    left_eye: list[float] | None = None
+    right_eye: list[float] | None = None
+    left_iris: list[float] | None = None
+    right_iris: list[float] | None = None
+    nose_tip: list[float] | None = None
+    mouth_box: list[float] | None = None
+    mouth_points: list[list[float]] = field(default_factory=list)
+    landmarks_subset: list[list[float]] = field(default_factory=list)
 
 
 @dataclass(slots=True)

@@ -5,16 +5,19 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import json
 import os
+import re
 import wave
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from backend.config import MODELS_DIR, ensure_local_model_env
+from backend.config import MODELS_DIR, ensure_local_model_env, resolve_repo_path
 
 ensure_local_model_env()
 
@@ -203,6 +206,243 @@ def slice_pcm_into_chunks(
         )
         cursor_ms = end_ms
     return chunks
+
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_UNCLOSED_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
+
+
+def strip_thinking_tags(text: str) -> str:
+    """Remove any <think>...</think> blocks or unclosed <think> traces."""
+    if "<think" not in text.lower():
+        return text
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    cleaned = _THINK_UNCLOSED_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+class StreamingThinkFilter:
+    """Incremental token-stream filter that strips <think>...</think> tags with zero lag."""
+
+    _OPEN = "<think>"
+    _CLOSE = "</think>"
+
+    def __init__(self) -> None:
+        self._buf: str = ""
+        self._in_think: bool = False
+
+    def push(self, delta: str) -> str:
+        if not delta:
+            return ""
+        self._buf += delta
+        out: list[str] = []
+
+        while self._buf:
+            lower = self._buf.lower()
+            if self._in_think:
+                idx = lower.find(self._CLOSE)
+                if idx != -1:
+                    self._buf = self._buf[idx + len(self._CLOSE) :]
+                    self._in_think = False
+                    continue
+                # Retain trailing partial </think> prefix only
+                keep = self._partial_suffix_len(lower, self._CLOSE)
+                self._buf = self._buf[-keep:] if keep else ""
+                break
+
+            idx = lower.find(self._OPEN)
+            if idx != -1:
+                if idx > 0:
+                    out.append(self._buf[:idx])
+                self._buf = self._buf[idx + len(self._OPEN) :]
+                self._in_think = True
+                continue
+
+            keep = self._partial_suffix_len(lower, self._OPEN)
+            if keep:
+                if len(self._buf) > keep:
+                    out.append(self._buf[:-keep])
+                    self._buf = self._buf[-keep:]
+                break
+
+            out.append(self._buf)
+            self._buf = ""
+            break
+
+        return "".join(out)
+
+    def flush(self) -> str:
+        if self._in_think:
+            self._buf = ""
+            return ""
+        rem = self._buf
+        self._buf = ""
+        return rem
+
+    @staticmethod
+    def _partial_suffix_len(text: str, tag: str) -> int:
+        max_k = min(len(text), len(tag) - 1)
+        for k in range(max_k, 0, -1):
+            if text.endswith(tag[:k]):
+                return k
+        return 0
+
+
+class ClauseSplitter:
+    """Incremental text buffer that flushes speakable clauses on punctuation or micro-clause boundaries."""
+
+    HARD_DELIMITERS = frozenset({".", "!", "?", ";", ":", "\n"})
+    SOFT_DELIMITERS = frozenset({","})
+
+    def __init__(
+        self,
+        *,
+        min_clause_chars: int = 8,
+        min_comma_chars: int = 24,
+        max_clause_chars: int = 120,
+        first_clause_words: int = 0,
+    ) -> None:
+        self.min_clause_chars = int(min_clause_chars)
+        self.min_comma_chars = int(min_comma_chars)
+        self.max_clause_chars = int(max_clause_chars)
+        self.first_clause_words = max(0, int(first_clause_words))
+        self._buf: str = ""
+        self._clauses_emitted: int = 0
+
+    def push(self, token: str) -> list[str]:
+        """Push a streaming VLM token delta and return zero or more completed clauses."""
+        if not token:
+            return []
+        out: list[str] = []
+        for ch in token:
+            self._buf += ch
+            stripped = self._buf.strip()
+            if not stripped:
+                continue
+
+            if ch in self.HARD_DELIMITERS and len(stripped) >= self.min_clause_chars:
+                out.append(stripped)
+                self._buf = ""
+                self._clauses_emitted += 1
+            elif ch in self.SOFT_DELIMITERS and len(stripped) >= self.min_comma_chars:
+                out.append(stripped)
+                self._buf = ""
+                self._clauses_emitted += 1
+            elif (
+                self._clauses_emitted == 0
+                and self.first_clause_words > 0
+                and ch.isspace()
+                and len(stripped.split()) >= self.first_clause_words
+            ):
+                out.append(stripped)
+                self._buf = ""
+                self._clauses_emitted += 1
+            elif len(stripped) >= self.max_clause_chars and ch.isspace():
+                out.append(stripped)
+                self._buf = ""
+                self._clauses_emitted += 1
+        return out
+
+    def flush(self) -> str | None:
+        """Flush any remaining buffered text at end-of-stream."""
+        rem = self._buf.strip()
+        self._buf = ""
+        return rem or None
+
+
+class PiperONNXSynthesizer:
+    """Fast local CPU Piper VITS INT8 ONNX synthesizer (~85-120ms per short clause)."""
+
+    def __init__(
+        self,
+        model_dir: str | Path = "models/tts/piper/vits-piper-en_US-lessac-medium-int8",
+        *,
+        num_threads: int = 4,
+        speed: float = 1.05,
+    ) -> None:
+        self.model_dir: Path = resolve_repo_path(model_dir)
+        self.onnx_path: Path = self.model_dir / "en_US-lessac-medium.onnx"
+        self.meta_path: Path = self.model_dir / "en_US-lessac-medium.onnx.json"
+        self.num_threads = int(num_threads)
+        self.speed = float(speed)
+
+        self._session: Any = None
+        self._phoneme_map: dict[str, list[int]] = {}
+        self._sample_rate: int = 22050
+        self._espeak: Any = None
+        self._has_sid: bool = False
+
+    @property
+    def is_available(self) -> bool:
+        return self.onnx_path.is_file() and self.meta_path.is_file()
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._session is not None and self._espeak is not None
+
+    def load(self) -> bool:
+        if self.is_loaded:
+            return True
+        if not self.is_available:
+            return False
+        try:
+            import espeakng_loader
+            import onnxruntime as ort
+            from phonemizer.backend import EspeakBackend
+            from phonemizer.backend.espeak.wrapper import EspeakWrapper
+
+            EspeakWrapper.set_library(espeakng_loader.get_library_path())
+            EspeakWrapper.set_data_path(espeakng_loader.get_data_path())
+            self._espeak = EspeakBackend("en-us", preserve_punctuation=True, with_stress=True)
+
+            meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            self._phoneme_map = dict(meta.get("phoneme_id_map", {}))
+            self._sample_rate = int((meta.get("audio") or {}).get("sample_rate", 22050))
+
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = self.num_threads
+            opts.inter_op_num_threads = 1
+            opts.log_severity_level = 3
+            self._session = ort.InferenceSession(
+                str(self.onnx_path),
+                sess_options=opts,
+                providers=["CPUExecutionProvider"],
+            )
+            self._has_sid = any(inp.name == "sid" for inp in self._session.get_inputs())
+            self.synthesize_pcm24k("Ready.")
+            return True
+        except Exception:
+            self._session = None
+            self._espeak = None
+            return False
+
+    def synthesize_pcm24k(self, text: str) -> bytes:
+        if not self.is_loaded or not text.strip():
+            return b""
+        phonemes = self._espeak.phonemize([text], strip=True)[0]
+        pmap = self._phoneme_map
+        ids: list[int] = list(pmap.get("^", [1]))
+        pad = pmap.get("_", [0])
+        for ch in phonemes:
+            mapped = pmap.get(ch)
+            if mapped:
+                ids.extend(mapped)
+                ids.extend(pad)
+        ids.extend(pmap.get("$", [2]))
+
+        x = np.array([ids], dtype=np.int64)
+        xl = np.array([len(ids)], dtype=np.int64)
+        length_scale = 1.0 / max(0.5, min(2.0, self.speed))
+        scales = np.array([0.667, length_scale, 0.8], dtype=np.float32)
+        feeds: dict[str, Any] = {"input": x, "input_lengths": xl, "scales": scales}
+        if self._has_sid:
+            feeds["sid"] = np.array([0], dtype=np.int64)
+
+        audio = np.asarray(self._session.run(None, feeds)[0], dtype=np.float32).squeeze()
+        pcm = float32_to_pcm16_bytes(audio)
+        if self._sample_rate != OUTPUT_SAMPLE_RATE:
+            pcm = resample_linear_pcm16(pcm, self._sample_rate, OUTPUT_SAMPLE_RATE)
+        return pcm
 
 
 class InferenceEngine(ABC):

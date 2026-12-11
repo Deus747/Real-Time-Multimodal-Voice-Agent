@@ -55,6 +55,9 @@
 
   const vadHistory = new Array(120).fill(0);
   const transcriptNodes = new Map(); // epoch -> DOM element
+  let userSelectedEngine = false;
+  let trackerTarget = null;
+  let trackerSmooth = null;
 
   // Global Wave 3 Avatar Hooks
   const avatarListeners = {
@@ -351,31 +354,284 @@
     document.getElementById("pose-mar").textContent =
       `${Number(data.mar || 0).toFixed(2)} / ${Number(data.jaw_open || 0).toFixed(2)}`;
 
-    drawFaceOverlay(data);
+    trackerTarget = data;
     window.AgentAvatarHooks.onFaceState(data);
   }
 
-  function drawFaceOverlay(data) {
-    faceCtx.clearRect(0, 0, faceOverlay.width, faceOverlay.height);
-    if (!data.face_present) return;
+  function lerpVal(a, b, t) {
+    return a + (b - a) * t;
+  }
 
-    const cx = faceOverlay.width / 2;
-    const cy = faceOverlay.height / 2;
-    const dx = Math.sin((Number(data.yaw || 0) * Math.PI) / 180) * 90;
-    const dy = -Math.sin((Number(data.pitch || 0) * Math.PI) / 180) * 90;
+  function lerpPt(a, b, t) {
+    if (!a) return b ? [b[0], b[1]] : null;
+    if (!b) return [a[0], a[1]];
+    return [lerpVal(a[0], b[0], t), lerpVal(a[1], b[1], t)];
+  }
 
-    faceCtx.strokeStyle = "#38bdf8";
-    faceCtx.lineWidth = 3;
+  function lerpBox(a, b, t) {
+    if (!a) return b ? [...b] : null;
+    if (!b) return [...a];
+    return [lerpVal(a[0], b[0], t), lerpVal(a[1], b[1], t), lerpVal(a[2], b[2], t), lerpVal(a[3], b[3], t)];
+  }
+
+  function lerpPts(a, b, t) {
+    if (!b || b.length === 0) return [];
+    if (!a || a.length !== b.length) return b.map((p) => [p[0], p[1]]);
+    return b.map((p, i) => [lerpVal(a[i][0], p[0], t), lerpVal(a[i][1], p[1], t)]);
+  }
+
+  function stepFaceTrackerSmoothing() {
+    if (!trackerTarget) return;
+    if (!trackerTarget.face_present) {
+      trackerSmooth = { ...trackerTarget };
+      return;
+    }
+    const alpha = 0.38;
+    if (!trackerSmooth || !trackerSmooth.face_present) {
+      trackerSmooth = {
+        ...trackerTarget,
+        bbox: trackerTarget.bbox ? [...trackerTarget.bbox] : null,
+        left_eye: trackerTarget.left_eye ? [...trackerTarget.left_eye] : null,
+        right_eye: trackerTarget.right_eye ? [...trackerTarget.right_eye] : null,
+        left_iris: trackerTarget.left_iris ? [...trackerTarget.left_iris] : null,
+        right_iris: trackerTarget.right_iris ? [...trackerTarget.right_iris] : null,
+        nose_tip: trackerTarget.nose_tip ? [...trackerTarget.nose_tip] : null,
+        mouth_box: trackerTarget.mouth_box ? [...trackerTarget.mouth_box] : null,
+        mouth_points: (trackerTarget.mouth_points || []).map((p) => [p[0], p[1]]),
+        landmarks_subset: (trackerTarget.landmarks_subset || []).map((p) => [p[0], p[1]]),
+      };
+      return;
+    }
+
+    trackerSmooth = {
+      ...trackerTarget,
+      yaw: lerpVal(trackerSmooth.yaw || 0, trackerTarget.yaw || 0, alpha),
+      pitch: lerpVal(trackerSmooth.pitch || 0, trackerTarget.pitch || 0, alpha),
+      jaw_open: lerpVal(trackerSmooth.jaw_open || 0, trackerTarget.jaw_open || 0, alpha),
+      bbox: lerpBox(trackerSmooth.bbox, trackerTarget.bbox, alpha),
+      left_eye: lerpPt(trackerSmooth.left_eye, trackerTarget.left_eye, alpha),
+      right_eye: lerpPt(trackerSmooth.right_eye, trackerTarget.right_eye, alpha),
+      left_iris: lerpPt(trackerSmooth.left_iris, trackerTarget.left_iris, alpha),
+      right_iris: lerpPt(trackerSmooth.right_iris, trackerTarget.right_iris, alpha),
+      nose_tip: lerpPt(trackerSmooth.nose_tip, trackerTarget.nose_tip, alpha),
+      mouth_box: lerpBox(trackerSmooth.mouth_box, trackerTarget.mouth_box, alpha),
+      mouth_points: lerpPts(trackerSmooth.mouth_points, trackerTarget.mouth_points, alpha),
+      landmarks_subset: lerpPts(trackerSmooth.landmarks_subset, trackerTarget.landmarks_subset, alpha),
+    };
+  }
+
+  function mapTrackerPoint(nx, ny, mirrored) {
+    const cw = faceOverlay.width;
+    const ch = faceOverlay.height;
+    let u = mirrored ? 1.0 - nx : nx;
+    let v = ny;
+
+    // Match CSS object-fit: cover cropping if camera native aspect differs from 4:3 canvas
+    const vw = webcamVideo.videoWidth;
+    const vh = webcamVideo.videoHeight;
+    if (vw > 0 && vh > 0) {
+      const videoAspect = vw / vh;
+      const canvasAspect = cw / ch;
+      if (Math.abs(videoAspect - canvasAspect) > 0.02) {
+        if (videoAspect > canvasAspect) {
+          const scale = videoAspect / canvasAspect;
+          u = (u - 0.5) * scale + 0.5;
+        } else {
+          const scale = canvasAspect / videoAspect;
+          v = (v - 0.5) * scale + 0.5;
+        }
+      }
+    }
+    return [u * cw, v * ch];
+  }
+
+  function drawFaceOverlay(data, now) {
+    const cw = faceOverlay.width;
+    const ch = faceOverlay.height;
+    faceCtx.clearRect(0, 0, cw, ch);
+    if (!data) return;
+
+    const mirrored = getComputedStyle(webcamVideo).transform !== "none";
+
+    if (!data.face_present) {
+      // Rose searching reticles when face is absent
+      if (mediaStream) {
+        faceCtx.save();
+        faceCtx.strokeStyle = "rgba(251, 113, 133, 0.75)";
+        faceCtx.lineWidth = 2;
+        const pad = 42;
+        const len = 24;
+        [
+          [pad, pad, 1, 1],
+          [cw - pad, pad, -1, 1],
+          [pad, ch - pad, 1, -1],
+          [cw - pad, ch - pad, -1, -1],
+        ].forEach(([x, y, sx, sy]) => {
+          faceCtx.beginPath();
+          faceCtx.moveTo(x + sx * len, y);
+          faceCtx.lineTo(x, y);
+          faceCtx.lineTo(x, y + sy * len);
+          faceCtx.stroke();
+        });
+        faceCtx.fillStyle = "rgba(251, 113, 133, 0.9)";
+        faceCtx.font = "600 12px Consolas, monospace";
+        faceCtx.fillText("SCANNING FACE...", pad + 8, pad + 18);
+        faceCtx.restore();
+      }
+      return;
+    }
+
+    const mouthActive = data.mouth_state === "actively_speaking" || data.mouth_state === "mouth_open";
+    const lookingAtCam = data.gaze_direction === "looking_at_camera";
+    const primaryColor = mouthActive ? "#34d399" : lookingAtCam ? "#38bdf8" : "#fbbf24";
+
+    faceCtx.save();
+
+    // 1) Subtle key facial landmark dots
+    if (Array.isArray(data.landmarks_subset) && data.landmarks_subset.length > 0) {
+      faceCtx.fillStyle = "rgba(148, 163, 184, 0.55)";
+      data.landmarks_subset.forEach((pt) => {
+        const [x, y] = mapTrackerPoint(pt[0], pt[1], mirrored);
+        faceCtx.beginPath();
+        faceCtx.arc(x, y, 1.8, 0, Math.PI * 2);
+        faceCtx.fill();
+      });
+    }
+
+    // 2) Corner-bracket bounding box locked to bbox
+    if (Array.isArray(data.bbox) && data.bbox.length === 4) {
+      const [xA, yA] = mapTrackerPoint(data.bbox[0], data.bbox[1], mirrored);
+      const [xB, yB] = mapTrackerPoint(data.bbox[2], data.bbox[3], mirrored);
+      const x1 = Math.min(xA, xB) - 10;
+      const y1 = Math.min(yA, yB) - 12;
+      const x2 = Math.max(xA, xB) + 10;
+      const y2 = Math.max(yA, yB) + 10;
+      const bLen = Math.max(14, Math.min(28, (x2 - x1) * 0.16));
+
+      faceCtx.strokeStyle = primaryColor;
+      faceCtx.shadowColor = primaryColor;
+      faceCtx.shadowBlur = 8;
+      faceCtx.lineWidth = 2.5;
+      [
+        [x1, y1, 1, 1],
+        [x2, y1, -1, 1],
+        [x1, y2, 1, -1],
+        [x2, y2, -1, -1],
+      ].forEach(([cx, cy, sx, sy]) => {
+        faceCtx.beginPath();
+        faceCtx.moveTo(cx + sx * bLen, cy);
+        faceCtx.lineTo(cx, cy);
+        faceCtx.lineTo(cx, cy + sy * bLen);
+        faceCtx.stroke();
+      });
+      faceCtx.shadowBlur = 0;
+
+      // Mini HUD tag on top-left corner of face box
+      faceCtx.font = "600 11px Consolas, monospace";
+      const tagText = mouthActive ? "SPEAKING" : lookingAtCam ? "GAZE LOCK" : "AWAY";
+      faceCtx.fillStyle = "rgba(8, 12, 20, 0.78)";
+      faceCtx.fillRect(x1, Math.max(4, y1 - 18), 76, 15);
+      faceCtx.fillStyle = primaryColor;
+      faceCtx.fillText(tagText, x1 + 5, Math.max(15, y1 - 7));
+    }
+
+    // 3) Eye & iris tracking crosshairs
+    const drawEyeCrosshair = (eyePt, irisPt) => {
+      if (!eyePt && !irisPt) return;
+      const target = irisPt || eyePt;
+      const [ix, iy] = mapTrackerPoint(target[0], target[1], mirrored);
+      if (eyePt) {
+        const [ex, ey] = mapTrackerPoint(eyePt[0], eyePt[1], mirrored);
+        faceCtx.strokeStyle = "rgba(56, 189, 248, 0.65)";
+        faceCtx.lineWidth = 1.25;
+        faceCtx.beginPath();
+        faceCtx.arc(ex, ey, 10, 0, Math.PI * 2);
+        faceCtx.stroke();
+      }
+      faceCtx.strokeStyle = "#38bdf8";
+      faceCtx.lineWidth = 1.5;
+      faceCtx.beginPath();
+      faceCtx.moveTo(ix - 5, iy);
+      faceCtx.lineTo(ix + 5, iy);
+      faceCtx.moveTo(ix, iy - 5);
+      faceCtx.lineTo(ix, iy + 5);
+      faceCtx.stroke();
+      faceCtx.fillStyle = "#e0f2fe";
+      faceCtx.beginPath();
+      faceCtx.arc(ix, iy, 2, 0, Math.PI * 2);
+      faceCtx.fill();
+    };
+    drawEyeCrosshair(data.left_eye, data.left_iris);
+    drawEyeCrosshair(data.right_eye, data.right_iris);
+
+    // 4) Live 3D head-pose / gaze direction vector arrow projecting from nose_tip
+    const anchor = data.nose_tip || [0.5, 0.5];
+    const [nx, ny] = mapTrackerPoint(anchor[0], anchor[1], mirrored);
+    const yawSign = mirrored ? -1 : 1;
+    const dx = Math.sin((Number(data.yaw || 0) * yawSign * Math.PI) / 180) * 68;
+    const dy = -Math.sin((Number(data.pitch || 0) * Math.PI) / 180) * 68;
+    const tx = nx + dx;
+    const ty = ny + dy;
+
+    faceCtx.strokeStyle = primaryColor;
+    faceCtx.lineWidth = 2.2;
     faceCtx.beginPath();
-    faceCtx.arc(cx, cy, 78, 0, Math.PI * 2);
+    faceCtx.moveTo(nx, ny);
+    faceCtx.lineTo(tx, ty);
     faceCtx.stroke();
 
-    faceCtx.beginPath();
-    faceCtx.moveTo(cx, cy);
-    faceCtx.lineTo(cx + dx, cy + dy);
-    faceCtx.strokeStyle = "#22c55e";
-    faceCtx.lineWidth = 3;
-    faceCtx.stroke();
+    const ang = Math.atan2(ty - ny, tx - nx);
+    if (Math.hypot(dx, dy) > 6) {
+      faceCtx.fillStyle = primaryColor;
+      faceCtx.beginPath();
+      faceCtx.moveTo(tx, ty);
+      faceCtx.lineTo(tx - 8 * Math.cos(ang - 0.45), ty - 8 * Math.sin(ang - 0.45));
+      faceCtx.lineTo(tx - 8 * Math.cos(ang + 0.45), ty - 8 * Math.sin(ang + 0.45));
+      faceCtx.closePath();
+      faceCtx.fill();
+    }
+
+    // 5) Live lip polygon + mouth bounding box + jaw-open meter bar
+    const pulse = mouthActive ? 0.65 + 0.35 * Math.sin((now || 0) * 0.015) : 0.7;
+    const mouthColor = mouthActive ? `rgba(52, 211, 153, ${pulse})` : "rgba(100, 116, 139, 0.75)";
+
+    if (Array.isArray(data.mouth_points) && data.mouth_points.length >= 3) {
+      faceCtx.strokeStyle = mouthColor;
+      faceCtx.lineWidth = mouthActive ? 2 : 1.3;
+      faceCtx.beginPath();
+      data.mouth_points.forEach((pt, idx) => {
+        const [mx, my] = mapTrackerPoint(pt[0], pt[1], mirrored);
+        if (idx === 0) faceCtx.moveTo(mx, my);
+        else faceCtx.lineTo(mx, my);
+      });
+      faceCtx.closePath();
+      faceCtx.stroke();
+    }
+
+    if (Array.isArray(data.mouth_box) && data.mouth_box.length === 4) {
+      const [mxA, myA] = mapTrackerPoint(data.mouth_box[0], data.mouth_box[1], mirrored);
+      const [mxB, myB] = mapTrackerPoint(data.mouth_box[2], data.mouth_box[3], mirrored);
+      const mx1 = Math.min(mxA, mxB) - 4;
+      const my1 = Math.min(myA, myB) - 4;
+      const mw = Math.max(12, Math.abs(mxB - mxA) + 8);
+      const mh = Math.max(10, Math.abs(myB - myA) + 8);
+
+      faceCtx.strokeStyle = mouthColor;
+      faceCtx.lineWidth = 1.25;
+      faceCtx.strokeRect(mx1, my1, mw, mh);
+
+      // Vertical jaw_open meter bar next to mouth box
+      const barX = mx1 + mw + 5;
+      const barH = Math.max(18, mh);
+      const jawFill = Math.max(0, Math.min(1, Number(data.jaw_open || 0) * 1.8));
+      faceCtx.fillStyle = "rgba(15, 23, 42, 0.85)";
+      faceCtx.fillRect(barX, my1, 4, barH);
+      faceCtx.fillStyle = mouthActive ? "#34d399" : "#64748b";
+      const fillH = jawFill * barH;
+      faceCtx.fillRect(barX, my1 + barH - fillH, 4, fillH);
+    }
+
+    faceCtx.restore();
   }
 
   function updateKeyframeStrip(data) {
@@ -495,8 +751,33 @@
     setAgentStatePill("BARGE_IN");
   }
 
+  async function syncActiveEngineFromServer() {
+    try {
+      const resp = await fetch("/api/health");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (data && data.active_profile) {
+        const hasOption = Array.from(engineSelect.options).some(
+          (opt) => opt.value === data.active_profile
+        );
+        if (hasOption) {
+          engineSelect.value = data.active_profile;
+        }
+        connBadge.title = `Active backend profile: ${data.active_profile}`;
+        if (!connected) {
+          connBadge.textContent = `READY (${data.active_profile.toUpperCase()})`;
+        }
+      }
+    } catch (_) {
+      // Ignore transient offline health probe error
+    }
+  }
+
   async function connect() {
     setConnectionUI(false, "CONNECTING...");
+    if (!userSelectedEngine) {
+      await syncActiveEngineFromServer();
+    }
     try {
       try {
         mediaStream = await navigator.mediaDevices.getUserMedia({
@@ -571,8 +852,13 @@
     setAgentStatePill("IDLE");
   }
 
-  // Render Loop for VAD Waveform (Avatar rendering is driven by avatar.js)
-  function renderVisualizers() {
+  // Render Loop for VAD Waveform & Smooth 60fps Face Tracker (Avatar rendering is driven by avatar.js)
+  function renderVisualizers(now) {
+    stepFaceTrackerSmoothing();
+    if (trackerSmooth) {
+      drawFaceOverlay(trackerSmooth, now || performance.now());
+    }
+
     // VAD Waveform
     const vw = vadCanvas.width;
     const vh = vadCanvas.height;
@@ -616,6 +902,7 @@
   });
 
   engineSelect.addEventListener("change", async () => {
+    userSelectedEngine = true;
     const profile = engineSelect.value;
     if (connected) {
       sendJsonControl({ type: "set_engine", profile });
@@ -625,8 +912,11 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ profile }),
       }).catch(() => {});
+      connBadge.textContent = `READY (${profile.toUpperCase()})`;
     }
   });
+
+  syncActiveEngineFromServer();
 
   textTurnForm.addEventListener("submit", (e) => {
     e.preventDefault();
