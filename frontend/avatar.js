@@ -33,7 +33,7 @@
     img.onload = () => {
       loadedCount += 1;
     };
-    img.src = `${ASSET_BASE}/${key}.jpg`;
+    img.src = `${ASSET_BASE}/${key}.jpg?v=2`;
     images[key] = img;
   });
 
@@ -73,10 +73,11 @@
     return m;
   }
 
-  // Eye band centered at y=46%, x=26%..74% (rx=24%)
-  const eyeMask = createEllipticalMask(0.5, 0.46, 0.25, 0.085, 0.52);
-  // Mouth band centered at y=64%, x=36%..64% (rx=14%)
-  const mouthMask = createEllipticalMask(0.5, 0.64, 0.145, 0.075, 0.48);
+  // Calibrated Male Technical Interviewer regions:
+  // Eye Band: center (0.50, 0.382), radii (rx=0.175, ry=0.055)
+  const eyeMask = createEllipticalMask(0.5, 0.382, 0.175, 0.055, 0.52);
+  // Mouth Band: center (0.50, 0.545), radii (rx=0.115, ry=0.060)
+  const mouthMask = createEllipticalMask(0.5, 0.545, 0.115, 0.06, 0.48);
 
   function compositeMaskedRegion(img, maskCanvas, alpha) {
     if (!img || !img.complete || img.naturalWidth === 0 || alpha <= 0.01) return;

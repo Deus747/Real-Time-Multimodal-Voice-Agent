@@ -73,8 +73,9 @@ context:
   max_turns: 16
   max_context_chars: 12000
   system_prompt: >-
-    You are a fast, helpful, real-time multimodal voice assistant.
-    Keep responses concise, natural for spoken audio, and grounded in live visual cues.
+    You are Alex, a sharp, warm male technical interviewer conducting a real-time multimodal voice interview.
+    Keep every response concise (1-2 natural spoken sentences), acknowledge the candidate's live visual cues and gaze naturally,
+    ask focused technical follow-up questions, and never output markdown or thinking tags.
 
 telemetry:
   history_size: 500
@@ -96,7 +97,7 @@ profiles:
     reasoning: false
     max_tokens: 96
     tts_backend: "piper"
-    piper_model_dir: "models/tts/piper/vits-piper-en_US-lessac-medium-int8"
+    piper_model_dir: "models/tts/piper/vits-piper-en_US-ryan-medium-int8"
     n_gpu_layers: -1
     ctx_size: 8192
 
@@ -116,18 +117,29 @@ profiles:
     enable_thinking: false
     max_tokens: 96
     tts_backend: "piper"
-    piper_model_dir: "models/tts/piper/vits-piper-en_US-lessac-medium-int8"
+    piper_model_dir: "models/tts/piper/vits-piper-en_US-ryan-medium-int8"
     tts_model_path: "models/tts/kokoro-v1.0.onnx"
     tts_voices_path: "models/tts/voices-v1.0.bin"
     tts_voice: "af_heart"
     magpie_endpoint: "http://127.0.0.1:8083/v1/audio/speech"
+
+  cloud_api:
+    engine: "cloud_api"
+    base_url: "https://api.deepseek.com/v1"
+    model: "deepseek-chat"
+    api_key_env: "DEEPSEEK_API_KEY"
+    vision_enabled: false
+    max_tokens: 96
+    temperature: 0.4
+    tts_backend: "piper"
+    piper_model_dir: "models/tts/piper/vits-piper-en_US-ryan-medium-int8"
 
   simulation:
     engine: "simulation"
     simulated_ttfa_ms: 25
     chunk_duration_ms: 40
     tts_backend: "piper"
-    piper_model_dir: "models/tts/piper/vits-piper-en_US-lessac-medium-int8"
+    piper_model_dir: "models/tts/piper/vits-piper-en_US-ryan-medium-int8"
     tts_model_path: "models/tts/kokoro-v1.0.onnx"
     tts_voices_path: "models/tts/voices-v1.0.bin"
     use_kokoro_if_available: false

@@ -32,6 +32,16 @@
   const textTurnForm = document.getElementById("text-turn-form");
   const textPromptInput = document.getElementById("text-prompt-input");
 
+  const cloudDrawer = document.getElementById("cloud-drawer");
+  const btnCloudDrawer = document.getElementById("btn-cloud-drawer");
+  const btnCloseCloud = document.getElementById("btn-close-cloud");
+  const btnSaveCloud = document.getElementById("btn-save-cloud");
+  const cloudKeyPill = document.getElementById("cloud-key-pill");
+  const cloudBaseUrlInput = document.getElementById("cloud-base-url");
+  const cloudModelInput = document.getElementById("cloud-model");
+  const cloudApiKeyInput = document.getElementById("cloud-api-key");
+  const cloudVisionToggle = document.getElementById("cloud-vision-enabled");
+
   // State
   let connected = false;
   let muted = false;
@@ -120,7 +130,7 @@
   }
 
   async function setupAudioWorklets() {
-    playbackCtx = new AudioContext({ sampleRate: 24000 });
+    playbackCtx = new AudioContext({ latencyHint: "interactive" });
     await playbackCtx.audioWorklet.addModule("/worklets/playback-processor.js");
     playbackNode = new AudioWorkletNode(playbackCtx, "playback-processor");
     playbackNode.connect(playbackCtx.destination);
@@ -159,20 +169,28 @@
   function startVideoFramePump() {
     videoSendCanvas.width = 384;
     videoSendCanvas.height = 384;
+    let videoEncodingBusy = false;
     videoTimer = setInterval(() => {
-      if (!connected || !webcamVideo.videoWidth) return;
+      if (!connected || videoEncodingBusy || !webcamVideo.videoWidth) return;
+      videoEncodingBusy = true;
       videoSendCtx.drawImage(webcamVideo, 0, 0, 384, 384);
       videoSendCanvas.toBlob(
         (blob) => {
-          if (!blob || !connected) return;
+          if (!blob || !connected) {
+            videoEncodingBusy = false;
+            return;
+          }
           blob.arrayBuffer().then((arr) => {
             sendBinaryFrame(MSG_VIDEO_IN, activeEpoch, arr);
+            videoEncodingBusy = false;
+          }).catch(() => {
+            videoEncodingBusy = false;
           });
         },
         "image/jpeg",
-        0.8
+        0.68
       );
-    }, 66); // ~15fps
+    }, 220); // ~4.5fps async JPEG pump keeps 60fps canvas & avatar stutter-free
   }
 
   async function connectWebSocket() {
@@ -298,6 +316,22 @@
 
       case "transcript":
         updateTranscript(data);
+        break;
+
+      case "user_transcript":
+        updateTranscript({
+          role: "user",
+          epoch: data.epoch || activeEpoch,
+          text: data.text || "",
+          is_delta: false,
+          interrupted: false,
+        });
+        break;
+
+      case "stream_end":
+        if (playbackNode) {
+          playbackNode.port.postMessage({ type: "stream_end", epoch: data.epoch });
+        }
         break;
 
       case "barge_in":
@@ -751,11 +785,32 @@
     setAgentStatePill("BARGE_IN");
   }
 
+  function updateCloudUI(cloudInfo) {
+    if (!cloudInfo) return;
+    if (cloudInfo.base_url && cloudBaseUrlInput) {
+      cloudBaseUrlInput.value = cloudInfo.base_url;
+    }
+    if (cloudInfo.model && cloudModelInput) {
+      cloudModelInput.value = cloudInfo.model;
+    }
+    if (typeof cloudInfo.vision_enabled === "boolean" && cloudVisionToggle) {
+      cloudVisionToggle.checked = cloudInfo.vision_enabled;
+    }
+    if (cloudKeyPill) {
+      const configured = Boolean(cloudInfo.api_key_set);
+      cloudKeyPill.textContent = configured ? "Key Configured ✓" : "Not Configured";
+      cloudKeyPill.className = `pill ${configured ? "pill-ok" : "pill-muted"}`;
+    }
+  }
+
   async function syncActiveEngineFromServer() {
     try {
       const resp = await fetch("/api/health");
       if (!resp.ok) return;
       const data = await resp.json();
+      if (data && data.cloud_api) {
+        updateCloudUI(data.cloud_api);
+      }
       if (data && data.active_profile) {
         const hasOption = Array.from(engineSelect.options).some(
           (opt) => opt.value === data.active_profile
@@ -904,6 +959,9 @@
   engineSelect.addEventListener("change", async () => {
     userSelectedEngine = true;
     const profile = engineSelect.value;
+    if (profile === "cloud_api" && cloudDrawer) {
+      cloudDrawer.classList.remove("hidden");
+    }
     if (connected) {
       sendJsonControl({ type: "set_engine", profile });
     } else {
@@ -915,6 +973,54 @@
       connBadge.textContent = `READY (${profile.toUpperCase()})`;
     }
   });
+
+  if (btnCloudDrawer && cloudDrawer) {
+    btnCloudDrawer.addEventListener("click", () => {
+      cloudDrawer.classList.toggle("hidden");
+    });
+  }
+
+  if (btnCloseCloud && cloudDrawer) {
+    btnCloseCloud.addEventListener("click", () => {
+      cloudDrawer.classList.add("hidden");
+    });
+  }
+
+  if (btnSaveCloud) {
+    btnSaveCloud.addEventListener("click", async () => {
+      const payload = {
+        base_url: cloudBaseUrlInput ? cloudBaseUrlInput.value.trim() : undefined,
+        model: cloudModelInput ? cloudModelInput.value.trim() : undefined,
+        vision_enabled: cloudVisionToggle ? Boolean(cloudVisionToggle.checked) : false,
+        activate: true,
+      };
+      const rawKey = cloudApiKeyInput ? cloudApiKeyInput.value.trim() : "";
+      if (rawKey) {
+        payload.api_key = rawKey;
+      }
+      try {
+        const resp = await fetch("/api/config/cloud", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          updateCloudUI(data.cloud_api);
+          userSelectedEngine = true;
+          engineSelect.value = "cloud_api";
+          if (cloudApiKeyInput) cloudApiKeyInput.value = "";
+          if (connected) {
+            sendJsonControl({ type: "set_engine", profile: "cloud_api" });
+          } else {
+            connBadge.textContent = "READY (CLOUD_API)";
+          }
+        }
+      } catch (_) {
+        // Ignore network error
+      }
+    });
+  }
 
   syncActiveEngineFromServer();
 

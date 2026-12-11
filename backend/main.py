@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -25,10 +26,18 @@ ensure_local_model_env()
 logger = logging.getLogger(__name__)
 FRONTEND_DIR = REPO_ROOT / "frontend"
 
+_initial_cfg = load_config()
+_initial_cloud_prof = _initial_cfg.profiles.get("cloud_api", {})
 app_state: dict[str, Any] = {
-    "config": load_config(),
+    "config": _initial_cfg,
     "peer_connections": set(),
     "sessions": set(),
+    "cloud_config": {
+        "api_key": os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("CLOUD_API_KEY") or "",
+        "base_url": str(_initial_cloud_prof.get("base_url", "https://api.deepseek.com/v1")),
+        "model": str(_initial_cloud_prof.get("model", "deepseek-chat")),
+        "vision_enabled": bool(_initial_cloud_prof.get("vision_enabled", False)),
+    },
 }
 
 
@@ -36,10 +45,42 @@ class EngineSwitchRequest(BaseModel):
     profile: str
 
 
+class CloudConfigRequest(BaseModel):
+    api_key: str | None = None
+    base_url: str | None = None
+    model: str | None = None
+    vision_enabled: bool | None = None
+    activate: bool = True
+
+
 class WebRTCOfferRequest(BaseModel):
     sdp: str
     type: str
     profile: str | None = None
+
+
+def _masked_cloud_status() -> dict[str, Any]:
+    cloud = app_state["cloud_config"]
+    return {
+        "api_key_set": bool(str(cloud.get("api_key", "")).strip()),
+        "base_url": str(cloud.get("base_url", "https://api.deepseek.com/v1")),
+        "model": str(cloud.get("model", "deepseek-chat")),
+        "vision_enabled": bool(cloud.get("vision_enabled", False)),
+    }
+
+
+def _apply_cloud_to_engine(engine: Any) -> None:
+    cloud = app_state["cloud_config"]
+    if hasattr(engine, "configure"):
+        try:
+            engine.configure(
+                api_key=cloud.get("api_key"),
+                base_url=cloud.get("base_url"),
+                model=cloud.get("model"),
+                vision_enabled=cloud.get("vision_enabled"),
+            )
+        except Exception as exc:
+            logger.warning("Cloud engine configure failed: %s", exc)
 
 
 @asynccontextmanager
@@ -85,6 +126,7 @@ async def favicon() -> Response:
 async def api_health() -> dict[str, Any]:
     config = app_state["config"]
     engine = create_engine(config.active_profile, config)
+    _apply_cloud_to_engine(engine)
     try:
         engine_health = await engine.health()
     finally:
@@ -96,6 +138,7 @@ async def api_health() -> dict[str, Any]:
         "available_profiles": list(config.profiles.keys()),
         "models_dir": str(MODELS_DIR),
         "engine": engine_health,
+        "cloud_api": _masked_cloud_status(),
         "active_sessions": len(app_state["sessions"]),
     }
 
@@ -110,11 +153,44 @@ async def api_switch_engine(body: EngineSwitchRequest) -> dict[str, Any]:
         )
     config.active_profile = body.profile
     engine = create_engine(body.profile, config)
+    _apply_cloud_to_engine(engine)
     try:
         health = await engine.health()
     finally:
         await engine.close()
     return {"status": "ok", "active_profile": body.profile, "engine": health}
+
+
+@app.post("/api/config/cloud")
+async def api_configure_cloud(body: CloudConfigRequest) -> dict[str, Any]:
+    config = app_state["config"]
+    cloud = app_state["cloud_config"]
+
+    if body.api_key is not None:
+        cloud["api_key"] = body.api_key.strip()
+    if body.base_url is not None and body.base_url.strip():
+        cloud["base_url"] = body.base_url.strip().rstrip("/")
+    if body.model is not None and body.model.strip():
+        cloud["model"] = body.model.strip()
+    if body.vision_enabled is not None:
+        cloud["vision_enabled"] = bool(body.vision_enabled)
+
+    cloud_prof = config.profiles.setdefault("cloud_api", {"engine": "cloud_api"})
+    cloud_prof["base_url"] = cloud["base_url"]
+    cloud_prof["model"] = cloud["model"]
+    cloud_prof["vision_enabled"] = cloud["vision_enabled"]
+
+    if body.activate:
+        config.active_profile = "cloud_api"
+
+    for sess in list(app_state["sessions"]):
+        sess.configure_cloud(cloud)
+
+    return {
+        "status": "ok",
+        "active_profile": config.active_profile,
+        "cloud_api": _masked_cloud_status(),
+    }
 
 
 @app.post("/webrtc/offer")
@@ -130,7 +206,11 @@ async def webrtc_offer(offer: WebRTCOfferRequest) -> JSONResponse:
     pc = RTCPeerConnection()
     app_state["peer_connections"].add(pc)
 
-    session = SessionOrchestrator(config=config, profile=profile)
+    session = SessionOrchestrator(
+        config=config,
+        profile=profile,
+        cloud_config=app_state["cloud_config"],
+    )
     app_state["sessions"].add(session)
     dc_ref: dict[str, Any] = {"channel": None}
     bg_tasks: set[asyncio.Task[Any]] = set()
@@ -275,6 +355,7 @@ async def websocket_stream(
     session = SessionOrchestrator(
         config=config,
         profile=selected_profile,
+        cloud_config=app_state["cloud_config"],
         send_json=send_json,
         send_binary=send_binary,
     )

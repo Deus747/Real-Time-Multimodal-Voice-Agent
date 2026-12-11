@@ -118,9 +118,29 @@ MODEL_SPECS: list[ModelSpec] = [
         rel_path="tts/piper/vits-piper-en_US-lessac-medium-int8.tar.bz2",
         url="https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-lessac-medium-int8.tar.bz2",
         min_bytes=18_000_000,
-        description="Piper VITS en_US-lessac-medium INT8 ONNX (~85-120ms CPU clause TTS)",
+        description="Piper VITS en_US-lessac-medium INT8 ONNX (~85-120ms CPU fallback TTS)",
         required=False,
         verifier="piper_tar",
+    ),
+    ModelSpec(
+        name="piper_ryan_int8",
+        tier="edge",
+        rel_path="tts/piper/vits-piper-en_US-ryan-medium-int8.tar.bz2",
+        url="https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-ryan-medium-int8.tar.bz2",
+        min_bytes=18_000_000,
+        description="Piper VITS en_US-ryan-medium INT8 ONNX (male interviewer voice)",
+        required=True,
+        verifier="piper_tar",
+    ),
+    ModelSpec(
+        name="zipformer_en_20m",
+        tier="edge",
+        rel_path="asr/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17.tar.bz2",
+        url="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17.tar.bz2",
+        min_bytes=100_000_000,
+        description="sherpa-onnx Streaming Zipformer English 20M ASR",
+        required=True,
+        verifier="asr_tar",
     ),
     ModelSpec(
         name="lfm3_omni_q8",
@@ -226,16 +246,28 @@ def verify_artifact(spec: ModelSpec, path: Path) -> tuple[bool, str]:
             return True, f"zip ok ({size / (1024**2):.1f} MiB)"
 
         if spec.verifier == "piper_tar":
-            onnx_file = path.parent / "vits-piper-en_US-lessac-medium-int8" / "en_US-lessac-medium.onnx"
-            if not onnx_file.is_file():
-                return False, "extracted Piper ONNX missing"
+            stem = path.name.replace(".tar.bz2", "")
+            sub_dir = path.parent / stem
+            onnx_files = list(sub_dir.glob("*.onnx")) if sub_dir.is_dir() else []
+            if not onnx_files:
+                return False, f"extracted Piper ONNX missing in {sub_dir}"
+            onnx_file = onnx_files[0]
             import onnxruntime as ort
 
             opts = ort.SessionOptions()
             opts.intra_op_num_threads = 1
             opts.log_severity_level = 3
             ort.InferenceSession(str(onnx_file), sess_options=opts, providers=["CPUExecutionProvider"])
-            return True, f"piper int8 onnx ok ({onnx_file.stat().st_size / (1024**2):.1f} MiB)"
+            return True, f"piper int8 onnx ok ({onnx_file.name}, {onnx_file.stat().st_size / (1024**2):.1f} MiB)"
+
+        if spec.verifier == "asr_tar":
+            stem = path.name.replace(".tar.bz2", "")
+            sub_dir = path.parent / stem
+            tokens = sub_dir / "tokens.txt"
+            encoders = list(sub_dir.glob("encoder-*.onnx")) if sub_dir.is_dir() else []
+            if not (tokens.is_file() and encoders):
+                return False, f"extracted ASR files missing in {sub_dir}"
+            return True, f"streaming zipformer ok ({len(list(sub_dir.glob('*.onnx')))} onnx files)"
 
         return True, f"ok ({size / (1024**2):.1f} MiB)"
     except Exception as exc:
@@ -315,6 +347,12 @@ def download_file(spec: ModelSpec, force: bool = False) -> bool:
                                     flush=True,
                                 )
         part.replace(dest)
+        if spec.verifier in ("piper_tar", "asr_tar"):
+            import tarfile
+
+            with tarfile.open(dest, "r:bz2") as tf:
+                tf.extractall(dest.parent)
+            print(f"[EXTR] {spec.name}: extracted into {dest.parent.relative_to(REPO_ROOT)}/")
         dt = time.perf_counter() - t0
         ok, msg = verify_artifact(spec, dest)
         if not ok:
@@ -371,12 +409,6 @@ def main(argv: list[str] | None = None) -> int:
         ok = download_file(spec, force=args.force)
         if not ok and spec.required:
             failures += 1
-        elif ok and spec.verifier == "piper_tar":
-            import tarfile
-
-            with tarfile.open(dest, "r:bz2") as tf:
-                tf.extractall(dest.parent)
-            print(f"[EXTR] {spec.name}: extracted into {dest.parent.relative_to(REPO_ROOT)}/")
         elif ok and spec.tier == "bin" and dest.suffix == ".zip":
             extract_dir = dest.parent
             extracted = extract_zip_flat(dest, extract_dir)

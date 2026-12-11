@@ -16,6 +16,7 @@ import websockets
 
 from backend.config import resolve_repo_path
 from backend.inference.base import (
+    BYTES_PER_SAMPLE_INT16,
     OUTPUT_SAMPLE_RATE,
     AudioOutputChunk,
     ClauseSplitter,
@@ -27,7 +28,8 @@ from backend.inference.base import (
     float32_to_pcm16_bytes,
     pcm16_duration_ms,
     pcm16_to_wav_bytes,
-    resample_linear_pcm16,
+    prepare_utterance_pcm24k,
+    resample_pcm16_hq,
     slice_pcm_into_chunks,
     strip_thinking_tags,
 )
@@ -61,7 +63,7 @@ class LFM3OmniEngine(InferenceEngine):
         prefer_realtime_ws: bool = True,
         tts_model_path: str = "models/tts/kokoro-v1.0.onnx",
         tts_voices_path: str = "models/tts/voices-v1.0.bin",
-        piper_model_dir: str = "models/tts/piper/vits-piper-en_US-lessac-medium-int8",
+        piper_model_dir: str = "models/tts/piper/vits-piper-en_US-ryan-medium-int8",
         tts_voice: str = "af_heart",
         request_timeout_s: float = 45.0,
     ) -> None:
@@ -279,12 +281,29 @@ class LFM3OmniEngine(InferenceEngine):
         if request.speaker_state_summary:
             ctx_tags.append(f"[SPEAKER: {request.speaker_state_summary}]")
 
-        prompt_text = request.user_transcript.strip() or "Respond concisely to the user."
-        if ctx_tags:
+        prompt_text = request.user_transcript.strip()
+        if not prompt_text and not request.user_audio_pcm16:
+            prompt_text = "Greet the candidate briefly and ask your next interview question."
+        if ctx_tags and prompt_text:
             prompt_text = f"{' '.join(ctx_tags)} {prompt_text}"
+        elif ctx_tags:
+            prompt_text = " ".join(ctx_tags)
 
-        content_items: list[dict[str, Any]] = [{"type": "input_text", "text": prompt_text}]
-        if request.user_audio_pcm16:
+        events: list[dict[str, Any]] = []
+        if request.user_audio_pcm16 and not request.user_transcript.strip():
+            # Stream raw 16kHz PCM audio via OpenAI Realtime audio buffer when transcript is absent
+            events.append(
+                {
+                    "type": "input_audio_buffer.append",
+                    "audio": base64.b64encode(request.user_audio_pcm16).decode("ascii"),
+                }
+            )
+            events.append({"type": "input_audio_buffer.commit"})
+
+        content_items: list[dict[str, Any]] = []
+        if prompt_text:
+            content_items.append({"type": "input_text", "text": prompt_text})
+        if request.user_audio_pcm16 and request.user_transcript.strip():
             content_items.append(
                 {
                     "type": "input_audio",
@@ -293,22 +312,26 @@ class LFM3OmniEngine(InferenceEngine):
                 }
             )
 
-        return [
-            {
-                "type": "conversation.item.create",
-                "item": {
-                    "type": "message",
-                    "role": "user",
-                    "content": content_items,
-                },
-            },
+        if content_items:
+            events.append(
+                {
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "message",
+                        "role": "user",
+                        "content": content_items,
+                    },
+                }
+            )
+        events.append(
             {
                 "type": "response.create",
                 "response": {
                     "output_modalities": ["text", "audio"],
                 },
-            },
-        ]
+            }
+        )
+        return events
 
     async def _stream_realtime_ws(
         self,
@@ -322,6 +345,8 @@ class LFM3OmniEngine(InferenceEngine):
 
             cursor_ms = 0.0
             pending_text = ""
+            audio_remainder = b""
+            chunk_bytes_40ms = int((OUTPUT_SAMPLE_RATE * 40) / 1000) * BYTES_PER_SAMPLE_INT16  # 1920 B
             cancel_task = asyncio.create_task(cancel_event.wait())
             recv_task: asyncio.Task[Any] | None = None
             completed_cleanly = False
@@ -353,22 +378,45 @@ class LFM3OmniEngine(InferenceEngine):
                         "response.audio_transcript.delta",
                         "response.text.delta",
                     ):
-                        pending_text += str(event.get("delta", ""))
+                        delta_txt = str(event.get("delta", ""))
+                        if not self.reasoning:
+                            delta_txt = strip_thinking_tags(delta_txt)
+                        pending_text += delta_txt
                     elif ev_type in ("response.output_audio.delta", "response.audio.delta"):
                         b64_audio = event.get("delta", "")
-                        pcm = base64.b64decode(b64_audio) if b64_audio else b""
-                        dur = pcm16_duration_ms(pcm, OUTPUT_SAMPLE_RATE)
-                        end_ms = cursor_ms + dur
-                        yield AudioOutputChunk(
-                            epoch=request.epoch,
-                            pcm24k_bytes=pcm,
-                            text_delta=pending_text,
-                            start_ms=round(cursor_ms, 3),
-                            end_ms=round(end_ms, 3),
-                            is_final=False,
-                        )
-                        cursor_ms = end_ms
-                        pending_text = ""
+                        raw_pcm = base64.b64decode(b64_audio) if b64_audio else b""
+                        combined = audio_remainder + raw_pcm
+                        usable = len(combined) - (len(combined) % BYTES_PER_SAMPLE_INT16)
+                        pcm = combined[:usable]
+                        audio_remainder = combined[usable:]
+                        if not pcm:
+                            continue
+                        # Slice oversized frames into steady 40ms chunks for jitter-free playback
+                        if len(pcm) > chunk_bytes_40ms:
+                            for ch in slice_pcm_into_chunks(
+                                request.epoch,
+                                pcm,
+                                pending_text,
+                                start_offset_ms=cursor_ms,
+                                chunk_duration_ms=40,
+                                mark_final=False,
+                            ):
+                                cursor_ms = ch.end_ms
+                                yield ch
+                            pending_text = ""
+                        else:
+                            dur = pcm16_duration_ms(pcm, OUTPUT_SAMPLE_RATE)
+                            end_ms = cursor_ms + dur
+                            yield AudioOutputChunk(
+                                epoch=request.epoch,
+                                pcm24k_bytes=pcm,
+                                text_delta=pending_text,
+                                start_ms=round(cursor_ms, 3),
+                                end_ms=round(end_ms, 3),
+                                is_final=False,
+                            )
+                            cursor_ms = end_ms
+                            pending_text = ""
                     elif ev_type in ("response.done", "response.audio.done"):
                         completed_cleanly = True
                         yield AudioOutputChunk(
@@ -594,11 +642,13 @@ class LFM3OmniEngine(InferenceEngine):
                 )
                 pcm = float32_to_pcm16_bytes(np.asarray(samples, dtype=np.float32))
                 if int(sr) != OUTPUT_SAMPLE_RATE:
-                    pcm = resample_linear_pcm16(pcm, int(sr), OUTPUT_SAMPLE_RATE)
-                return pcm
+                    pcm = resample_pcm16_hq(pcm, int(sr), OUTPUT_SAMPLE_RATE)
+                return prepare_utterance_pcm24k(pcm)
             except Exception:
                 pass
-        return synthesize_formant_speech_pcm24k(text, sample_rate=OUTPUT_SAMPLE_RATE)
+        return prepare_utterance_pcm24k(
+            synthesize_formant_speech_pcm24k(text, sample_rate=OUTPUT_SAMPLE_RATE)
+        )
 
     async def stream_response(self, request: InferenceRequest) -> AsyncIterator[AudioOutputChunk]:
         cancel_event = self._ensure_epoch_state(request.epoch)

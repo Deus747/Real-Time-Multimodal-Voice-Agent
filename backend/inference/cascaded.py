@@ -23,7 +23,8 @@ from backend.inference.base import (
     build_multimodal_messages,
     float32_to_pcm16_bytes,
     pcm16_to_wav_bytes,
-    resample_linear_pcm16,
+    prepare_utterance_pcm24k,
+    resample_pcm16_hq,
     slice_pcm_into_chunks,
 )
 from backend.inference.simulation import synthesize_formant_speech_pcm24k
@@ -43,6 +44,19 @@ class StreamingASRAdapter:
     ) -> None:
         self.asr_model_dir: Path = resolve_repo_path(asr_model_dir)
         self.asr_endpoint = asr_endpoint
+        self._local_asr: Any = None
+
+    def _ensure_local_asr(self) -> Any:
+        if self._local_asr is None:
+            try:
+                from backend.audio.asr import StreamingASREngine
+
+                engine = StreamingASREngine(model_dir=self.asr_model_dir)
+                if engine.is_ready:
+                    self._local_asr = engine
+            except Exception:
+                self._local_asr = False
+        return self._local_asr if self._local_asr is not False else None
 
     async def transcribe(
         self,
@@ -55,6 +69,14 @@ class StreamingASRAdapter:
             return transcript_hint.strip()
         if not audio_pcm16:
             return ""
+
+        local_asr = self._ensure_local_asr()
+        if local_asr is not None:
+            local_asr.reset()
+            local_asr.accept_pcm16(audio_pcm16)
+            text = local_asr.finalize()
+            if text:
+                return text
 
         if self.asr_endpoint and http_client is not None:
             try:
@@ -88,7 +110,7 @@ class CascadedEngine(InferenceEngine):
         tts_model_path: str = "models/tts/kokoro-v1.0.onnx",
         tts_voices_path: str = "models/tts/voices-v1.0.bin",
         tts_voice: str = "af_heart",
-        piper_model_dir: str = "models/tts/piper/vits-piper-en_US-lessac-medium-int8",
+        piper_model_dir: str = "models/tts/piper/vits-piper-en_US-ryan-medium-int8",
         magpie_endpoint: str = "http://127.0.0.1:8083/v1/audio/speech",
         chunk_duration_ms: int = 40,
         first_clause_words: int = 4,
@@ -231,10 +253,12 @@ class CascadedEngine(InferenceEngine):
             )
             pcm = float32_to_pcm16_bytes(np.asarray(samples, dtype=np.float32))
             if int(sr) != OUTPUT_SAMPLE_RATE:
-                pcm = resample_linear_pcm16(pcm, int(sr), OUTPUT_SAMPLE_RATE)
-            return pcm
+                pcm = resample_pcm16_hq(pcm, int(sr), OUTPUT_SAMPLE_RATE)
+            return prepare_utterance_pcm24k(pcm)
 
-        return synthesize_formant_speech_pcm24k(clause, sample_rate=OUTPUT_SAMPLE_RATE)
+        return prepare_utterance_pcm24k(
+            synthesize_formant_speech_pcm24k(clause, sample_rate=OUTPUT_SAMPLE_RATE)
+        )
 
     async def stream_response(self, request: InferenceRequest) -> AsyncIterator[AudioOutputChunk]:
         if not self._warmed_up:

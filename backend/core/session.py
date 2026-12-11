@@ -51,6 +51,15 @@ async def _noop_binary(_payload: bytes) -> None:
     return None
 
 
+def _build_asr_engine() -> Any:
+    try:
+        from backend.audio.asr import StreamingASREngine
+
+        return StreamingASREngine()
+    except Exception:
+        return None
+
+
 class SessionOrchestrator:
     """Decoupled async session orchestrator linking perception, barge-in, context, and inference."""
 
@@ -60,11 +69,13 @@ class SessionOrchestrator:
         config: AppConfig | None = None,
         profile: str | None = None,
         engine: InferenceEngine | None = None,
+        cloud_config: dict[str, Any] | None = None,
         send_json: JsonSender | None = None,
         send_binary: BinarySender | None = None,
     ) -> None:
         self.config = config or get_config()
         self.active_profile = profile or self.config.active_profile
+        self._cloud_config: dict[str, Any] = dict(cloud_config or {})
         self._send_json: JsonSender = send_json or _noop_json
         self._send_binary: BinarySender = send_binary or _noop_binary
 
@@ -104,21 +115,42 @@ class SessionOrchestrator:
         self.barge_in.register_cancel_callback(self._on_server_barge_in_cancel)
         self.barge_in.register_stage2_callback(self._on_stage2_verified)
 
-        # Pluggable inference engine
+        # Pluggable inference engine & optional streaming local ASR
+        self.asr: Any = _build_asr_engine()
         self.engine: InferenceEngine = engine or create_engine(self.active_profile, self.config)
+        self._apply_cloud_config(self.engine)
 
         # Runtime turn state
         self._latest_face: FaceStateEvent | None = None
         self._latest_speaker: SpeakerIDEvent | None = None
         self._speech_chunks: list[bytes] = []
+        self._last_partial_transcript: str = ""
         self._played_ms_by_epoch: dict[int, float] = {}
         self._inference_task: asyncio.Task[None] | None = None
         self._active_inference_epoch: int | None = None
-        self._video_lock = asyncio.Lock()
+        self._pending_video: tuple[bytes | np.ndarray, int, bool] | None = None
+        self._video_event = asyncio.Event()
+        self._video_worker_task: asyncio.Task[None] | None = None
         self._last_vad_state: str = "IDLE"
         self._vad_silent_skip: int = 0
         self._closed = False
         self._warmed_up = False
+
+    def _apply_cloud_config(self, engine: InferenceEngine) -> None:
+        if self._cloud_config and hasattr(engine, "configure"):
+            try:
+                engine.configure(
+                    api_key=self._cloud_config.get("api_key"),
+                    base_url=self._cloud_config.get("base_url"),
+                    model=self._cloud_config.get("model"),
+                    vision_enabled=self._cloud_config.get("vision_enabled"),
+                )
+            except Exception as exc:
+                logger.warning("Failed to apply cloud_config to engine: %s", exc)
+
+    def configure_cloud(self, cloud_config: dict[str, Any]) -> None:
+        self._cloud_config = dict(cloud_config)
+        self._apply_cloud_config(self.engine)
 
     def set_senders(self, send_json: JsonSender, send_binary: BinarySender) -> None:
         self._send_json = send_json
@@ -128,6 +160,8 @@ class SessionOrchestrator:
         if not self._warmed_up:
             await self.engine.warmup()
             self._warmed_up = True
+        if self._video_worker_task is None or self._video_worker_task.done():
+            self._video_worker_task = asyncio.create_task(self._video_worker_loop())
         await self._send_json({"type": "epoch_sync", "epoch": self.epoch_counter.current})
         await self._send_json({"type": "agent_state", "state": "IDLE"})
 
@@ -136,6 +170,7 @@ class SessionOrchestrator:
         await self.engine.close()
         self.active_profile = profile_name
         self.engine = create_engine(profile_name, self.config)
+        self._apply_cloud_config(self.engine)
         await self.engine.warmup()
         self._warmed_up = True
         health = await self.engine.health()
@@ -206,6 +241,10 @@ class SessionOrchestrator:
                 played_ms=played_ms,
             )
             if barge_event is not None:
+                if self.asr is not None:
+                    self.asr.reset()
+                    self._last_partial_transcript = ""
+                    self.asr.accept_pcm16(pcm16_bytes)
                 await self._emit_barge_in_event(barge_event)
                 # Preserve onset speech chunk for the interrupting user's turn
                 self._speech_chunks = [pcm16_bytes]
@@ -213,6 +252,18 @@ class SessionOrchestrator:
 
         if vad_event.is_speech:
             self._speech_chunks.append(pcm16_bytes)
+            if self.asr is not None:
+                partial = self.asr.accept_pcm16(pcm16_bytes)
+                if partial and partial != self._last_partial_transcript:
+                    self._last_partial_transcript = partial
+                    await self._send_json(
+                        {
+                            "type": "user_transcript",
+                            "text": partial,
+                            "is_final": False,
+                            "epoch": self.epoch_counter.current,
+                        }
+                    )
             spk_ev = self.speaker_tracker.push_speech_frame(
                 pcm16_bytes,
                 epoch=self.epoch_counter.current,
@@ -243,9 +294,23 @@ class SessionOrchestrator:
             if turn_ev.is_turn_complete:
                 self._speech_chunks.clear()
                 self.vad.reset_states()
+                final_transcript = ""
+                if self.asr is not None:
+                    final_transcript = self.asr.finalize() or self._last_partial_transcript
+                    self._last_partial_transcript = ""
+                transcript_text = final_transcript.strip() or turn_ev.transcript_hint
+                if transcript_text:
+                    await self._send_json(
+                        {
+                            "type": "user_transcript",
+                            "text": transcript_text,
+                            "is_final": True,
+                            "epoch": self.epoch_counter.current,
+                        }
+                    )
                 await self._launch_turn_inference(
                     user_audio_pcm16=turn_ev.audio_pcm16,
-                    user_transcript=turn_ev.transcript_hint,
+                    user_transcript=transcript_text,
                     vad_ms=vad_event.latency_ms,
                     eou_ms=turn_ev.latency_ms,
                 )
@@ -257,17 +322,36 @@ class SessionOrchestrator:
         epoch: int = 0,
         is_rgb: bool = False,
     ) -> None:
-        if self._closed or self._video_lock.locked():
-            # Non-blocking drop if previous vision frame is still running
+        if self._closed:
             return
+        # Latest-frame-wins (drop-oldest) so vision never creates audio/VAD backpressure
+        self._pending_video = (frame_data, self.epoch_counter.current, is_rgb)
+        self._video_event.set()
+        if self._video_worker_task is None or self._video_worker_task.done():
+            await self._process_one_video_frame()
 
-        async with self._video_lock:
-            keyframe, face_ev = await asyncio.to_thread(
-                self._process_vision_sync,
-                frame_data,
-                self.epoch_counter.current,
-                is_rgb,
-            )
+    async def _video_worker_loop(self) -> None:
+        try:
+            while not self._closed:
+                await self._video_event.wait()
+                self._video_event.clear()
+                await self._process_one_video_frame()
+        except asyncio.CancelledError:
+            raise
+
+    async def _process_one_video_frame(self) -> None:
+        item = self._pending_video
+        if item is None or self._closed:
+            return
+        self._pending_video = None
+        frame_data, frame_epoch, is_rgb = item
+
+        keyframe, face_ev = await asyncio.to_thread(
+            self._process_vision_sync,
+            frame_data,
+            frame_epoch,
+            is_rgb,
+        )
 
         if face_ev is not None:
             self._latest_face = face_ev
@@ -358,6 +442,10 @@ class SessionOrchestrator:
 
         self.barge_in.set_agent_speaking(False)
         self.vad.mark_interrupted()
+        if self.asr is not None:
+            self.asr.reset()
+        self._speech_chunks.clear()
+        self._last_partial_transcript = ""
 
         await self._cancel_active_inference(target_epoch=target_epoch)
         self.bus.purge_stale_epoch(new_epoch)
@@ -568,6 +656,7 @@ class SessionOrchestrator:
             if self.epoch_counter.is_valid(epoch):
                 self.barge_in.set_agent_speaking(False)
                 self.vad.set_agent_speaking(False)
+                await self._send_json({"type": "stream_end", "epoch": epoch})
                 await self._send_json({"type": "agent_state", "state": "IDLE"})
 
     async def _cancel_active_inference(self, target_epoch: int | None = None) -> None:
@@ -587,6 +676,13 @@ class SessionOrchestrator:
 
     async def close(self) -> None:
         self._closed = True
+        self._video_event.set()
+        if self._video_worker_task is not None and not self._video_worker_task.done():
+            self._video_worker_task.cancel()
+            try:
+                await self._video_worker_task
+            except asyncio.CancelledError:
+                pass
         await self._cancel_active_inference()
         await self.barge_in.close()
         await self.engine.close()

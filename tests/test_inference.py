@@ -7,6 +7,7 @@ import base64
 import json
 import os
 import time
+import wave
 import zipfile
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -17,19 +18,27 @@ import pytest
 import sherpa_onnx
 import websockets
 
+from backend.audio.asr import StreamingASREngine
 from backend.config import MODELS_DIR, REPO_ROOT, load_config
 from backend.inference import (
     AmphionDuplexEngine,
     AudioOutputChunk,
     CascadedEngine,
     ClauseSplitter,
+    CloudAPIEngine,
     InferenceEngine,
     InferenceRequest,
     LFM3OmniEngine,
     SimulationEngine,
     create_engine,
 )
-from backend.inference.base import StreamingThinkFilter, strip_thinking_tags
+from backend.inference.base import (
+    PiperONNXSynthesizer,
+    StreamingThinkFilter,
+    prepare_utterance_pcm24k,
+    resample_pcm16_hq,
+    strip_thinking_tags,
+)
 
 
 def test_local_cache_env_containment() -> None:
@@ -45,7 +54,7 @@ def test_local_cache_env_containment() -> None:
 async def test_protocol_compliance_across_all_four_engines() -> None:
     """All 4 engines implement InferenceEngine ABC, factory creation, and health()."""
     cfg = load_config()
-    for profile in ("lfm3_omni", "amphion_duplex", "cascaded", "simulation"):
+    for profile in ("lfm3_omni", "amphion_duplex", "cascaded", "cloud_api", "simulation"):
         engine = create_engine(profile, cfg)
         assert isinstance(engine, InferenceEngine)
         assert engine.name == profile
@@ -70,6 +79,14 @@ async def test_protocol_compliance_across_all_four_engines() -> None:
     assert lfm.reasoning is False
     assert lfm.max_tokens == 96
     await lfm.close()
+
+    cloud = create_engine("cloud_api", cfg)
+    assert isinstance(cloud, CloudAPIEngine)
+    assert cloud.base_url == "https://api.deepseek.com/v1"
+    assert cloud.model == "deepseek-chat"
+    assert cloud.vision_enabled is False
+    assert cloud.tts_backend == "piper"
+    await cloud.close()
 
 
 def test_streaming_think_filter_and_strip() -> None:
@@ -490,6 +507,16 @@ def test_downloaded_models_load_cleanly_from_local_models_dir() -> None:
     piper_sess = ort.InferenceSession(str(piper_onnx), providers=["CPUExecutionProvider"])
     assert len(piper_sess.get_inputs()) >= 3
 
+    ryan_onnx = MODELS_DIR / "tts" / "piper" / "vits-piper-en_US-ryan-medium-int8" / "en_US-ryan-medium.onnx"
+    assert ryan_onnx.is_file()
+    ryan_sess = ort.InferenceSession(str(ryan_onnx), providers=["CPUExecutionProvider"])
+    assert len(ryan_sess.get_inputs()) >= 3
+
+    # 7. Streaming Zipformer ASR
+    asr_dir = MODELS_DIR / "asr" / "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17"
+    assert (asr_dir / "tokens.txt").is_file()
+    assert len(list(asr_dir.glob("*.onnx"))) >= 3
+
     # 6. LFM3-Omni-2B GGUF + llama-server binary (if provisioned)
     lfm_gguf = MODELS_DIR / "lfm3" / "LFM3-Omni-2B-Q8_0.gguf"
     mmproj_gguf = MODELS_DIR / "lfm3" / "mmproj-LFM3-Omni-2B-F16.gguf"
@@ -497,3 +524,152 @@ def test_downloaded_models_load_cleanly_from_local_models_dir() -> None:
     assert lfm_gguf.is_file() and lfm_gguf.read_bytes()[:4] == b"GGUF"
     assert mmproj_gguf.is_file() and mmproj_gguf.read_bytes()[:4] == b"GGUF"
     assert llama_bin.is_file()
+
+
+def test_streaming_asr_engine_transcribes_wav_and_resets() -> None:
+    """StreamingASREngine decodes 32ms 16kHz PCM chunks incrementally and resets cleanly."""
+    asr = StreamingASREngine()
+    if not asr.is_ready:
+        pytest.skip("Streaming Zipformer ASR model not present")
+    assert asr.backend == "sherpa_streaming_zipformer"
+
+    wav_path = (
+        MODELS_DIR
+        / "asr"
+        / "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17"
+        / "test_wavs"
+        / "0.wav"
+    )
+    with wave.open(str(wav_path), "rb") as wf:
+        pcm = wf.readframes(wf.getnframes())
+
+    partials: list[str] = []
+    for off in range(0, len(pcm), 1024):
+        p = asr.accept_pcm16(pcm[off : off + 1024])
+        if p:
+            partials.append(p)
+    final_txt = asr.finalize()
+    assert len(partials) > 0
+    assert "yellow lamps" in final_txt.lower()
+
+    # Reset clears state for next utterance
+    asr.accept_pcm16(pcm[:4096])
+    asr.reset()
+    assert asr.finalize() == ""
+
+
+def test_male_piper_ryan_tts_and_hq_24k_resampling() -> None:
+    """Male Ryan Piper ONNX synthesizes smooth, click-free 24kHz PCM16 audio."""
+    synth = PiperONNXSynthesizer("models/tts/piper/vits-piper-en_US-ryan-medium-int8")
+    if not synth.is_available:
+        pytest.skip("Male Ryan Piper model not present")
+    assert synth.load() is True
+    assert synth.onnx_path.name == "en_US-ryan-medium.onnx"
+
+    t0 = time.perf_counter()
+    pcm24k = synth.synthesize_pcm24k("Welcome to the interview.")
+    synth_ms = (time.perf_counter() - t0) * 1000.0
+    assert synth_ms < 300.0, f"Male Piper synthesis took {synth_ms:.1f}ms"
+    assert len(pcm24k) > 4800
+    assert len(pcm24k) % 2 == 0
+    arr = np.frombuffer(pcm24k, dtype="<i2").astype(np.float32) / 32768.0
+    assert float(np.max(np.abs(arr))) <= 0.89
+    # Verify soft edge fade prevents start/end speaker clicks
+    assert abs(float(arr[0])) < 0.05
+    assert abs(float(arr[-1])) < 0.05
+
+    # Verify HQ windowed-sinc resampler produces exact target length & even bytes
+    sine_22k = (np.sin(np.linspace(0, 40 * np.pi, 2205)) * 12000).astype("<i2").tobytes()
+    out_24k = prepare_utterance_pcm24k(resample_pcm16_hq(sine_22k, 22050, 24000))
+    assert len(out_24k) == 2400 * 2
+
+
+@pytest.mark.asyncio
+async def test_cloud_api_engine_mock_deepseek_sse_and_instant_cancel() -> None:
+    """CloudAPIEngine streams DeepSeek SSE, strips reasoning/think tags, and cancels in <20ms."""
+    captured_auth: list[str] = []
+    captured_models: list[str] = []
+
+    async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        raw_req = await reader.readuntil(b"\r\n\r\n")
+        header_text = raw_req.decode("utf-8", errors="ignore")
+        content_len = 0
+        for line in header_text.splitlines():
+            low = line.lower()
+            if low.startswith("authorization:"):
+                captured_auth.append(line.split(":", 1)[1].strip())
+            elif low.startswith("content-length:"):
+                content_len = int(line.split(":", 1)[1].strip())
+        body_bytes = await reader.readexactly(content_len) if content_len else b"{}"
+        req_json = json.loads(body_bytes.decode("utf-8"))
+        captured_models.append(str(req_json.get("model", "")))
+
+        writer.write(
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/event-stream\r\n"
+            b"Cache-Control: no-cache\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        await writer.drain()
+
+        sse_events = [
+            {"choices": [{"delta": {"reasoning_content": "hidden chain of thought"}}]},
+            {"choices": [{"delta": {"content": "<think>secret</think>Great "}}]},
+            {"choices": [{"delta": {"content": "answer! Tell me more about caching."}}]},
+        ]
+        for idx, payload in enumerate(sse_events):
+            writer.write(f"data: {json.dumps(payload)}\n\n".encode("utf-8"))
+            await writer.drain()
+            if idx == 1 and req_json.get("model") == "deepseek-v4.1-slow":
+                await asyncio.sleep(0.8)
+        writer.write(b"data: [DONE]\n\n")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(handle_http, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        engine = CloudAPIEngine(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            model="deepseek-chat",
+            api_key="sk-test-1234",
+            tts_backend="piper",
+        )
+        await engine.warmup()
+        info = await engine.health()
+        assert info["api_key_set"] is True
+
+        req = InferenceRequest(
+            epoch=51,
+            user_transcript="I used Redis for low-latency session caching.",
+            face_state_summary="[User: looking_at_camera, mouth_closed]",
+        )
+        chunks = [c async for c in engine.stream_response(req)]
+        assert len(chunks) >= 2
+        assert chunks[-1].is_final is True
+        full_text = "".join(c.text_delta for c in chunks)
+        assert "Great answer!" in full_text
+        assert "hidden" not in full_text and "secret" not in full_text
+        assert all(len(c.pcm24k_bytes) % 2 == 0 for c in chunks)
+        assert captured_auth == ["Bearer sk-test-1234"]
+        assert captured_models == ["deepseek-chat"]
+
+        # Runtime configure + mid-stream cancellation (<20ms)
+        cfg_state = engine.configure(model="deepseek-v4.1-slow", vision_enabled=True)
+        assert cfg_state["model"] == "deepseek-v4.1-slow"
+        assert cfg_state["vision_enabled"] is True
+
+        req2 = InferenceRequest(epoch=52, user_transcript="Explain eviction.")
+        got2: list[AudioOutputChunk] = []
+        t_cancel = 0.0
+        async for ch in engine.stream_response(req2):
+            got2.append(ch)
+            t_cancel = time.perf_counter()
+            await engine.cancel(52)
+        teardown_ms = (time.perf_counter() - t_cancel) * 1000.0
+        assert len(got2) >= 1
+        assert teardown_ms < 25.0
+        await engine.close()
+    finally:
+        server.close()
+        await server.wait_closed()

@@ -1,6 +1,7 @@
 /**
  * 16kHz mono Int16 PCM capture AudioWorkletProcessor.
- * Resamples from AudioContext sampleRate to 16000 Hz and emits exact 32ms (512-sample) frames.
+ * Uses fractional-box anti-aliasing decimation from AudioContext sampleRate
+ * to 16000 Hz and emits exact 32ms (512-sample) Int16 frames.
  */
 class CaptureProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -8,10 +9,11 @@ class CaptureProcessor extends AudioWorkletProcessor {
     this._targetRate = 16000;
     this._frameSamples = 512;
     this._ratio = sampleRate / this._targetRate;
-    this._readOffset = 0;
+    this._inBuf = new Float32Array(4096);
+    this._inLen = 0;
+    this._readPos = 0;
     this._outBuffer = new Int16Array(this._frameSamples);
     this._outIdx = 0;
-    this._prevSample = 0;
     this._muted = false;
 
     this.port.onmessage = (event) => {
@@ -32,7 +34,7 @@ class CaptureProcessor extends AudioWorkletProcessor {
       return true;
     }
 
-    if (this._ratio === 1) {
+    if (this._ratio <= 1.001 && this._ratio >= 0.999) {
       for (let i = 0; i < len; i++) {
         const s = this._muted ? 0 : Math.max(-1, Math.min(1, channel[i]));
         this._outBuffer[this._outIdx++] = s < 0 ? s * 32768 : s * 32767;
@@ -43,23 +45,60 @@ class CaptureProcessor extends AudioWorkletProcessor {
       return true;
     }
 
-    // Linear interpolation resampler to 16kHz
-    let pos = this._readOffset;
-    while (pos < len) {
-      const idx0 = Math.floor(pos);
-      const frac = pos - idx0;
-      const s0 = idx0 < 0 ? this._prevSample : channel[idx0];
-      const s1 = idx0 + 1 < len ? channel[idx0 + 1] : channel[len - 1];
-      const interp = this._muted ? 0 : s0 + (s1 - s0) * frac;
-      const clamped = Math.max(-1, Math.min(1, interp));
+    // Append incoming quantum into scratch buffer
+    if (this._inLen + len > this._inBuf.length) {
+      const next = new Float32Array(Math.max(this._inBuf.length * 2, this._inLen + len));
+      next.set(this._inBuf.subarray(0, this._inLen));
+      this._inBuf = next;
+    }
+    if (this._muted) {
+      this._inBuf.fill(0, this._inLen, this._inLen + len);
+    } else {
+      this._inBuf.set(channel, this._inLen);
+    }
+    this._inLen += len;
+
+    // Fractional box-window anti-aliasing downsampler
+    const ratio = this._ratio;
+    while (this._readPos + ratio <= this._inLen) {
+      const start = this._readPos;
+      const end = start + ratio;
+      const iStart = Math.floor(start);
+      const iEnd = Math.floor(end);
+
+      let acc = 0;
+      if (iStart === iEnd) {
+        acc = this._inBuf[iStart] * ratio;
+      } else {
+        acc += this._inBuf[iStart] * (iStart + 1 - start);
+        for (let k = iStart + 1; k < iEnd; k++) {
+          acc += this._inBuf[k];
+        }
+        if (end > iEnd && iEnd < this._inLen) {
+          acc += this._inBuf[iEnd] * (end - iEnd);
+        }
+      }
+
+      const avg = acc / ratio;
+      const clamped = Math.max(-1, Math.min(1, avg));
       this._outBuffer[this._outIdx++] = clamped < 0 ? clamped * 32768 : clamped * 32767;
       if (this._outIdx >= this._frameSamples) {
         this._emitFrame();
       }
-      pos += this._ratio;
+      this._readPos = end;
     }
-    this._prevSample = channel[len - 1];
-    this._readOffset = pos - len;
+
+    // Compact remaining fractional tail (< ratio samples)
+    const consumed = Math.floor(this._readPos);
+    if (consumed > 0) {
+      const remaining = this._inLen - consumed;
+      if (remaining > 0) {
+        this._inBuf.copyWithin(0, consumed, this._inLen);
+      }
+      this._inLen = remaining;
+      this._readPos -= consumed;
+    }
+
     return true;
   }
 

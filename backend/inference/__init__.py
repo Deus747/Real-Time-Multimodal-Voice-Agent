@@ -6,14 +6,18 @@ from backend.config import AppConfig
 from backend.inference.amphion_duplex import AmphionDuplexEngine
 from backend.inference.base import AudioOutputChunk, InferenceEngine, InferenceRequest
 from backend.inference.cascaded import CascadedEngine, ClauseSplitter, StreamingASRAdapter
+from backend.inference.cloud_api import CloudAPIEngine
 from backend.inference.lfm3_omni import LFM3OmniEngine
 from backend.inference.simulation import SimulationEngine
+
+DEFAULT_MALE_PIPER_DIR = "models/tts/piper/vits-piper-en_US-ryan-medium-int8"
 
 __all__ = [
     "AmphionDuplexEngine",
     "AudioOutputChunk",
     "CascadedEngine",
     "ClauseSplitter",
+    "CloudAPIEngine",
     "InferenceEngine",
     "InferenceRequest",
     "LFM3OmniEngine",
@@ -40,9 +44,7 @@ def create_engine(profile_name: str | None = None, config: AppConfig | None = No
             reasoning=bool(prof.get("reasoning", False)),
             max_tokens=int(prof.get("max_tokens", 96)),
             tts_backend=str(prof.get("tts_backend", "piper")),
-            piper_model_dir=str(
-                prof.get("piper_model_dir", "models/tts/piper/vits-piper-en_US-lessac-medium-int8")
-            ),
+            piper_model_dir=str(prof.get("piper_model_dir", DEFAULT_MALE_PIPER_DIR)),
         )
 
     if engine_type == "amphion_duplex":
@@ -62,22 +64,30 @@ def create_engine(profile_name: str | None = None, config: AppConfig | None = No
             max_tokens=int(prof.get("max_tokens", 96)),
             asr_model_dir=str(prof.get("asr_model_dir", "models/asr")),
             tts_backend=str(prof.get("tts_backend", "piper")),
-            piper_model_dir=str(
-                prof.get("piper_model_dir", "models/tts/piper/vits-piper-en_US-lessac-medium-int8")
-            ),
+            piper_model_dir=str(prof.get("piper_model_dir", DEFAULT_MALE_PIPER_DIR)),
             tts_model_path=str(prof.get("tts_model_path", "models/tts/kokoro-v1.0.onnx")),
             tts_voices_path=str(prof.get("tts_voices_path", "models/tts/voices-v1.0.bin")),
             tts_voice=str(prof.get("tts_voice", "af_heart")),
             magpie_endpoint=str(prof.get("magpie_endpoint", "http://127.0.0.1:8083/v1/audio/speech")),
         )
 
+    if engine_type == "cloud_api":
+        return CloudAPIEngine(
+            base_url=str(prof.get("base_url", "https://api.deepseek.com/v1")),
+            model=str(prof.get("model", "deepseek-chat")),
+            api_key_env=str(prof.get("api_key_env", "DEEPSEEK_API_KEY")),
+            vision_enabled=bool(prof.get("vision_enabled", False)),
+            max_tokens=int(prof.get("max_tokens", 96)),
+            temperature=float(prof.get("temperature", 0.4)),
+            tts_backend=str(prof.get("tts_backend", "piper")),
+            piper_model_dir=str(prof.get("piper_model_dir", DEFAULT_MALE_PIPER_DIR)),
+        )
+
     return SimulationEngine(
         simulated_ttfa_ms=float(prof.get("simulated_ttfa_ms", 25.0)),
         chunk_duration_ms=int(prof.get("chunk_duration_ms", 40)),
         tts_backend=str(prof.get("tts_backend", "piper")),
-        piper_model_dir=str(
-            prof.get("piper_model_dir", "models/tts/piper/vits-piper-en_US-lessac-medium-int8")
-        ),
+        piper_model_dir=str(prof.get("piper_model_dir", DEFAULT_MALE_PIPER_DIR)),
         tts_model_path=str(prof.get("tts_model_path", "models/tts/kokoro-v1.0.onnx")),
         tts_voices_path=str(prof.get("tts_voices_path", "models/tts/voices-v1.0.bin")),
         use_kokoro_if_available=bool(prof.get("use_kokoro_if_available", False)),

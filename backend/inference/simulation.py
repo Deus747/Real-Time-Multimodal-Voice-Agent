@@ -19,7 +19,8 @@ from backend.inference.base import (
     InferenceRequest,
     PiperONNXSynthesizer,
     float32_to_pcm16_bytes,
-    resample_linear_pcm16,
+    prepare_utterance_pcm24k,
+    resample_pcm16_hq,
     slice_pcm_into_chunks,
 )
 
@@ -97,7 +98,7 @@ class SimulationEngine(InferenceEngine):
         chunk_duration_ms: int = 40,
         inter_chunk_delay_ms: float = 8.0,
         tts_backend: str = "piper",
-        piper_model_dir: str = "models/tts/piper/vits-piper-en_US-lessac-medium-int8",
+        piper_model_dir: str = "models/tts/piper/vits-piper-en_US-ryan-medium-int8",
         tts_model_path: str = "models/tts/kokoro-v1.0.onnx",
         tts_voices_path: str = "models/tts/voices-v1.0.bin",
         tts_voice: str = "af_heart",
@@ -207,16 +208,18 @@ class SimulationEngine(InferenceEngine):
                 )
                 pcm = float32_to_pcm16_bytes(np.asarray(samples, dtype=np.float32))
                 if int(sr) != OUTPUT_SAMPLE_RATE:
-                    pcm = resample_linear_pcm16(pcm, int(sr), OUTPUT_SAMPLE_RATE)
+                    pcm = resample_pcm16_hq(pcm, int(sr), OUTPUT_SAMPLE_RATE)
                 if pcm:
-                    return pcm
+                    return prepare_utterance_pcm24k(pcm)
             except Exception:
                 pass
         if self.tts_backend in ("piper", "auto") and self.piper.is_loaded:
             pcm = await asyncio.to_thread(self.piper.synthesize_pcm24k, text)
             if pcm:
                 return pcm
-        return synthesize_formant_speech_pcm24k(text, sample_rate=OUTPUT_SAMPLE_RATE)
+        return prepare_utterance_pcm24k(
+            synthesize_formant_speech_pcm24k(text, sample_rate=OUTPUT_SAMPLE_RATE)
+        )
 
     async def stream_response(self, request: InferenceRequest) -> AsyncIterator[AudioOutputChunk]:
         if not self._warmed_up:

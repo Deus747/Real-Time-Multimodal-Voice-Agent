@@ -66,6 +66,9 @@ def test_api_health_engine_switch_and_frontend_static() -> None:
         assert 'id="avatar-canvas"' in idx.text
         assert 'id="btn-test-avatar"' in idx.text
         assert 'rel="icon"' in idx.text
+        assert 'value="cloud_api"' in idx.text
+        assert 'id="btn-save-cloud"' in idx.text
+        assert "AI Technical Interviewer" in idx.text
 
         app_js = client.get("/app.js")
         assert app_js.status_code == 200
@@ -86,6 +89,43 @@ def test_api_health_engine_switch_and_frontend_static() -> None:
         assert cap_js.status_code == 200
         play_js = client.get("/worklets/playback-processor.js")
         assert play_js.status_code == 200
+        assert "_prebufferSamples" in play_js.text
+
+
+def test_cloud_api_config_endpoint_and_key_masking() -> None:
+    with TestClient(app) as client:
+        prev_health = client.get("/api/health").json()
+        prev_profile = prev_health["active_profile"]
+
+        resp = client.post(
+            "/api/config/cloud",
+            json={
+                "api_key": "sk-secret-test-key-1234",
+                "base_url": "https://api.deepseek.com/v1/",
+                "model": "deepseek-v4.1",
+                "vision_enabled": True,
+                "activate": True,
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["active_profile"] == "cloud_api"
+        assert data["cloud_api"]["api_key_set"] is True
+        assert data["cloud_api"]["base_url"] == "https://api.deepseek.com/v1"
+        assert data["cloud_api"]["model"] == "deepseek-v4.1"
+        assert data["cloud_api"]["vision_enabled"] is True
+        assert "sk-secret-test-key-1234" not in json.dumps(data)
+
+        health_resp = client.get("/api/health")
+        assert health_resp.status_code == 200
+        health_body = health_resp.json()
+        assert "cloud_api" in health_body
+        assert health_body["cloud_api"]["api_key_set"] is True
+        assert "sk-secret-test-key-1234" not in json.dumps(health_body)
+
+        # Restore previous active profile cleanly
+        client.post("/api/config/cloud", json={"api_key": "", "activate": False})
+        client.post("/api/config/engine", json={"profile": prev_profile})
 
 
 def test_websocket_stream_av_and_barge_in_truncation() -> None:

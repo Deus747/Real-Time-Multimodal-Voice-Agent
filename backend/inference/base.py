@@ -73,22 +73,81 @@ def float32_to_pcm16_bytes(samples: np.ndarray) -> bytes:
     return (clipped * 32767.0).astype("<i2").tobytes()
 
 
+def resample_pcm16_hq(
+    pcm_bytes: bytes,
+    src_rate: int,
+    dst_rate: int = OUTPUT_SAMPLE_RATE,
+) -> bytes:
+    """High-quality windowed-sinc resampler for mono Int16 PCM bytes (zero metallic aliasing)."""
+    if not pcm_bytes or src_rate <= 0 or src_rate == dst_rate:
+        usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
+        return pcm_bytes[:usable] if usable != len(pcm_bytes) else pcm_bytes
+
+    usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
+    if usable <= 0:
+        return b""
+    src = np.frombuffer(pcm_bytes[:usable], dtype="<i2").astype(np.float32)
+    if src.size <= 2:
+        return pcm_bytes[:usable]
+
+    ratio = float(dst_rate) / float(src_rate)
+    dst_len = max(1, int(round(src.size * ratio)))
+
+    # Kaiser-windowed sinc interpolation (half-width=8 taps, cutoff=0.90*min(1, ratio))
+    half_width = 8
+    cutoff = min(1.0, ratio) * 0.92
+    pos = np.arange(dst_len, dtype=np.float64) / ratio
+    center = np.floor(pos).astype(np.int64)
+    offsets = np.arange(-half_width + 1, half_width + 1, dtype=np.int64)
+    idx = center[:, None] + offsets[None, :]
+    delta = pos[:, None] - idx.astype(np.float64)
+
+    # Windowed sinc weights (Kaiser approximation via Hann/Blackman-style cosine window)
+    norm_u = delta / float(half_width)
+    window = np.where(np.abs(norm_u) < 1.0, 0.5 * (1.0 + np.cos(np.pi * norm_u)), 0.0)
+    sinc_arg = cutoff * delta
+    sinc_val = np.sinc(sinc_arg) * cutoff
+    weights = (sinc_val * window).astype(np.float32)
+    w_sum = np.sum(weights, axis=1, keepdims=True)
+    weights = np.where(w_sum > 1e-6, weights / w_sum, weights)
+
+    idx_clamped = np.clip(idx, 0, src.size - 1)
+    resampled = np.sum(src[idx_clamped] * weights, axis=1)
+    return np.clip(np.round(resampled), -32768, 32767).astype("<i2").tobytes()
+
+
 def resample_linear_pcm16(
     pcm_bytes: bytes,
     src_rate: int,
     dst_rate: int = OUTPUT_SAMPLE_RATE,
 ) -> bytes:
-    """Fast linear resampler for mono Int16 PCM bytes when endpoint rate differs from 24kHz."""
-    if not pcm_bytes or src_rate <= 0 or src_rate == dst_rate:
-        return pcm_bytes
-    src = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32)
-    if src.size <= 1:
-        return pcm_bytes
-    dst_len = max(1, int(round(src.size * (dst_rate / float(src_rate)))))
-    x_src = np.linspace(0.0, 1.0, num=src.size, endpoint=False)
-    x_dst = np.linspace(0.0, 1.0, num=dst_len, endpoint=False)
-    resampled = np.interp(x_dst, x_src, src)
-    return np.clip(np.round(resampled), -32768, 32767).astype("<i2").tobytes()
+    """Resample mono Int16 PCM bytes to dst_rate using windowed-sinc resampling."""
+    return resample_pcm16_hq(pcm_bytes, src_rate, dst_rate)
+
+
+def prepare_utterance_pcm24k(
+    pcm24k_bytes: bytes,
+    *,
+    peak_limit: float = 0.88,
+    fade_ms: float = 3.0,
+    sample_rate: int = OUTPUT_SAMPLE_RATE,
+) -> bytes:
+    """Enforce even Int16 byte alignment, gentle peak limiting, and soft 3ms edge fades."""
+    usable = len(pcm24k_bytes) - (len(pcm24k_bytes) % BYTES_PER_SAMPLE_INT16)
+    if usable <= 0:
+        return b""
+    samples = np.frombuffer(pcm24k_bytes[:usable], dtype="<i2").astype(np.float32) / 32768.0
+    peak = float(np.max(np.abs(samples)))
+    if peak > peak_limit and peak > 1e-6:
+        samples = samples * (peak_limit / peak)
+
+    fade_samples = min(samples.size // 3, int(round((fade_ms / 1000.0) * sample_rate)))
+    if fade_samples > 1:
+        ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_samples, dtype=np.float32)))
+        samples[:fade_samples] *= ramp
+        samples[-fade_samples:] *= ramp[::-1]
+
+    return float32_to_pcm16_bytes(samples)
 
 
 def pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = INPUT_SAMPLE_RATE) -> bytes:
@@ -159,6 +218,8 @@ def slice_pcm_into_chunks(
     mark_final: bool = True,
 ) -> list[AudioOutputChunk]:
     """Slice 24kHz Int16 PCM into fixed-duration chunks with aligned text deltas."""
+    usable = len(pcm24k_bytes) - (len(pcm24k_bytes) % BYTES_PER_SAMPLE_INT16)
+    pcm24k_bytes = pcm24k_bytes[:usable]
     bytes_per_chunk = max(
         BYTES_PER_SAMPLE_INT16,
         int((OUTPUT_SAMPLE_RATE * chunk_duration_ms) / 1000) * BYTES_PER_SAMPLE_INT16,
@@ -353,16 +414,24 @@ class ClauseSplitter:
 class PiperONNXSynthesizer:
     """Fast local CPU Piper VITS INT8 ONNX synthesizer (~85-120ms per short clause)."""
 
+    _FALLBACK_DIR = "models/tts/piper/vits-piper-en_US-lessac-medium-int8"
+
     def __init__(
         self,
-        model_dir: str | Path = "models/tts/piper/vits-piper-en_US-lessac-medium-int8",
+        model_dir: str | Path = "models/tts/piper/vits-piper-en_US-ryan-medium-int8",
         *,
         num_threads: int = 4,
-        speed: float = 1.05,
+        speed: float = 1.02,
     ) -> None:
-        self.model_dir: Path = resolve_repo_path(model_dir)
-        self.onnx_path: Path = self.model_dir / "en_US-lessac-medium.onnx"
-        self.meta_path: Path = self.model_dir / "en_US-lessac-medium.onnx.json"
+        resolved = resolve_repo_path(model_dir)
+        if not self._find_model_pair(resolved)[0]:
+            fallback = resolve_repo_path(self._FALLBACK_DIR)
+            if self._find_model_pair(fallback)[0]:
+                resolved = fallback
+        self.model_dir: Path = resolved
+        onnx_file, meta_file = self._find_model_pair(self.model_dir)
+        self.onnx_path: Path = onnx_file if onnx_file else (self.model_dir / "en_US-ryan-medium.onnx")
+        self.meta_path: Path = meta_file if meta_file else (self.model_dir / "en_US-ryan-medium.onnx.json")
         self.num_threads = int(num_threads)
         self.speed = float(speed)
 
@@ -371,6 +440,16 @@ class PiperONNXSynthesizer:
         self._sample_rate: int = 22050
         self._espeak: Any = None
         self._has_sid: bool = False
+
+    @staticmethod
+    def _find_model_pair(directory: Path) -> tuple[Path | None, Path | None]:
+        if not directory.is_dir():
+            return None, None
+        for onnx_p in sorted(directory.glob("*.onnx")):
+            meta_p = Path(f"{onnx_p}.json")
+            if meta_p.is_file():
+                return onnx_p, meta_p
+        return None, None
 
     @property
     def is_available(self) -> bool:
@@ -441,8 +520,8 @@ class PiperONNXSynthesizer:
         audio = np.asarray(self._session.run(None, feeds)[0], dtype=np.float32).squeeze()
         pcm = float32_to_pcm16_bytes(audio)
         if self._sample_rate != OUTPUT_SAMPLE_RATE:
-            pcm = resample_linear_pcm16(pcm, self._sample_rate, OUTPUT_SAMPLE_RATE)
-        return pcm
+            pcm = resample_pcm16_hq(pcm, self._sample_rate, OUTPUT_SAMPLE_RATE)
+        return prepare_utterance_pcm24k(pcm, peak_limit=0.88, fade_ms=3.0, sample_rate=OUTPUT_SAMPLE_RATE)
 
 
 class InferenceEngine(ABC):

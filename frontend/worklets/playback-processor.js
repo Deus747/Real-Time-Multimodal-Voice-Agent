@@ -1,5 +1,7 @@
 /**
  * 24kHz PCM ring-buffer playback AudioWorkletProcessor.
+ * - Continuous fractional-phase linear resampling from 24000 Hz -> globalThis.sampleRate.
+ * - 60ms jitter pre-buffer per epoch to eliminate inter-clause choppiness.
  * - Tracks exact played_samples -> played_ms per active epoch.
  * - Drops zombie chunks whose epoch !== activeEpoch.
  * - Supports <3ms soft linear ramp-down flush on barge-in.
@@ -10,7 +12,7 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     super();
     this._sourceRate = 24000;
     this._ratio = this._sourceRate / sampleRate;
-    this._ringCapacity = 24000 * 30; // 30s ring buffer
+    this._ringCapacity = 240000; // 10s @ 24kHz
     this._ring = new Float32Array(this._ringCapacity);
     this._writePtr = 0;
     this._readPtr = 0;
@@ -20,9 +22,16 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     this._activeEpoch = 0;
     this._playedSourceSamples = 0;
 
-    // 2.5ms linear ramp-down on flush to eliminate speaker clicks
+    // 60ms jitter pre-buffer (1440 samples @ 24kHz)
+    this._prebufferSamples = Math.round(this._sourceRate * 0.06);
+    this._buffering = true;
+    this._streamEnded = false;
+
+    // 2.5ms linear ramp-down on flush/underrun + 2ms fade-in on resume
     this._rampSamplesTotal = Math.max(16, Math.round(sampleRate * 0.0025));
     this._rampRemaining = 0;
+    this._fadeInTotal = Math.max(16, Math.round(sampleRate * 0.002));
+    this._fadeInRemaining = 0;
     this._lastOutSample = 0;
 
     // ~16ms RMS reporting cadence
@@ -46,7 +55,10 @@ class PlaybackProcessor extends AudioWorkletProcessor {
         this._available = 0;
         this._fracPos = 0;
         this._playedSourceSamples = 0;
-        this._rampRemaining = this._rampSamplesTotal;
+        this._buffering = true;
+        this._streamEnded = false;
+        this._fadeInRemaining = 0;
+        this._rampRemaining = Math.abs(this._lastOutSample) > 1e-4 ? this._rampSamplesTotal : 0;
 
         this.port.postMessage({
           type: "flushed",
@@ -59,7 +71,25 @@ class PlaybackProcessor extends AudioWorkletProcessor {
 
       if (msg.type === "set_epoch") {
         this._activeEpoch = msg.epoch;
+        this._readPtr = 0;
+        this._writePtr = 0;
+        this._available = 0;
+        this._fracPos = 0;
         this._playedSourceSamples = 0;
+        this._buffering = true;
+        this._streamEnded = false;
+        this._fadeInRemaining = 0;
+        return;
+      }
+
+      if (msg.type === "stream_end") {
+        if (typeof msg.epoch !== "number" || msg.epoch === this._activeEpoch) {
+          this._streamEnded = true;
+          if (this._buffering && this._available > 0) {
+            this._buffering = false;
+            this._fadeInRemaining = this._fadeInTotal;
+          }
+        }
         return;
       }
 
@@ -70,6 +100,10 @@ class PlaybackProcessor extends AudioWorkletProcessor {
         }
         const int16 = new Int16Array(msg.pcm24k);
         this._pushSamples(int16);
+        if (this._buffering && (this._available >= this._prebufferSamples || this._streamEnded)) {
+          this._buffering = false;
+          this._fadeInRemaining = this._fadeInTotal;
+        }
       }
     };
   }
@@ -78,7 +112,6 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     const n = int16.length;
     for (let i = 0; i < n; i++) {
       if (this._available >= this._ringCapacity) {
-        // Drop oldest if buffer overflows
         this._readPtr = (this._readPtr + 1) % this._ringCapacity;
         this._available--;
       }
@@ -101,35 +134,41 @@ class PlaybackProcessor extends AudioWorkletProcessor {
         const gain = this._rampRemaining / this._rampSamplesTotal;
         sample = this._lastOutSample * gain;
         this._rampRemaining--;
-      } else if (this._available > 1) {
-        if (this._ratio === 1) {
-          sample = this._ring[this._readPtr];
+        if (this._rampRemaining === 0) {
+          this._lastOutSample = 0;
+        }
+      } else if (!this._buffering && this._available >= 1) {
+        const s0 = this._ring[this._readPtr];
+        const s1 =
+          this._available > 1
+            ? this._ring[(this._readPtr + 1) % this._ringCapacity]
+            : s0;
+        sample = s0 + (s1 - s0) * this._fracPos;
+
+        if (this._fadeInRemaining > 0) {
+          const fadeIn = 1.0 - this._fadeInRemaining / this._fadeInTotal;
+          sample *= fadeIn;
+          this._fadeInRemaining--;
+        }
+
+        this._fracPos += this._ratio;
+        while (this._fracPos >= 1.0 && this._available > 0) {
+          this._fracPos -= 1.0;
           this._readPtr = (this._readPtr + 1) % this._ringCapacity;
           this._available--;
           this._playedSourceSamples++;
-        } else {
-          const idx0 = this._readPtr;
-          const idx1 = (this._readPtr + 1) % this._ringCapacity;
-          const s0 = this._ring[idx0];
-          const s1 = this._ring[idx1];
-          sample = s0 + (s1 - s0) * this._fracPos;
-          this._fracPos += this._ratio;
-          const step = Math.floor(this._fracPos);
-          if (step > 0) {
-            const advance = Math.min(step, this._available);
-            this._readPtr = (this._readPtr + advance) % this._ringCapacity;
-            this._available -= advance;
-            this._playedSourceSamples += advance;
-            this._fracPos -= step;
+        }
+
+        this._lastOutSample = sample;
+
+        if (this._available === 0 && !this._streamEnded) {
+          // Soft ramp on mid-stream underrun and re-engage 60ms jitter buffer
+          this._buffering = true;
+          this._fracPos = 0;
+          if (Math.abs(this._lastOutSample) > 1e-4) {
+            this._rampRemaining = this._rampSamplesTotal;
           }
         }
-        this._lastOutSample = sample;
-      } else if (this._available === 1) {
-        sample = this._ring[this._readPtr];
-        this._readPtr = (this._readPtr + 1) % this._ringCapacity;
-        this._available = 0;
-        this._playedSourceSamples++;
-        this._lastOutSample = sample;
       } else {
         this._lastOutSample = 0;
       }

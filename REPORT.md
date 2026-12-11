@@ -23,6 +23,7 @@ Building a local real-time multimodal voice agent requires solving four coupled 
 
 ### 2.2 Phase 1 — Audio Perception (`backend/audio/`)
 - **Acoustic VAD (`vad.py`):** Runs Silero VAD ONNX (`models/vad/silero_vad.onnx`, `CPUExecutionProvider`, 1 thread) on 32 ms 512-sample frames with automatic spectral/RMS energy fallback.
+- **Streaming Local ASR (`asr.py`):** Runs `sherpa-onnx-streaming-zipformer-en-20M-2023-02-17` (`models/asr/`) directly in `SessionOrchestrator` (~2.5 ms per 32 ms frame), emitting live `user_transcript` partials while `USER_SPEAKING`, finalizing on EOU, and resetting cleanly on barge-in.
 - **Speaker Continuity (`speaker_id.py`):** Uses 3D-Speaker ERes2NetV2 (`models/speaker/3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx`) via `sherpa-onnx` (`dim=192`) with EMA auto-enrollment and cosine similarity scoring (`same_speaker`, `uncertain`, `different_speaker`).
 - **Semantic End-of-Turn (`turn_detector.py`):** Runs Pipecat Smart Turn v3.2 INT8 ONNX (`models/turn/smart_turn_v3.onnx`) fused with MediaPipe `mouth_closed` state so mid-thought pauses with an open mouth are held (`silence_ms_mouth_open: 450 ms`) while closed-mouth completions commit quickly (`silence_ms_mouth_closed: 120 ms`).
 
@@ -36,8 +37,9 @@ All engines implement the cancellable `InferenceEngine` ABC (`base.py`) emitting
   - *Persistent Warm `/v1/realtime` + Speculative Vision Cache:* Keeps a persistent WebSocket session open across turns (sending `session.update` once at `warmup()` so the system-prompt KV prefix stays hot) and runs an **Async Speculative Visual State Cache** (`update_visual_context`) over `/v1/chat/completions` on slot 1 during user speech, injecting `[VISUAL_SCENE: ...]` into `/v1/realtime` at turn-end for **135.8 ms P50 TTFAB**.
   - *Direct Multimodal HTTP SSE + Micro-Clause Piper TTS:* For unseen keyframes or HTTP-only mode, streams `/v1/chat/completions` through `ClauseSplitter(first_clause_words=4)` into `PiperONNXSynthesizer`, achieving **244.2 ms P50 / 352.7 ms P95 TTFAB**.
 - **`AmphionDuplexEngine` (`amphion_duplex.py`):** Streams 80 ms full-duplex audio frames over WebSocket while dispatching Phase 2 keyframe summarization to an asynchronous non-blocking VLM bridge (`trigger_vision_bridge`) that injects `[SCENE]` updates without stalling the 80 ms duplex clock.
-- **`CascadedEngine` (`cascaded.py`):** Overlaps `StreamingASRAdapter` -> streaming VLM (`enable_thinking=False`) -> `ClauseSplitter(first_clause_words=4)` -> concurrent `asyncio.Queue` -> `PiperONNXSynthesizer` (`vits-piper-en_US-lessac-medium-int8`, ~87–120 ms CPU clause synthesis, 22.05->24 kHz), achieving **231.3 ms P50 / 269.7 ms P95 TTFAB** on live `384x384` image+text turns (with `Kokoro-ONNX` and `NVIDIA Magpie TTS` also supported).
-- **`SimulationEngine` (`simulation.py`):** Deterministic zero-network engine producing context-aware replies using formant speech synthesis or local `Kokoro-ONNX` with `<20 ms` `asyncio.CancelledError` teardown.
+- **`CascadedEngine` (`cascaded.py`):** Overlaps `StreamingASREngine` (`sherpa-onnx` Zipformer-EN-20M, ~2.5 ms/32 ms frame) -> streaming VLM (`enable_thinking=False`) -> `ClauseSplitter(first_clause_words=4)` -> concurrent `asyncio.Queue` -> Male `PiperONNXSynthesizer` (`vits-piper-en_US-ryan-medium-int8`, windowed-sinc 22.05->24 kHz resampling + 3 ms cosine edge fades), achieving **203.8 ms P50 / 234.5 ms P95 TTFAB** on live `384x384` image+text turns (with `Kokoro-ONNX` and `NVIDIA Magpie TTS` also supported).
+- **`CloudAPIEngine` (`cloud_api.py`):** OpenAI-compatible SSE streaming client (DeepSeek `https://api.deepseek.com/v1` / `deepseek-chat` or `deepseek-v4.1`) with runtime `configure()`, `reasoning_content` + `<think>...</think>` suppression via `StreamingThinkFilter`, live visual/face/speaker context injection, and concurrent Male Piper TTS.
+- **`SimulationEngine` (`simulation.py`):** Deterministic zero-network engine producing context-aware replies using Male Piper ONNX (~124 ms mean TTFA) or formant speech synthesis with `<20 ms` `asyncio.CancelledError` teardown.
 
 ### 2.5 Phase 4 — Tri-Modal Barge-In & Context Reconciliation (`backend/barge_in/`, `backend/core/`)
 - **Monotonic Epoch Guard:** Every audio packet and inference task carries `epoch`; stale packets are purged immediately (`purge_stale_epoch`) and dropped on both client `AudioWorklet` and server.
@@ -109,13 +111,16 @@ All results below were measured on `D:\projects\Wipro` (`--mode full --runs 10`,
 
 ---
 
-## 6. Interactive 2D Nano Banana Avatar Integration (Wave 3)
+## 6. Interactive 2D Male Technical Interviewer Avatar, Anti-Stutter Audio & HUD Face Tracker
 
-The browser HUD integrates a 60 FPS HTML5 Canvas 2D Avatar Rig (`frontend/avatar.js`) backed by 6 pixel-aligned 512x512 JPEG (`q=90`) Nano Banana portraits in `frontend/assets/avatar/` (`neutral.jpg`, `blink.jpg`, `mouth_mid.jpg`, `mouth_open.jpg`, `eyes_left.jpg`, `eyes_right.jpg`, ~40–42 KB each):
+The browser HUD (`frontend/`, launched via `run_agent.bat` or `uvicorn backend.main:app`) integrates a 60 FPS HTML5 Canvas 2D **AI Technical Interviewer** (`frontend/avatar.js`) backed by 6 pixel-aligned 512x512 JPEG (`q=90`) Nano Banana male interviewer portraits in `frontend/assets/avatar/` (`neutral.jpg`, `blink.jpg`, `mouth_mid.jpg`, `mouth_open.jpg`, `eyes_left.jpg`, `eyes_right.jpg`, ~30–33 KB each) paired with the `en_US-ryan-medium` Male Piper voice:
 
-- **Independent Feathered Region Compositing:** Uses an offscreen scratch canvas with soft elliptical alpha masks so eyes and mouth animate independently and simultaneously without seams:
-  - **Eye Band (`y=46%`, `x=26%..74%`):** Blends `neutral` <-> `eyes_left` / `eyes_right` tracking MediaPipe `FaceLandmarker` user gaze/head yaw (with natural idle micro-saccades) and overlays 150 ms blinks (`blink.jpg`) every 3.0–5.5 s plus reactive barge-in blinks.
-  - **Mouth Band (`y=64%`, `x=36%..64%`):** Spring-damped lip-sync driven by 16 ms `agentRms` updates from `frontend/worklets/playback-processor.js` (`neutral` -> `mouth_mid` -> `mouth_open`), snapping cleanly closed on `<150 ms` barge-in.
+- **Calibrated Feathered Region Compositing:** Uses an offscreen scratch canvas with soft elliptical alpha masks so eyes and mouth animate independently and simultaneously without seams:
+  - **Eye Band (`center=(0.50, 0.382)`, `rx=0.175`, `ry=0.055`):** Blends `neutral` <-> `eyes_left` / `eyes_right` tracking MediaPipe `FaceLandmarker` user gaze/head yaw (with natural idle micro-saccades) and overlays 150 ms blinks (`blink.jpg`) every 3.0–5.5 s plus reactive barge-in blinks.
+  - **Mouth Band (`center=(0.50, 0.545)`, `rx=0.115`, `ry=0.060`):** Spring-damped lip-sync driven by 16 ms `agentRms` updates from `frontend/worklets/playback-processor.js` (`neutral` -> `mouth_mid` -> `mouth_open`), snapping cleanly closed on `<150 ms` barge-in.
+- **Anti-Stutter Audio/Video Pipeline & Sci-Fi HUD Face Tracker:**
+  - `playback-processor.js` runs continuous fractional-phase linear resampling (`24,000 Hz -> globalThis.sampleRate`) with a 10 s ring buffer and 60 ms jitter pre-buffer (`stream_end` drain + 2 ms fade-in / 2.5 ms ramp-down), while `capture-processor.js` performs fractional-box anti-aliasing decimation to `16 kHz`.
+  - `SessionOrchestrator` uses a latest-frame-wins (drop-oldest) vision worker so MediaPipe never blocks audio/VAD, and `frontend/app.js` renders a 60 FPS smoothed Sci-Fi HUD Face Tracker (corner-bracket `bbox`, iris crosshairs, nose-tip 3D gaze vector, pulsing lip polygon + `jaw_open` meter) aligned to the mirrored webcam feed.
 - **Hooks & Interactive Demo:** Exposed via `window.AgentAvatarHooks = { onAgentRms, onFaceState, onAgentState }`, with a state aura ring (`IDLE`, `USER_SPEAKING`, `AGENT_SPEAKING`, `BARGE_IN`), live `Eyes` / `Mouth` sub-badges, and a 4-second **Test Avatar** (`#btn-test-avatar`) button for immediate verification without mic/webcam hardware.
 
 ---

@@ -9,9 +9,9 @@
 ```text
 +----------------------------------------------------------------------------------+
 |                       BROWSER CLIENT (Zero-Build HTML5 / JS)                     |
-|  Webcam (640x480@15fps) + Mic (16kHz Int16 PCM, echoCancellation=true)           |
-|  AudioWorklet Capture (32ms / 512-sample) + Playback (24kHz ring buffer, <3ms)   |
-|  Live Telemetry HUD (Face/Gaze/Mouth, Speaker ID, Keyframe Strip, Avatar Stage)  |
+|  Webcam (4.5fps async JPEG pump) + Mic (16kHz Int16 PCM, AEC/NS/AGC)              |
+|  AudioWorklet Capture (anti-alias decimate) + Playback (24->48kHz, 60ms prebuf)  |
+|  Sci-Fi HUD Face Tracker + AI Technical Interviewer 2D Avatar (60 FPS Canvas)    |
 +-------------------+------------------------------------------^-------------------+
                     | WebRTC (aiortc + RTCDataChannel)         | 24kHz PCM + Epoch
                     |        [or Binary WebSocket /ws/stream]  | + Telemetry JSON
@@ -20,10 +20,10 @@
 |                                                                                  |
 |  +------------------------------+      +--------------------------------------+  |
 |  | PHASE 1: AUDIO PERCEPTION    |      | PHASE 2: VISUAL PERCEPTION           |  |
-|  | - Silero VAD ONNX (<1ms)     |      | - DynamicVisualBuffer (384x384,      |  |
-|  | - ERes2NetV2 Speaker ID      |      |   dHash + SSIM/Motion + Ring Buffer) |  |
-|  | - Smart Turn v3 ONNX (EOU)   |      | - MediaPipe FaceLandmarker (478 pts, |  |
-|  +--------------+---------------+      |   52 blendshapes, 4x4 head pose)     |  |
+|  | - Silero VAD ONNX (<1ms)     |      | - Latest-frame-wins Vision Worker    |  |
+|  | - Zipformer Streaming ASR    |      | - DynamicVisualBuffer (384x384)      |  |
+|  | - ERes2NetV2 Speaker ID      |      | - MediaPipe FaceLandmarker (478 pts, |  |
+|  | - Smart Turn v3 ONNX (EOU)   |      |   52 blendshapes, pose, HUD geom)    |  |
 |                 |                      +-------------+------------------+-----+  |
 |                 v                                    | (Mouth/Gaze)     |        |
 |  +---------------------------------------------------+--+               |        |
@@ -35,10 +35,11 @@
 |                                 v                                       v        |
 |  +----------------------------------------------------------------------------+  |
 |  | PHASE 3: PLUGGABLE INFERENCE ENGINE (backend/inference/)                   |  |
-|  | - lfm3_omni      : LiquidAI LFM3-Omni-2B (/v1/realtime + HTTP SSE+Kokoro)  |  |
+|  | - lfm3_omni      : LiquidAI LFM3-Omni-2B (/v1/realtime + HTTP+Piper)      |  |
+|  | - cloud_api      : DeepSeek V4.1 / OpenAI SSE + StreamingThinkFilter+Piper|  |
 |  | - amphion_duplex : AmphionLive-1.0-0.6B (80ms) + Async Vision Bridge       |  |
-|  | - cascaded       : ASR -> Streaming VLM -> ClauseSplitter -> Kokoro/Magpie |  |
-|  | - simulation     : Deterministic offline engine + optional local Kokoro    |  |
+|  | - cascaded       : Zipformer ASR -> VLM -> ClauseSplitter -> Piper/Magpie |  |
+|  | - simulation     : Deterministic offline engine + Male Piper Ryan TTS     |  |
 |  +----------------------------------------------------------------------------+  |
 +----------------------------------------------------------------------------------+
 ```
@@ -55,8 +56,9 @@ All ONNX weights, MediaPipe `.task` files, GGUF weights, `llama-server` binaries
 | Speaker Continuity | `models/speaker/3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx` | CPU | `sherpa-onnx` 192-D voiceprint continuity |
 | Semantic EOU | `models/turn/smart_turn_v3.onnx` | CPU | Pipecat Smart Turn v3.2 INT8 turn completion |
 | Face / Gaze / Mouth | `models/vision/face_landmarker.task` | CPU | MediaPipe 478 landmarks + 52 ARKit blendshapes |
-| Neural TTS (Primary Fast) | `models/tts/piper/vits-piper-en_US-lessac-medium-int8/en_US-lessac-medium.onnx` | CPU | ~85–120 ms INT8 clause synthesis (22.05->24 kHz) |
-| Neural TTS (High-Prosody) | `models/tts/kokoro-v1.0.onnx` + `voices-v1.0.bin` | CPU | 24 kHz 54-voice Kokoro-82M synthesis |
+| Streaming ASR | `models/asr/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17/` | CPU | ~2.5 ms/frame incremental `StreamingASREngine` |
+| Neural TTS (Primary Male) | `models/tts/piper/vits-piper-en_US-ryan-medium-int8/en_US-ryan-medium.onnx` | CPU | ~125 ms INT8 male interviewer voice (22.05->24 kHz HQ sinc) |
+| Neural TTS (Fallback / High-Prosody) | `models/tts/piper/vits-piper-en_US-lessac-medium-int8/` & `kokoro-v1.0.onnx` | CPU | Fallback Piper + 54-voice Kokoro-82M |
 | Omni Multimodal Model | `models/lfm3/LFM3-Omni-2B-Q8_0.gguf` + `mmproj-LFM3-Omni-2B-F16.gguf` | RTX 5060 Ti | Native text/image/audio/video -> text/speech |
 | Local Inference Server | `models/bin_vulkan/llama-server.exe` & `models/bin/llama-server.exe` | RTX 5060 Ti | `llama.cpp` b13146 Vulkan & CUDA binaries |
 
@@ -76,18 +78,20 @@ uv pip install --python .venv\Scripts\python.exe -r requirements.txt
 #    Use --tier edge (VAD/Face/Speaker/Turn/Kokoro) or --tier all (+ LFM3-Omni-2B + llama-server)
 .venv\Scripts\python.exe scripts\download_models.py --tier all
 
-# 4. (Optional for lfm3_omni / cascaded GPU mode) Launch local llama-server on RTX 5060 Ti
-powershell -ExecutionPolicy Bypass -File scripts\start_lfm3_server.ps1
+# 4. One-click Windows launch (auto-starts llama-server + FastAPI HUD & opens browser)
+.\run_agent.bat
 
-# 5. Start the FastAPI + WebRTC/WebSocket multimodal voice server
+# Or launch manually:
+powershell -ExecutionPolicy Bypass -File scripts\start_lfm3_server.ps1
 .venv\Scripts\uvicorn.exe backend.main:app --host 127.0.0.1 --port 8000
 ```
 
-Open `http://127.0.0.1:8000` in Chrome/Edge, grant webcam & microphone permissions, select an engine profile (`simulation`, `lfm3_omni`, `cascaded`, or `amphion_duplex`), and click **Connect**. You can also click **Test Avatar** (`#btn-test-avatar`) inside the Interactive 2D Avatar Stage to preview 60 FPS eye-gaze tracking, blinking, and RMS lip-sync without a microphone or webcam.
+Open `http://127.0.0.1:8000` in Chrome/Edge, grant webcam & microphone permissions, select an engine profile (`simulation`, `lfm3_omni`, `cascaded`, `amphion_duplex`, or `cloud_api`), and click **Connect**. You can also click **Cloud API** in the top bar (or `POST /api/config/cloud`) to enter a `DEEPSEEK_API_KEY` / OpenAI-compatible endpoint (stored only in server memory or `.env`), or click **Test Avatar** (`#btn-test-avatar`) to preview 60 FPS eye-gaze tracking, blinking, and RMS lip-sync without a microphone or webcam.
 
-### Interactive 2D Nano Banana Avatar (`frontend/avatar.js`)
-- **Pixel-Aligned 512x512 Portrait Rig (`frontend/assets/avatar/`):** `neutral.jpg`, `blink.jpg`, `mouth_mid.jpg`, `mouth_open.jpg`, `eyes_left.jpg`, `eyes_right.jpg`.
-- **Independent Feathered Region Compositing:** Renders on `#avatar-canvas` (420x420) via `window.AgentAvatarHooks = { onAgentRms, onFaceState, onAgentState }`, animating the Eye Band (`y=46%`, `x=26%..74%`, user gaze tracking + micro-saccades + 150 ms blinks) independently from the Mouth Band (`y=64%`, `x=36%..64%`, spring-damped 16 ms `agentRms` lip-sync snapping closed on `<150 ms` barge-in).
+### Interactive 2D Male Technical Interviewer Avatar & Sci-Fi HUD (`frontend/avatar.js`, `frontend/app.js`)
+- **Pixel-Aligned 512x512 Portrait Rig (`frontend/assets/avatar/`):** `neutral.jpg`, `blink.jpg`, `mouth_mid.jpg`, `mouth_open.jpg`, `eyes_left.jpg`, `eyes_right.jpg` (Male Technical Interviewer persona `Alex`, paired with `en_US-ryan-medium` Male Piper TTS).
+- **Calibrated Feathered Region Compositing:** Renders at 60 FPS on `#avatar-canvas` (420x420) via `window.AgentAvatarHooks`, animating the Eye Band (`(0.50, 0.382)`, `rx=0.175`, `ry=0.055`, user gaze tracking + micro-saccades + 150 ms blinks) independently from the Mouth Band (`(0.50, 0.545)`, `rx=0.115`, `ry=0.060`, spring-damped 16 ms `agentRms` lip-sync snapping closed on `<150 ms` barge-in).
+- **Anti-Stutter Audio & Real-Time Sci-Fi Face Tracker:** `playback-processor.js` performs continuous fractional-phase resampling (`24 kHz -> 48 kHz/hardware rate`) with a 60 ms jitter pre-buffer; `capture-processor.js` applies fractional-box anti-aliasing decimation; `app.js` renders corner-bracket bounding boxes, iris crosshairs, nose-tip 3D gaze vectors, and pulsing lip polygons aligned to the mirrored webcam feed.
 
 ---
 

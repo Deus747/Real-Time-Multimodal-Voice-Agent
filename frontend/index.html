@@ -16,8 +16,8 @@
     <div class="brand">
       <div class="brand-pulse" id="connection-dot"></div>
       <div>
-        <h1>AURA-RT <span class="tag">SUB-500MS MULTIMODAL</span></h1>
-        <p class="subtitle">Event-Driven Video + Audio Voice Agent &amp; AV-VAD Telemetry HUD</p>
+        <h1>AURA-RT <span class="tag">AI TECHNICAL INTERVIEWER</span></h1>
+        <p class="subtitle">Sub-500ms Multimodal Voice &amp; Vision Interviewer · AV-VAD Telemetry HUD</p>
       </div>
     </div>
 
@@ -37,15 +37,58 @@
           <option value="lfm3_omni">LFM3-Omni-2B</option>
           <option value="amphion_duplex">AmphionLive-0.6B</option>
           <option value="cascaded">Cascaded VLM+TTS</option>
+          <option value="cloud_api">Cloud API (DeepSeek V4.1 / OpenAI)</option>
         </select>
       </label>
 
+      <button id="btn-cloud-drawer" class="btn btn-secondary" type="button">Cloud API</button>
       <button id="btn-connect" class="btn btn-primary">Connect</button>
       <button id="btn-mute" class="btn btn-secondary" disabled>Mute Mic</button>
       <button id="btn-barge-in" class="btn btn-danger" disabled>Simulate Barge-In</button>
       <span id="conn-badge" class="pill pill-muted">DISCONNECTED</span>
     </div>
   </header>
+
+  <section id="cloud-drawer" class="cloud-drawer hidden">
+    <div class="cloud-drawer-inner">
+      <div class="cloud-drawer-header">
+        <div>
+          <strong>Cloud API Configuration (DeepSeek V4.1 / OpenAI-Compatible)</strong>
+          <span class="cloud-note">Keys stay in server memory only (never committed to git).</span>
+        </div>
+        <div class="cloud-drawer-actions">
+          <span id="cloud-key-pill" class="pill pill-muted">Not Configured</span>
+          <button id="btn-close-cloud" class="btn btn-xs" type="button">Close</button>
+        </div>
+      </div>
+      <div class="cloud-form-grid">
+        <label class="cloud-field">
+          <span>Base URL</span>
+          <input id="cloud-base-url" type="url" value="https://api.deepseek.com/v1" placeholder="https://api.deepseek.com/v1" />
+        </label>
+        <label class="cloud-field">
+          <span>Model</span>
+          <input id="cloud-model" type="text" list="cloud-model-presets" value="deepseek-chat" placeholder="deepseek-chat or deepseek-v4.1" />
+          <datalist id="cloud-model-presets">
+            <option value="deepseek-chat"></option>
+            <option value="deepseek-v4.1"></option>
+            <option value="deepseek-reasoner"></option>
+            <option value="gpt-4o-mini"></option>
+            <option value="gpt-4o"></option>
+          </datalist>
+        </label>
+        <label class="cloud-field">
+          <span>API Key</span>
+          <input id="cloud-api-key" type="password" autocomplete="off" placeholder="sk-... (optional if set via env)" />
+        </label>
+        <label class="cloud-field cloud-toggle">
+          <input id="cloud-vision-enabled" type="checkbox" />
+          <span>Vision Mode (send 384×384 keyframes; off = text+face tags)</span>
+        </label>
+        <button id="btn-save-cloud" class="btn btn-primary btn-sm" type="button">Save &amp; Use Cloud API</button>
+      </div>
+    </div>
+  </section>
 
   <main class="hud-grid">
     <!-- Left Column: Webcam + Face Telemetry + Keyframe Strip -->
@@ -101,7 +144,7 @@
     <section class="column">
       <article class="card avatar-card">
         <div class="card-header">
-          <h2>Interactive Agent Avatar Stage</h2>
+          <h2>AI Technical Interviewer</h2>
           <div class="avatar-header-actions">
             <button id="btn-test-avatar" class="btn btn-xs">Test Avatar</button>
             <span id="agent-state-pill" class="pill pill-muted">IDLE</span>
