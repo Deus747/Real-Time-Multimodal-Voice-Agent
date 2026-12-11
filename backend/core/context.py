@@ -1,0 +1,271 @@
+"""Conversation context manager with playback-clock alignment and bounded history."""
+
+from __future__ import annotations
+
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any
+
+from backend.core.events import FaceStateEvent, KeyframeEvent, SpeakerIDEvent
+
+INTERRUPTION_MARKER = "[interrupted by user]"
+
+
+@dataclass(slots=True)
+class AlignmentSegment:
+    epoch: int
+    text_segment: str
+    start_ms: float
+    end_ms: float
+
+
+@dataclass(slots=True)
+class ConversationTurn:
+    role: str
+    content: str
+    epoch: int = 0
+    interrupted: bool = False
+    played_ms: float | None = None
+    metadata_tag: str = ""
+    timestamp_ns: int = field(default_factory=time.perf_counter_ns)
+
+
+class ChunkAlignmentLedger:
+    """Maps cumulative synthesized audio intervals (start_ms, end_ms) to text segments."""
+
+    def __init__(self) -> None:
+        self._by_epoch: dict[int, list[AlignmentSegment]] = {}
+
+    def record_chunk(
+        self,
+        epoch: int,
+        text_segment: str,
+        start_ms: float,
+        end_ms: float,
+    ) -> None:
+        if not text_segment and end_ms <= start_ms:
+            return
+        bucket = self._by_epoch.setdefault(epoch, [])
+        bucket.append(
+            AlignmentSegment(
+                epoch=epoch,
+                text_segment=text_segment,
+                start_ms=float(start_ms),
+                end_ms=float(max(start_ms, end_ms)),
+            )
+        )
+
+    def get_segments(self, epoch: int) -> list[AlignmentSegment]:
+        return list(self._by_epoch.get(epoch, ()))
+
+    def full_text(self, epoch: int) -> str:
+        return "".join(seg.text_segment for seg in self._by_epoch.get(epoch, ()))
+
+    def text_up_to_ms(self, epoch: int, played_ms: float) -> str:
+        """Return exact text heard by the user up to played_ms, discarding unheard tail."""
+        if played_ms <= 0.0:
+            return ""
+        segments = self._by_epoch.get(epoch)
+        if not segments:
+            return ""
+
+        parts: list[str] = []
+        for seg in segments:
+            if seg.end_ms <= played_ms:
+                parts.append(seg.text_segment)
+            elif seg.start_ms < played_ms < seg.end_ms:
+                duration = seg.end_ms - seg.start_ms
+                ratio = (played_ms - seg.start_ms) / duration if duration > 0 else 0.0
+                parts.append(self._slice_segment_by_ratio(seg.text_segment, ratio))
+                break
+            else:
+                break
+        return "".join(parts).rstrip()
+
+    @staticmethod
+    def _slice_segment_by_ratio(text: str, ratio: float) -> str:
+        ratio = max(0.0, min(1.0, ratio))
+        if ratio <= 0.0 or not text:
+            return ""
+        if ratio >= 1.0:
+            return text
+
+        words = text.split()
+        if len(words) <= 1:
+            cutoff = max(1, int(round(len(text) * ratio)))
+            return text[:cutoff]
+
+        keep_count = int(len(words) * ratio)
+        if keep_count <= 0:
+            return ""
+        leading_space = " " if text[0].isspace() else ""
+        return leading_space + " ".join(words[:keep_count])
+
+    def clear_epoch(self, epoch: int) -> None:
+        self._by_epoch.pop(epoch, None)
+
+
+class ConversationContextManager:
+    """Bounded multi-turn context manager with live multimodal tags and exact truncation."""
+
+    def __init__(
+        self,
+        system_prompt: str = (
+            "You are a fast, helpful, real-time multimodal voice assistant. "
+            "Keep responses concise, natural for spoken audio, and grounded in live visual cues."
+        ),
+        max_turns: int = 16,
+        max_context_chars: int = 12000,
+    ) -> None:
+        self.system_prompt = system_prompt
+        self.max_turns = max(2, int(max_turns))
+        self.max_context_chars = max(512, int(max_context_chars))
+        self.ledger = ChunkAlignmentLedger()
+        self._turns: deque[ConversationTurn] = deque()
+
+        self._latest_face: FaceStateEvent | None = None
+        self._latest_speaker: SpeakerIDEvent | None = None
+        self._latest_keyframes: list[KeyframeEvent] = []
+
+    @property
+    def turns(self) -> list[ConversationTurn]:
+        return list(self._turns)
+
+    def update_face_state(self, face_event: FaceStateEvent) -> None:
+        self._latest_face = face_event
+
+    def update_speaker_state(self, speaker_event: SpeakerIDEvent) -> None:
+        self._latest_speaker = speaker_event
+
+    def update_keyframes(self, keyframes: list[KeyframeEvent]) -> None:
+        self._latest_keyframes = list(keyframes)
+
+    def build_live_metadata_tag(self) -> str:
+        """Build compact live perception tag injected into inference context."""
+        gaze = self._latest_face.gaze_direction if self._latest_face else "user_away"
+        mouth = self._latest_face.mouth_state if self._latest_face else "mouth_closed"
+        speaker = self._latest_speaker.status if self._latest_speaker else "enrolling"
+        kf_count = len(self._latest_keyframes)
+        extras: list[str] = []
+        if self._latest_face:
+            if self._latest_face.smiling:
+                extras.append("smiling")
+            if self._latest_face.brow_furrowed:
+                extras.append("brow_furrowed")
+            if self._latest_face.eyes_closed:
+                extras.append("eyes_closed")
+        extra_str = f", {', '.join(extras)}" if extras else ""
+        return f"[User: {gaze}, {mouth}, {speaker}{extra_str} | VisualKeyframes: {kf_count}]"
+
+    def add_user_turn(self, content: str, epoch: int = 0) -> ConversationTurn:
+        tag = self.build_live_metadata_tag()
+        turn = ConversationTurn(
+            role="user",
+            content=content.strip(),
+            epoch=epoch,
+            metadata_tag=tag,
+        )
+        self._turns.append(turn)
+        self._enforce_bounds()
+        return turn
+
+    def record_assistant_chunk(
+        self,
+        epoch: int,
+        text_delta: str,
+        start_ms: float,
+        end_ms: float,
+    ) -> None:
+        self.ledger.record_chunk(epoch, text_delta, start_ms, end_ms)
+        turn = self._find_assistant_turn(epoch)
+        if turn is None:
+            turn = ConversationTurn(
+                role="assistant",
+                content=text_delta,
+                epoch=epoch,
+                metadata_tag=self.build_live_metadata_tag(),
+            )
+            self._turns.append(turn)
+        else:
+            turn.content += text_delta
+        self._enforce_bounds()
+
+    def add_assistant_turn(self, content: str, epoch: int = 0) -> ConversationTurn:
+        turn = self._find_assistant_turn(epoch)
+        if turn is None:
+            turn = ConversationTurn(role="assistant", content=content, epoch=epoch)
+            self._turns.append(turn)
+        else:
+            turn.content = content
+        self._enforce_bounds()
+        return turn
+
+    def truncate_at_played_ms(self, epoch: int, played_ms: float) -> str:
+        """Truncate assistant response strictly to heard audio and mark interruption."""
+        heard = self.ledger.text_up_to_ms(epoch, played_ms)
+        truncated = f"{heard} {INTERRUPTION_MARKER}".strip() if heard else INTERRUPTION_MARKER
+
+        turn = self._find_assistant_turn(epoch)
+        if turn is None:
+            turn = ConversationTurn(
+                role="assistant",
+                content=truncated,
+                epoch=epoch,
+                interrupted=True,
+                played_ms=float(played_ms),
+            )
+            self._turns.append(turn)
+        else:
+            turn.content = truncated
+            turn.interrupted = True
+            turn.played_ms = float(played_ms)
+
+        self._enforce_bounds()
+        return truncated
+
+    def get_messages_for_llm(self, include_live_metadata: bool = True) -> list[dict[str, str]]:
+        """Return bounded OpenAI-style messages list with live multimodal context tag."""
+        system_content = self.system_prompt
+        if include_live_metadata:
+            system_content = f"{system_content}\nLive Perception: {self.build_live_metadata_tag()}"
+
+        messages: list[dict[str, str]] = [{"role": "system", "content": system_content}]
+        for turn in self._turns:
+            text = turn.content
+            if turn.role == "user" and turn.metadata_tag:
+                text = f"{turn.metadata_tag} {text}".strip()
+            messages.append({"role": turn.role, "content": text})
+        return messages
+
+    def get_face_state_summary(self) -> str:
+        if self._latest_face is None:
+            return "face_present=False, gaze=user_away, mouth=mouth_closed"
+        f = self._latest_face
+        return (
+            f"face_present={f.face_present}, gaze={f.gaze_direction}, "
+            f"yaw={f.yaw:.1f}, pitch={f.pitch:.1f}, mouth={f.mouth_state}"
+        )
+
+    def get_speaker_state_summary(self) -> str:
+        if self._latest_speaker is None:
+            return "status=enrolling, score=0.00"
+        s = self._latest_speaker
+        return f"status={s.status}, score={s.score:.2f}, enrolled={s.speaker_enrolled}"
+
+    def _find_assistant_turn(self, epoch: int) -> ConversationTurn | None:
+        if epoch == 0 and self._turns and self._turns[-1].role == "assistant" and self._turns[-1].epoch == 0:
+            return self._turns[-1]
+        for turn in reversed(self._turns):
+            if turn.role == "assistant" and turn.epoch == epoch:
+                return turn
+        return None
+
+    def _enforce_bounds(self) -> None:
+        while len(self._turns) > self.max_turns:
+            self._turns.popleft()
+        while len(self._turns) > 1 and self._total_chars() > self.max_context_chars:
+            self._turns.popleft()
+
+    def _total_chars(self) -> int:
+        return sum(len(t.content) + len(t.metadata_tag) for t in self._turns)

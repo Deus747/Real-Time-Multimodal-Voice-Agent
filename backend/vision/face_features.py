@@ -1,0 +1,350 @@
+"""MediaPipe Tasks Vision FaceLandmarker extraction (478 pts, 52 ARKit blendshapes, 4x4 pose)."""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+from backend.config import VisionConfig, resolve_repo_path
+from backend.core.events import FaceStateEvent, GazeDirection, MouthState
+
+
+class _SharedFaceLandmarkerRuntime:
+    """Process-wide thread-affine MediaPipe FaceLandmarker runtime.
+
+    MediaPipe's Windows LiteRT backend spawns internal C++ threads that can fail
+    with invalid-handle errors if repeatedly created and destroyed across sessions.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mp-face")
+        self._landmarkers: dict[str, Any] = {}
+        self._mp: Any = None
+
+    def get_backend(self, model_path: Path) -> str:
+        lm, _ = self._ensure_loaded(model_path)
+        return "mediapipe_face_landmarker" if lm is not None else "unavailable"
+
+    def detect(self, model_path: Path, rgb: np.ndarray) -> Any | None:
+        lm, mp = self._ensure_loaded(model_path)
+        if lm is None or mp is None:
+            return None
+        with self._lock:
+            return self._executor.submit(self._detect_on_worker, lm, mp, rgb).result()
+
+    def _ensure_loaded(self, model_path: Path) -> tuple[Any, Any]:
+        key = str(model_path.resolve())
+        with self._lock:
+            if key in self._landmarkers:
+                return self._landmarkers[key], self._mp
+            if not model_path.is_file():
+                return None, None
+            lm, mp = self._executor.submit(self._create_on_worker, model_path).result()
+            if lm is not None:
+                self._landmarkers[key] = lm
+                self._mp = mp
+            return lm, mp
+
+    @staticmethod
+    def _create_on_worker(model_path: Path) -> tuple[Any, Any]:
+        try:
+            import mediapipe as mp
+            from mediapipe.tasks import python as mp_python
+            from mediapipe.tasks.python import vision as mp_vision
+
+            options = mp_vision.FaceLandmarkerOptions(
+                base_options=mp_python.BaseOptions(model_asset_path=str(model_path)),
+                running_mode=mp_vision.RunningMode.IMAGE,
+                num_faces=1,
+                min_face_detection_confidence=0.45,
+                min_face_presence_confidence=0.45,
+                min_tracking_confidence=0.45,
+                output_face_blendshapes=True,
+                output_facial_transformation_matrixes=True,
+            )
+            lm = mp_vision.FaceLandmarker.create_from_options(options)
+            return lm, mp
+        except Exception:
+            return None, None
+
+    @staticmethod
+    def _detect_on_worker(lm: Any, mp: Any, rgb: np.ndarray) -> Any:
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        return lm.detect(mp_image)
+
+
+_SHARED_RUNTIME = _SharedFaceLandmarkerRuntime()
+
+
+class FaceFeatureExtractor:
+    """Extracts gaze, head pose, and mouth/lip activity with graceful occlusion fallback."""
+
+    # MediaPipe FaceLandmarker inner-lip & mouth-corner indices (478-landmark topology)
+    _MOUTH_LEFT = 78
+    _MOUTH_RIGHT = 308
+    _LIP_PAIRS = ((82, 87), (13, 14), (312, 317))
+
+    def __init__(self, config: VisionConfig | None = None) -> None:
+        self.config = config or VisionConfig()
+        self._model_path = resolve_repo_path(self.config.face_landmarker_model)
+        self._backend: str = _SHARED_RUNTIME.get_backend(self._model_path)
+        # Per-session sliding 150ms history of (timestamp_ns, mouth_aperture_signal)
+        self._lip_history: deque[tuple[int, float]] = deque(maxlen=32)
+
+    @property
+    def backend(self) -> str:
+        return self._backend
+
+    def close(self) -> None:
+        self._lip_history.clear()
+
+    def reset(self) -> None:
+        self._lip_history.clear()
+
+    def process_frame(
+        self,
+        frame: np.ndarray | bytes | None,
+        *,
+        epoch: int = 0,
+        is_rgb: bool = False,
+    ) -> FaceStateEvent:
+        """Run FaceLandmarker on a BGR/RGB frame and emit structured FaceStateEvent."""
+        t0 = time.perf_counter_ns()
+        if frame is None or self._backend == "unavailable":
+            return self._absent_face_event(epoch=epoch, start_ns=t0)
+
+        rgb = self._to_rgb(frame, is_rgb=is_rgb)
+        if rgb is None:
+            return self._absent_face_event(epoch=epoch, start_ns=t0)
+
+        try:
+            result = _SHARED_RUNTIME.detect(self._model_path, rgb)
+        except Exception:
+            return self._absent_face_event(epoch=epoch, start_ns=t0)
+
+        if result is None or not result.face_landmarks:
+            return self._absent_face_event(epoch=epoch, start_ns=t0)
+
+        landmarks = result.face_landmarks[0]
+        mar = self._compute_inner_lip_mar(landmarks)
+
+        blendshapes: dict[str, float] = {}
+        if result.face_blendshapes:
+            for bs in result.face_blendshapes[0]:
+                blendshapes[bs.category_name] = float(bs.score)
+
+        yaw, pitch, roll = 0.0, 0.0, 0.0
+        if result.facial_transformation_matrixes:
+            mat = np.asarray(result.facial_transformation_matrixes[0], dtype=np.float64)
+            yaw, pitch, roll = self.extract_euler_from_matrix(mat)
+
+        return self.build_state_from_features(
+            epoch=epoch,
+            face_present=True,
+            blendshapes=blendshapes,
+            mar=mar,
+            yaw=yaw,
+            pitch=pitch,
+            roll=roll,
+            start_ns=t0,
+        )
+
+    def build_state_from_features(
+        self,
+        *,
+        epoch: int = 0,
+        face_present: bool,
+        blendshapes: dict[str, float] | None = None,
+        mar: float = 0.0,
+        yaw: float = 0.0,
+        pitch: float = 0.0,
+        roll: float = 0.0,
+        timestamp_ns: int | None = None,
+        start_ns: int | None = None,
+    ) -> FaceStateEvent:
+        """Compute gaze, mouth state, and micro-cues from extracted landmarks/blendshapes."""
+        now_ns = timestamp_ns or time.perf_counter_ns()
+        t0 = start_ns or now_ns
+
+        if not face_present:
+            self._lip_history.clear()
+            return self._absent_face_event(epoch=epoch, start_ns=t0)
+
+        bs = blendshapes or {}
+        jaw_open = float(bs.get("jawOpen", 0.0))
+        lip_signal = max(jaw_open, mar * 0.85)
+        lip_var = self._update_lip_motion_variance(now_ns, lip_signal)
+
+        mouth_state = self.classify_mouth_state(
+            jaw_open=jaw_open,
+            mar=mar,
+            lip_motion_variance=lip_var,
+        )
+        gaze = self.classify_gaze(yaw=yaw, pitch=pitch, blendshapes=bs)
+
+        blink_avg = 0.5 * (bs.get("eyeBlinkLeft", 0.0) + bs.get("eyeBlinkRight", 0.0))
+        smile_avg = 0.5 * (bs.get("mouthSmileLeft", 0.0) + bs.get("mouthSmileRight", 0.0))
+        brow_avg = 0.5 * (bs.get("browDownLeft", 0.0) + bs.get("browDownRight", 0.0))
+
+        eyes_closed = blink_avg > 0.65
+        smiling = smile_avg > 0.40
+        brow_furrowed = brow_avg > 0.40
+
+        tags = [gaze, mouth_state]
+        if smiling:
+            tags.append("smiling")
+        if brow_furrowed:
+            tags.append("brow_furrowed")
+        context_tag = f"[User: {', '.join(tags)}]"
+
+        latency_ms = max(0.0, (time.perf_counter_ns() - t0) / 1_000_000.0)
+        return FaceStateEvent(
+            epoch=epoch,
+            face_present=True,
+            gaze_direction=gaze,
+            yaw=round(float(yaw), 2),
+            pitch=round(float(pitch), 2),
+            roll=round(float(roll), 2),
+            mouth_state=mouth_state,
+            jaw_open=round(jaw_open, 4),
+            mar=round(float(mar), 4),
+            lip_motion_energy=round(lip_var, 6),
+            eyes_closed=eyes_closed,
+            smiling=smiling,
+            brow_furrowed=brow_furrowed,
+            context_tag=context_tag,
+            latency_ms=latency_ms,
+            timestamp_ns=now_ns,
+        )
+
+    def classify_mouth_state(
+        self,
+        *,
+        jaw_open: float,
+        mar: float,
+        lip_motion_variance: float,
+    ) -> MouthState:
+        if lip_motion_variance >= self.config.lip_motion_var_threshold:
+            return "actively_speaking"
+        if jaw_open >= self.config.jaw_open_threshold or mar >= self.config.mar_open_threshold:
+            return "mouth_open"
+        return "mouth_closed"
+
+    @staticmethod
+    def classify_gaze(
+        *,
+        yaw: float,
+        pitch: float,
+        blendshapes: dict[str, float],
+    ) -> GazeDirection:
+        if abs(yaw) > 35.0 or abs(pitch) > 28.0:
+            return "user_away"
+
+        look_left = 0.5 * (
+            blendshapes.get("eyeLookOutLeft", 0.0) + blendshapes.get("eyeLookInRight", 0.0)
+        )
+        look_right = 0.5 * (
+            blendshapes.get("eyeLookInLeft", 0.0) + blendshapes.get("eyeLookOutRight", 0.0)
+        )
+        look_up = 0.5 * (
+            blendshapes.get("eyeLookUpLeft", 0.0) + blendshapes.get("eyeLookUpRight", 0.0)
+        )
+        look_down = 0.5 * (
+            blendshapes.get("eyeLookDownLeft", 0.0) + blendshapes.get("eyeLookDownRight", 0.0)
+        )
+
+        horiz_score = (look_right - look_left) + (yaw / 45.0)
+        vert_score = (look_up - look_down) - (pitch / 45.0)
+
+        if abs(horiz_score) >= abs(vert_score):
+            if horiz_score > 0.35:
+                return "looking_right"
+            if horiz_score < -0.35:
+                return "looking_left"
+        else:
+            if vert_score > 0.35:
+                return "looking_up"
+            if vert_score < -0.35:
+                return "looking_down"
+        return "looking_at_camera"
+
+    @staticmethod
+    def extract_euler_from_matrix(matrix_4x4: np.ndarray) -> tuple[float, float, float]:
+        """Convert 4x4 facial transformation matrix into (yaw, pitch, roll) in degrees."""
+        r = matrix_4x4[:3, :3]
+        sy = math.sqrt(r[0, 0] * r[0, 0] + r[1, 0] * r[1, 0])
+        singular = sy < 1e-6
+        if not singular:
+            pitch = math.atan2(r[2, 1], r[2, 2])
+            yaw = math.atan2(-r[2, 0], sy)
+            roll = math.atan2(r[1, 0], r[0, 0])
+        else:
+            pitch = math.atan2(-r[1, 2], r[1, 1])
+            yaw = math.atan2(-r[2, 0], sy)
+            roll = 0.0
+        return (
+            math.degrees(yaw),
+            math.degrees(pitch),
+            math.degrees(roll),
+        )
+
+    def _compute_inner_lip_mar(self, landmarks: list[Any]) -> float:
+        if len(landmarks) <= max(self._MOUTH_RIGHT, 317):
+            return 0.0
+        p_left = landmarks[self._MOUTH_LEFT]
+        p_right = landmarks[self._MOUTH_RIGHT]
+        horiz = math.hypot(p_right.x - p_left.x, p_right.y - p_left.y)
+        if horiz < 1e-6:
+            return 0.0
+        vert_sum = 0.0
+        for top_idx, bot_idx in self._LIP_PAIRS:
+            pt, pb = landmarks[top_idx], landmarks[bot_idx]
+            vert_sum += math.hypot(pb.x - pt.x, pb.y - pt.y)
+        return float((vert_sum / len(self._LIP_PAIRS)) / horiz)
+
+    def _update_lip_motion_variance(self, now_ns: int, value: float) -> float:
+        self._lip_history.append((now_ns, float(value)))
+        cutoff_ns = now_ns - 150_000_000  # 150ms sliding window
+        while len(self._lip_history) > 2 and self._lip_history[0][0] < cutoff_ns:
+            self._lip_history.popleft()
+        if len(self._lip_history) < 2:
+            return 0.0
+        vals = np.array([v for _, v in self._lip_history], dtype=np.float32)
+        return float(np.var(vals))
+
+    def _absent_face_event(self, *, epoch: int, start_ns: int) -> FaceStateEvent:
+        latency_ms = max(0.0, (time.perf_counter_ns() - start_ns) / 1_000_000.0)
+        return FaceStateEvent(
+            epoch=epoch,
+            face_present=False,
+            gaze_direction="user_away",
+            mouth_state="mouth_closed",
+            context_tag="[User: user_away, mouth_closed]",
+            latency_ms=latency_ms,
+        )
+
+    @staticmethod
+    def _to_rgb(frame: np.ndarray | bytes, *, is_rgb: bool) -> np.ndarray | None:
+        if isinstance(frame, (bytes, bytearray, memoryview)):
+            buf = np.frombuffer(frame, dtype=np.uint8)
+            bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+            if bgr is None:
+                return None
+            return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        arr = np.asarray(frame)
+        if arr.ndim == 2:
+            return cv2.cvtColor(arr, cv2.COLOR_GRAY2RGB)
+        if arr.ndim == 3 and arr.shape[2] == 4:
+            return cv2.cvtColor(arr, cv2.COLOR_BGRA2RGB)
+        if arr.ndim == 3 and not is_rgb:
+            return cv2.cvtColor(arr, cv2.COLOR_BGR2RGB)
+        return np.ascontiguousarray(arr)

@@ -1,0 +1,58 @@
+services:
+  voice-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: multimodal-voice-agent
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./models:/app/models
+      - ./config:/app/config:ro
+      - ./benchmarks/results:/app/benchmarks/results
+    environment:
+      - MODELS_DIR=/app/models
+      - HF_HOME=/app/models/hf_cache
+      - HUGGINGFACE_HUB_CACHE=/app/models/hf_cache/hub
+      - TRANSFORMERS_CACHE=/app/models/hf_cache/transformers
+      - TORCH_HOME=/app/models/torch_cache
+      - XDG_CACHE_HOME=/app/models/cache
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  llama-lfm3:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    container_name: lfm3-omni-server
+    profiles: ["gpu"]
+    ports:
+      - "8081:8081"
+    volumes:
+      - ./models:/models:ro
+    command:
+      - -m
+      - /models/lfm3/LFM3-Omni-2B-Q8_0.gguf
+      - --mmproj
+      - /models/lfm3/mmproj-LFM3-Omni-2B-F16.gguf
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8081"
+      - --ctx-size
+      - "8192"
+      - --n-gpu-layers
+      - "99"
+      - --reasoning
+      - "off"
+      - --temp
+      - "0"
+      - --flash-attn
+      - "on"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped

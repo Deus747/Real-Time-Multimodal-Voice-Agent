@@ -1,0 +1,224 @@
+{
+  "mode": "full",
+  "runs": 10,
+  "llama_server_backend": "vulkan",
+  "gpu": {
+    "available": true,
+    "name": "NVIDIA GeForce RTX 5060 Ti",
+    "vram_used_mib": 0,
+    "vram_total_mib": 16311,
+    "driver_version": "616.64"
+  },
+  "gpu_with_lfm3": {
+    "available": true,
+    "name": "NVIDIA GeForce RTX 5060 Ti",
+    "vram_used_mib": 3357,
+    "vram_total_mib": 16311,
+    "driver_version": "616.64"
+  },
+  "phase1": {
+    "clip_source": "kokoro_onnx",
+    "vad": {
+      "backend": "silero_v6",
+      "frames_tested": 131,
+      "speech_detection_rate_pct": 89.31,
+      "latency_ms": {
+        "count": 131,
+        "mean": 0.303,
+        "p50": 0.28,
+        "p95": 0.407,
+        "p99": 0.669,
+        "min": 0.258,
+        "max": 0.868
+      }
+    },
+    "speaker_id": {
+      "backend": "sherpa_eres2netv2",
+      "same_speaker_windows": 26,
+      "same_speaker_mean_score": 0.1816,
+      "same_speaker_accuracy_pct": 0.0,
+      "diff_speaker_windows": 25,
+      "diff_speaker_mean_score": 0.1308,
+      "diff_speaker_separation_pct": 100.0
+    },
+    "turn_detector": {
+      "backend": "smart_turn_v3",
+      "latency_ms": {
+        "count": 20,
+        "mean": 112.977,
+        "p50": 104.682,
+        "p95": 145.121,
+        "p99": 149.991,
+        "min": 95.301,
+        "max": 151.209
+      },
+      "mouth_closed_eou_rate_pct": 100.0,
+      "mouth_open_pause_hold_rate_pct": 100.0
+    }
+  },
+  "phase2": {
+    "visual_filter_static": {
+      "frames_received": 30,
+      "frames_kept": 1,
+      "frames_dropped": 29,
+      "drop_rate_pct": 96.67,
+      "compression_ratio": 30.0,
+      "estimated_tokens_raw": 30720,
+      "estimated_tokens_kept": 256,
+      "token_savings_pct": 99.17,
+      "buffer_size": 1,
+      "max_keyframes": 3
+    },
+    "visual_filter_dynamic": {
+      "frames_received": 40,
+      "frames_kept": 4,
+      "frames_dropped": 36,
+      "drop_rate_pct": 90.0,
+      "compression_ratio": 10.0,
+      "estimated_tokens_raw": 40960,
+      "estimated_tokens_kept": 1024,
+      "token_savings_pct": 97.5,
+      "buffer_size": 3,
+      "max_keyframes": 3,
+      "scene_changes_expected": 4,
+      "scene_changes_captured": 4,
+      "scene_change_recall_pct": 100.0,
+      "latency_ms": {
+        "count": 40,
+        "mean": 9.233,
+        "p50": 9.362,
+        "p95": 10.697,
+        "p99": 11.404,
+        "min": 3.038,
+        "max": 11.815
+      }
+    },
+    "face_landmarker": {
+      "backend": "mediapipe_face_landmarker",
+      "latency_ms": {
+        "count": 20,
+        "mean": 4.792,
+        "p50": 4.697,
+        "p95": 5.276,
+        "p99": 6.642,
+        "min": 4.32,
+        "max": 6.984
+      }
+    }
+  },
+  "phase3": [
+    {
+      "label": "simulation_formant",
+      "engine": "simulation",
+      "include_image": true,
+      "runs": 10,
+      "ttfab_ms": {
+        "count": 10,
+        "mean": 26.221,
+        "p50": 25.252,
+        "p95": 31.63,
+        "p99": 35.211,
+        "min": 24.225,
+        "max": 36.106
+      },
+      "total_turn_ms": {
+        "count": 10,
+        "mean": 32.14,
+        "p50": 31.143,
+        "p95": 37.325,
+        "p99": 40.897,
+        "min": 30.394,
+        "max": 41.79
+      },
+      "mean_audio_bytes": 216000
+    },
+    {
+      "label": "lfm3_omni_realtime_warm",
+      "engine": "lfm3_omni",
+      "include_image": true,
+      "runs": 10,
+      "ttfab_ms": {
+        "count": 10,
+        "mean": 730.857,
+        "p50": 135.789,
+        "p95": 3406.687,
+        "p99": 5531.227,
+        "min": 129.249,
+        "max": 6062.361
+      },
+      "total_turn_ms": {
+        "count": 10,
+        "mean": 1820.544,
+        "p50": 1363.38,
+        "p95": 4637.388,
+        "p99": 6627.858,
+        "min": 816.945,
+        "max": 7125.476
+      },
+      "mean_audio_bytes": 169344
+    },
+    {
+      "label": "lfm3_omni_http_piper",
+      "engine": "lfm3_omni",
+      "include_image": true,
+      "runs": 10,
+      "ttfab_ms": {
+        "count": 10,
+        "mean": 259.963,
+        "p50": 244.157,
+        "p95": 352.67,
+        "p99": 361.845,
+        "min": 196.263,
+        "max": 364.139
+      },
+      "total_turn_ms": {
+        "count": 10,
+        "mean": 437.859,
+        "p50": 430.689,
+        "p95": 546.991,
+        "p99": 551.961,
+        "min": 331.278,
+        "max": 553.203
+      },
+      "mean_audio_bytes": 133134
+    },
+    {
+      "label": "cascaded_vlm_piper",
+      "engine": "cascaded",
+      "include_image": true,
+      "runs": 10,
+      "ttfab_ms": {
+        "count": 10,
+        "mean": 234.572,
+        "p50": 231.295,
+        "p95": 269.666,
+        "p99": 270.565,
+        "min": 198.659,
+        "max": 270.79
+      },
+      "total_turn_ms": {
+        "count": 10,
+        "mean": 416.142,
+        "p50": 433.492,
+        "p95": 468.705,
+        "p99": 477.553,
+        "min": 329.786,
+        "max": 479.765
+      },
+      "mean_audio_bytes": 133134
+    }
+  ],
+  "phase4": {
+    "barge_in_cutoff_ms": {
+      "count": 10,
+      "mean": 0.142,
+      "p50": 0.136,
+      "p95": 0.178,
+      "p99": 0.195,
+      "min": 0.109,
+      "max": 0.199
+    },
+    "closed_mouth_false_barge_in_rejection_pct": 100.0,
+    "context_truncation_exact_match_pct": 100.0
+  }
+}

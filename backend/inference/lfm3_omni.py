@@ -1,0 +1,654 @@
+"""Liquid AI LFM3-Omni-2B inference client via persistent warm /v1/realtime + Async Vision Cache."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import numpy as np
+import websockets
+
+from backend.config import resolve_repo_path
+from backend.inference.base import (
+    OUTPUT_SAMPLE_RATE,
+    AudioOutputChunk,
+    InferenceEngine,
+    InferenceRequest,
+    build_multimodal_messages,
+    float32_to_pcm16_bytes,
+    pcm16_duration_ms,
+    pcm16_to_wav_bytes,
+    resample_linear_pcm16,
+    slice_pcm_into_chunks,
+)
+from backend.inference.cascaded import ClauseSplitter, PiperONNXSynthesizer
+from backend.inference.simulation import synthesize_formant_speech_pcm24k
+
+
+class LFM3OmniEngine(InferenceEngine):
+    """Streaming client for local llama-server running LiquidAI/LFM3-Omni-2B (--reasoning off).
+
+    Maintains a persistent warm /v1/realtime WebSocket session across turns (avoiding
+    per-turn reconnect and system-prompt KV invalidation) and an Async Speculative
+    Visual State Cache that pre-captions Phase 2 keyframes during user speech so
+    video-to-speech turns execute in <500ms TTFAB.
+    """
+
+    name = "lfm3_omni"
+
+    def __init__(
+        self,
+        *,
+        endpoint: str = "http://127.0.0.1:8081",
+        ws_endpoint: str = "ws://127.0.0.1:8081/v1/realtime",
+        model_name: str = "LFM3-Omni-2B",
+        model_path: str = "models/lfm3/LFM3-Omni-2B-Q8_0.gguf",
+        mmproj_path: str = "models/lfm3/mmproj-LFM3-Omni-2B-F16.gguf",
+        llama_server_bin: str = "models/bin_vulkan/llama-server.exe",
+        reasoning: bool = False,
+        voice: str = "female",
+        prefer_realtime_ws: bool = True,
+        tts_model_path: str = "models/tts/kokoro-v1.0.onnx",
+        tts_voices_path: str = "models/tts/voices-v1.0.bin",
+        piper_model_dir: str = "models/tts/piper/vits-piper-en_US-lessac-medium-int8",
+        tts_voice: str = "af_heart",
+        request_timeout_s: float = 45.0,
+    ) -> None:
+        super().__init__()
+        self.endpoint = endpoint.rstrip("/")
+        self.ws_endpoint = ws_endpoint
+        self.model_name = model_name
+        self.model_path: Path = resolve_repo_path(model_path)
+        self.mmproj_path: Path = resolve_repo_path(mmproj_path)
+        self.llama_server_bin: Path = resolve_repo_path(llama_server_bin)
+        self.reasoning = bool(reasoning)
+        self.voice = voice
+        self.prefer_realtime_ws = bool(prefer_realtime_ws)
+        self.tts_model_path: Path = resolve_repo_path(tts_model_path)
+        self.tts_voices_path: Path = resolve_repo_path(tts_voices_path)
+        self.piper = PiperONNXSynthesizer(piper_model_dir)
+        self.tts_voice = tts_voice
+        self.request_timeout_s = float(request_timeout_s)
+
+        self._http: httpx.AsyncClient | None = None
+        self._kokoro: Any = None
+        self._server_reachable: bool = False
+
+        # Persistent warm /v1/realtime WebSocket state
+        self._ws: Any = None
+        self._ws_lock = asyncio.Lock()
+
+        # Async Speculative Visual State Cache
+        self._latest_visual_digest: str = ""
+        self._latest_visual_scene: str = ""
+        self._vision_task: asyncio.Task[str] | None = None
+
+    def _get_http(self) -> httpx.AsyncClient:
+        if self._http is None or self._http.is_closed:
+            self._http = httpx.AsyncClient(
+                base_url=self.endpoint,
+                timeout=httpx.Timeout(connect=3.0, read=self.request_timeout_s, write=10.0, pool=5.0),
+            )
+        return self._http
+
+    @staticmethod
+    def _hash_keyframes(keyframes: list[bytes]) -> str:
+        if not keyframes:
+            return ""
+        h = hashlib.sha1()
+        for kf in keyframes:
+            h.update(len(kf).to_bytes(4, "little"))
+            h.update(kf[:256])
+        return h.hexdigest()
+
+    async def _ensure_realtime_ws(self) -> Any:
+        """Return an open, session-configured /v1/realtime WebSocket."""
+        if self._ws is not None:
+            state = getattr(self._ws, "state", None)
+            is_open = (
+                getattr(self._ws, "close_code", None) is None
+                and (state is None or state == websockets.State.OPEN or "OPEN" in repr(state))
+            )
+            if is_open:
+                return self._ws
+            self._ws = None
+
+        ws = await websockets.connect(self.ws_endpoint, open_timeout=2.5, close_timeout=0.05)
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "session.update",
+                    "session": {
+                        "type": "realtime",
+                        "instructions": (
+                            "You are a fast, helpful real-time multimodal voice assistant. "
+                            "Reply concisely in one short spoken sentence."
+                        ),
+                        "output_modalities": ["text", "audio"],
+                        "audio": {
+                            "input": {
+                                "format": {"type": "audio/pcm", "rate": 16000},
+                                "turn_detection": None,
+                            },
+                            "output": {
+                                "format": {"type": "audio/pcm", "rate": OUTPUT_SAMPLE_RATE},
+                                "voice": self.voice,
+                                "language": "en",
+                            },
+                        },
+                    },
+                }
+            )
+        )
+        self._ws = ws
+        return ws
+
+    def _drop_realtime_ws(self) -> None:
+        ws = self._ws
+        self._ws = None
+        if ws is not None:
+            try:
+                if ws.transport is not None:
+                    ws.transport.abort()
+            except Exception:
+                pass
+
+    async def warmup(self) -> None:
+        """Probe llama-server health, warm Piper/Kokoro fallback, and open persistent WS."""
+        client = self._get_http()
+        try:
+            resp = await client.get("/health", timeout=2.0)
+            self._server_reachable = resp.status_code == 200
+        except Exception:
+            self._server_reachable = False
+
+        if self.piper.is_available and not self.piper.is_loaded:
+            await asyncio.to_thread(self.piper.load)
+
+        if (
+            not self.piper.is_loaded
+            and self._kokoro is None
+            and self.tts_model_path.is_file()
+            and self.tts_voices_path.is_file()
+        ):
+            try:
+                from kokoro_onnx import Kokoro
+
+                self._kokoro = await asyncio.to_thread(
+                    Kokoro,
+                    str(self.tts_model_path),
+                    str(self.tts_voices_path),
+                )
+            except Exception:
+                self._kokoro = None
+
+        if self._server_reachable and self.prefer_realtime_ws:
+            try:
+                await self._ensure_realtime_ws()
+            except Exception:
+                self._ws = None
+
+    async def update_visual_context(
+        self,
+        keyframes_jpeg: list[bytes],
+        face_state_summary: str = "",
+    ) -> str:
+        """Speculatively caption Phase 2 keyframes in the background before turn-end."""
+        if not keyframes_jpeg:
+            return self._latest_visual_scene
+        digest = self._hash_keyframes(keyframes_jpeg)
+        if digest == self._latest_visual_digest and self._latest_visual_scene:
+            return self._latest_visual_scene
+
+        if self._vision_task is not None and not self._vision_task.done():
+            if digest == self._latest_visual_digest:
+                return await self._vision_task
+            self._vision_task.cancel()
+
+        self._latest_visual_digest = digest
+
+        async def _caption() -> str:
+            req = InferenceRequest(
+                epoch=0,
+                user_transcript="Describe the scene, colors, and objects in one brief phrase (<15 words).",
+                keyframes_jpeg=keyframes_jpeg[-1:],
+                face_state_summary=face_state_summary,
+                system_prompt="You are a concise visual indexer.",
+                metadata={"max_tokens": 32},
+            )
+            messages = build_multimodal_messages(req, include_images=True)
+            client = self._get_http()
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": self.model_name,
+                    "messages": messages,
+                    "stream": False,
+                    "temperature": 0.0,
+                    "max_tokens": 32,
+                    "reasoning": False,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                },
+            )
+            resp.raise_for_status()
+            choices = resp.json().get("choices") or []
+            scene = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+            if scene:
+                self._latest_visual_scene = scene
+            return scene
+
+        self._vision_task = asyncio.create_task(_caption())
+        return await self._vision_task
+
+    def trigger_speculative_visual_update(
+        self,
+        keyframes_jpeg: list[bytes],
+        face_state_summary: str = "",
+    ) -> asyncio.Task[str] | None:
+        """Fire-and-forget speculative visual captioning during user speech."""
+        if not keyframes_jpeg:
+            return None
+        digest = self._hash_keyframes(keyframes_jpeg)
+        if digest == self._latest_visual_digest and (
+            self._latest_visual_scene or (self._vision_task is not None and not self._vision_task.done())
+        ):
+            return self._vision_task
+        return asyncio.create_task(self.update_visual_context(keyframes_jpeg, face_state_summary))
+
+    def _build_turn_events(self, request: InferenceRequest, visual_scene: str = "") -> list[dict[str, Any]]:
+        """Build per-turn OpenAI Realtime GA messages (reusing already-configured session)."""
+        ctx_tags: list[str] = []
+        if visual_scene:
+            ctx_tags.append(f"[VISUAL_SCENE: {visual_scene}]")
+        if request.face_state_summary:
+            ctx_tags.append(f"[FACE: {request.face_state_summary}]")
+        if request.speaker_state_summary:
+            ctx_tags.append(f"[SPEAKER: {request.speaker_state_summary}]")
+
+        prompt_text = request.user_transcript.strip() or "Respond concisely to the user."
+        if ctx_tags:
+            prompt_text = f"{' '.join(ctx_tags)} {prompt_text}"
+
+        content_items: list[dict[str, Any]] = [{"type": "input_text", "text": prompt_text}]
+        if request.user_audio_pcm16:
+            content_items.append(
+                {
+                    "type": "input_audio",
+                    "audio": base64.b64encode(request.user_audio_pcm16).decode("ascii"),
+                    "format": "pcm16",
+                }
+            )
+
+        return [
+            {
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "message",
+                    "role": "user",
+                    "content": content_items,
+                },
+            },
+            {
+                "type": "response.create",
+                "response": {
+                    "output_modalities": ["text", "audio"],
+                },
+            },
+        ]
+
+    async def _stream_realtime_ws(
+        self,
+        request: InferenceRequest,
+        cancel_event: asyncio.Event,
+        visual_scene: str = "",
+    ) -> AsyncIterator[AudioOutputChunk]:
+        async with self._ws_lock:
+            ws = await self._ensure_realtime_ws()
+            self._register_abort(request.epoch, self._drop_realtime_ws)
+
+            cursor_ms = 0.0
+            pending_text = ""
+            cancel_task = asyncio.create_task(cancel_event.wait())
+            recv_task: asyncio.Task[Any] | None = None
+            completed_cleanly = False
+
+            try:
+                for payload in self._build_turn_events(request, visual_scene=visual_scene):
+                    if cancel_event.is_set():
+                        return
+                    await ws.send(json.dumps(payload))
+
+                while not cancel_event.is_set():
+                    if recv_task is None:
+                        recv_task = asyncio.create_task(ws.recv())
+                    done, _ = await asyncio.wait(
+                        {recv_task, cancel_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if cancel_event.is_set() or cancel_task in done:
+                        return
+
+                    raw = recv_task.result()
+                    recv_task = None
+                    event = json.loads(raw) if isinstance(raw, (str, bytes)) else {}
+                    ev_type = event.get("type", "")
+
+                    if ev_type in (
+                        "response.output_text.delta",
+                        "response.output_audio_transcript.delta",
+                        "response.audio_transcript.delta",
+                        "response.text.delta",
+                    ):
+                        pending_text += str(event.get("delta", ""))
+                    elif ev_type in ("response.output_audio.delta", "response.audio.delta"):
+                        b64_audio = event.get("delta", "")
+                        pcm = base64.b64decode(b64_audio) if b64_audio else b""
+                        dur = pcm16_duration_ms(pcm, OUTPUT_SAMPLE_RATE)
+                        end_ms = cursor_ms + dur
+                        yield AudioOutputChunk(
+                            epoch=request.epoch,
+                            pcm24k_bytes=pcm,
+                            text_delta=pending_text,
+                            start_ms=round(cursor_ms, 3),
+                            end_ms=round(end_ms, 3),
+                            is_final=False,
+                        )
+                        cursor_ms = end_ms
+                        pending_text = ""
+                    elif ev_type in ("response.done", "response.audio.done"):
+                        completed_cleanly = True
+                        yield AudioOutputChunk(
+                            epoch=request.epoch,
+                            pcm24k_bytes=b"",
+                            text_delta=pending_text,
+                            start_ms=round(cursor_ms, 3),
+                            end_ms=round(cursor_ms, 3),
+                            is_final=True,
+                        )
+                        return
+                    elif ev_type == "error":
+                        raise RuntimeError(f"llama-server realtime error: {event}")
+            finally:
+                if recv_task is not None and not recv_task.done():
+                    recv_task.cancel()
+                if not cancel_task.done():
+                    cancel_task.cancel()
+                if not completed_cleanly:
+                    self._drop_realtime_ws()
+
+    async def _stream_http_sse(
+        self,
+        request: InferenceRequest,
+        cancel_event: asyncio.Event,
+    ) -> AsyncIterator[AudioOutputChunk]:
+        """Stream multimodal vision+audio+text via HTTP SSE with concurrent micro-clause TTS."""
+        if not self.piper.is_loaded and self._kokoro is None:
+            await self.warmup()
+
+        client = self._get_http()
+        messages = build_multimodal_messages(request, include_images=True)
+
+        if request.user_audio_pcm16:
+            wav_b64 = base64.b64encode(
+                pcm16_to_wav_bytes(request.user_audio_pcm16, request.sample_rate)
+            ).decode("ascii")
+            last_msg = messages[-1]
+            if isinstance(last_msg.get("content"), str):
+                last_msg["content"] = [{"type": "text", "text": last_msg["content"]}]
+            if isinstance(last_msg.get("content"), list):
+                last_msg["content"].append(
+                    {"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}}
+                )
+
+        body: dict[str, Any] = {
+            "model": self.model_name,
+            "messages": messages,
+            "stream": True,
+            "temperature": 0.0,
+            "max_tokens": int(request.metadata.get("max_tokens", 64)),
+            "reasoning": self.reasoning,
+            "chat_template_kwargs": {"enable_thinking": self.reasoning},
+        }
+
+        clause_queue: asyncio.Queue[str | None] = asyncio.Queue()
+        audio_queue: asyncio.Queue[AudioOutputChunk | BaseException | None] = asyncio.Queue()
+        splitter = ClauseSplitter(
+            min_clause_chars=5,
+            min_comma_chars=16,
+            max_clause_chars=96,
+            first_clause_words=4,
+        )
+
+        async def _http_producer() -> None:
+            saw_native_audio = False
+            cursor_ms = 0.0
+            try:
+                async with client.stream("POST", "/v1/chat/completions", json=body) as resp:
+                    resp.raise_for_status()
+                    self._register_abort(request.epoch, resp.aclose)
+                    async for line in resp.aiter_lines():
+                        if cancel_event.is_set():
+                            return
+                        if not line or not line.startswith("data:"):
+                            continue
+                        payload = line[5:].strip()
+                        if payload == "[DONE]":
+                            break
+                        data = json.loads(payload)
+                        choices = data.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        txt = delta.get("content") or ""
+                        audio_obj = delta.get("audio") or {}
+                        b64_pcm = audio_obj.get("data") or ""
+                        if b64_pcm:
+                            saw_native_audio = True
+                            pcm = base64.b64decode(b64_pcm)
+                            dur = pcm16_duration_ms(pcm, OUTPUT_SAMPLE_RATE)
+                            end_ms = cursor_ms + dur
+                            await audio_queue.put(
+                                AudioOutputChunk(
+                                    epoch=request.epoch,
+                                    pcm24k_bytes=pcm,
+                                    text_delta=txt,
+                                    start_ms=round(cursor_ms, 3),
+                                    end_ms=round(end_ms, 3),
+                                    is_final=False,
+                                )
+                            )
+                            cursor_ms = end_ms
+                        elif txt:
+                            for clause in splitter.push(txt):
+                                await clause_queue.put(clause)
+                    if not saw_native_audio:
+                        tail = splitter.flush()
+                        if tail and not cancel_event.is_set():
+                            await clause_queue.put(tail)
+                    else:
+                        await audio_queue.put(
+                            AudioOutputChunk(
+                                epoch=request.epoch,
+                                pcm24k_bytes=b"",
+                                text_delta="",
+                                start_ms=round(cursor_ms, 3),
+                                end_ms=round(cursor_ms, 3),
+                                is_final=True,
+                            )
+                        )
+                        await audio_queue.put(None)
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:
+                await audio_queue.put(exc)
+            finally:
+                await clause_queue.put(None)
+
+        async def _tts_consumer() -> None:
+            cursor_ms = 0.0
+            emitted_any = False
+            try:
+                while not cancel_event.is_set():
+                    clause = await clause_queue.get()
+                    if clause is None:
+                        break
+                    pcm = await self._fallback_tts(clause)
+                    if cancel_event.is_set():
+                        return
+                    for ch in slice_pcm_into_chunks(
+                        request.epoch,
+                        pcm,
+                        clause + " ",
+                        start_offset_ms=cursor_ms,
+                        chunk_duration_ms=40,
+                        mark_final=False,
+                    ):
+                        cursor_ms = ch.end_ms
+                        emitted_any = True
+                        await audio_queue.put(ch)
+                if emitted_any and not cancel_event.is_set():
+                    await audio_queue.put(
+                        AudioOutputChunk(
+                            epoch=request.epoch,
+                            pcm24k_bytes=b"",
+                            text_delta="",
+                            start_ms=round(cursor_ms, 3),
+                            end_ms=round(cursor_ms, 3),
+                            is_final=True,
+                        )
+                    )
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:
+                await audio_queue.put(exc)
+            finally:
+                await audio_queue.put(None)
+
+        prod_task = asyncio.create_task(_http_producer())
+        tts_task = asyncio.create_task(_tts_consumer())
+        self._register_abort(request.epoch, prod_task.cancel)
+        self._register_abort(request.epoch, tts_task.cancel)
+        cancel_task = asyncio.create_task(cancel_event.wait())
+        get_task: asyncio.Task[Any] | None = None
+
+        try:
+            while not cancel_event.is_set():
+                if get_task is None:
+                    get_task = asyncio.create_task(audio_queue.get())
+                done, _ = await asyncio.wait(
+                    {get_task, cancel_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if cancel_event.is_set() or cancel_task in done:
+                    return
+                item = get_task.result()
+                get_task = None
+                if item is None:
+                    return
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            if get_task is not None and not get_task.done():
+                get_task.cancel()
+            if not cancel_task.done():
+                cancel_task.cancel()
+            prod_task.cancel()
+            tts_task.cancel()
+
+    async def _fallback_tts(self, text: str) -> bytes:
+        if self.piper.is_loaded:
+            pcm = await asyncio.to_thread(self.piper.synthesize_pcm24k, text)
+            if pcm:
+                return pcm
+        if self._kokoro is not None:
+            try:
+                samples, sr = await asyncio.to_thread(
+                    self._kokoro.create,
+                    text,
+                    voice=self.tts_voice,
+                    speed=1.05,
+                    lang="en-us",
+                )
+                pcm = float32_to_pcm16_bytes(np.asarray(samples, dtype=np.float32))
+                if int(sr) != OUTPUT_SAMPLE_RATE:
+                    pcm = resample_linear_pcm16(pcm, int(sr), OUTPUT_SAMPLE_RATE)
+                return pcm
+            except Exception:
+                pass
+        return synthesize_formant_speech_pcm24k(text, sample_rate=OUTPUT_SAMPLE_RATE)
+
+    async def stream_response(self, request: InferenceRequest) -> AsyncIterator[AudioOutputChunk]:
+        cancel_event = self._ensure_epoch_state(request.epoch)
+        try:
+            digest = self._hash_keyframes(request.keyframes_jpeg)
+            has_cached_scene = bool(
+                request.keyframes_jpeg
+                and digest == self._latest_visual_digest
+                and self._latest_visual_scene
+            )
+            use_ws = self.prefer_realtime_ws and (not request.keyframes_jpeg or has_cached_scene)
+            scene_text = self._latest_visual_scene if has_cached_scene else ""
+
+            if request.keyframes_jpeg and not has_cached_scene:
+                # Speculatively cache for subsequent turns without blocking current turn
+                self.trigger_speculative_visual_update(request.keyframes_jpeg, request.face_state_summary)
+
+            if use_ws:
+                try:
+                    async for chunk in self._stream_realtime_ws(
+                        request, cancel_event, visual_scene=scene_text
+                    ):
+                        if self.is_epoch_cancelled(request.epoch):
+                            return
+                        yield chunk
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    if self.is_epoch_cancelled(request.epoch):
+                        return
+
+            async for chunk in self._stream_http_sse(request, cancel_event):
+                if self.is_epoch_cancelled(request.epoch):
+                    return
+                yield chunk
+        except asyncio.CancelledError:
+            await self.cancel(request.epoch)
+            raise
+        finally:
+            self._clear_epoch_state(request.epoch)
+
+    async def health(self) -> dict[str, Any]:
+        await self.warmup()
+        fallback_bin = resolve_repo_path("models/bin/llama-server.exe")
+        return {
+            "engine": self.name,
+            "status": "ready" if self._server_reachable else "server_offline",
+            "endpoint": self.endpoint,
+            "ws_endpoint": self.ws_endpoint,
+            "server_reachable": self._server_reachable,
+            "ws_warm_connected": self._ws is not None,
+            "latest_visual_scene": self._latest_visual_scene,
+            "reasoning": self.reasoning,
+            "piper_loaded": self.piper.is_loaded,
+            "kokoro_loaded": self._kokoro is not None,
+            "model_exists": self.model_path.is_file(),
+            "mmproj_exists": self.mmproj_path.is_file(),
+            "llama_server_exists": self.llama_server_bin.is_file() or fallback_bin.is_file(),
+            **self.local_env_summary(),
+        }
+
+    async def close(self) -> None:
+        if self._vision_task is not None and not self._vision_task.done():
+            self._vision_task.cancel()
+        self._drop_realtime_ws()
+        await super().close()
+        if self._http is not None and not self._http.is_closed:
+            await self._http.aclose()

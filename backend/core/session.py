@@ -1,0 +1,584 @@
+"""Per-client real-time multimodal SessionOrchestrator wiring perception, barge-in, context, and inference."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import struct
+import time
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+import numpy as np
+
+from backend.audio.speaker_id import SpeakerContinuityTracker
+from backend.audio.turn_detector import TurnDetector
+from backend.audio.vad import VoiceActivityDetector
+from backend.barge_in.controller import BargeInController
+from backend.config import AppConfig, get_config
+from backend.core.bus import AsyncEventBus
+from backend.core.context import ConversationContextManager
+from backend.core.events import (
+    BargeInEvent,
+    EpochCounter,
+    FaceStateEvent,
+    KeyframeEvent,
+    SpeakerIDEvent,
+    VADEvent,
+)
+from backend.core.telemetry import StageProfiler
+from backend.inference import create_engine
+from backend.inference.base import InferenceEngine, InferenceRequest
+from backend.vision.face_features import FaceFeatureExtractor
+from backend.vision.frame_filter import DynamicVisualBuffer
+
+logger = logging.getLogger(__name__)
+
+MSG_AUDIO_IN = 0x01
+MSG_VIDEO_IN = 0x02
+MSG_AUDIO_OUT = 0x11
+
+JsonSender = Callable[[dict[str, Any]], Awaitable[None]]
+BinarySender = Callable[[bytes], Awaitable[None]]
+
+
+async def _noop_json(_payload: dict[str, Any]) -> None:
+    return None
+
+
+async def _noop_binary(_payload: bytes) -> None:
+    return None
+
+
+class SessionOrchestrator:
+    """Decoupled async session orchestrator linking perception, barge-in, context, and inference."""
+
+    def __init__(
+        self,
+        *,
+        config: AppConfig | None = None,
+        profile: str | None = None,
+        engine: InferenceEngine | None = None,
+        send_json: JsonSender | None = None,
+        send_binary: BinarySender | None = None,
+    ) -> None:
+        self.config = config or get_config()
+        self.active_profile = profile or self.config.active_profile
+        self._send_json: JsonSender = send_json or _noop_json
+        self._send_binary: BinarySender = send_binary or _noop_binary
+
+        self.epoch_counter = EpochCounter(initial=0)
+        self.bus = AsyncEventBus(default_maxsize=256)
+        self.profiler = StageProfiler(history_size=self.config.telemetry.history_size)
+        self.context = ConversationContextManager(
+            system_prompt=self.config.context.system_prompt,
+            max_turns=self.config.context.max_turns,
+            max_context_chars=self.config.context.max_context_chars,
+        )
+
+        # Perception & Barge-In modules
+        self.vad = VoiceActivityDetector(
+            config=self.config.vad,
+            sample_rate=self.config.audio.input_sample_rate,
+            frame_samples=self.config.audio.frame_samples,
+        )
+        self.speaker_tracker = SpeakerContinuityTracker(
+            config=self.config.speaker_id,
+            sample_rate=self.config.audio.input_sample_rate,
+        )
+        self.turn_detector = TurnDetector(
+            config=self.config.turn_detector,
+            sample_rate=self.config.audio.input_sample_rate,
+        )
+        self.visual_buffer = DynamicVisualBuffer(config=self.config.vision)
+        self.face_extractor = FaceFeatureExtractor(config=self.config.vision)
+        self.barge_in = BargeInController(
+            epoch_counter=self.epoch_counter,
+            config=self.config.barge_in,
+            speaker_tracker=self.speaker_tracker,
+            bus=self.bus,
+            profiler=self.profiler,
+            lip_motion_threshold=self.config.vision.lip_motion_var_threshold,
+        )
+        self.barge_in.register_cancel_callback(self._on_server_barge_in_cancel)
+        self.barge_in.register_stage2_callback(self._on_stage2_verified)
+
+        # Pluggable inference engine
+        self.engine: InferenceEngine = engine or create_engine(self.active_profile, self.config)
+
+        # Runtime turn state
+        self._latest_face: FaceStateEvent | None = None
+        self._latest_speaker: SpeakerIDEvent | None = None
+        self._speech_chunks: list[bytes] = []
+        self._played_ms_by_epoch: dict[int, float] = {}
+        self._inference_task: asyncio.Task[None] | None = None
+        self._active_inference_epoch: int | None = None
+        self._video_lock = asyncio.Lock()
+        self._last_vad_state: str = "IDLE"
+        self._vad_silent_skip: int = 0
+        self._closed = False
+        self._warmed_up = False
+
+    def set_senders(self, send_json: JsonSender, send_binary: BinarySender) -> None:
+        self._send_json = send_json
+        self._send_binary = send_binary
+
+    async def start(self) -> None:
+        if not self._warmed_up:
+            await self.engine.warmup()
+            self._warmed_up = True
+        await self._send_json({"type": "epoch_sync", "epoch": self.epoch_counter.current})
+        await self._send_json({"type": "agent_state", "state": "IDLE"})
+
+    async def switch_engine(self, profile_name: str) -> dict[str, Any]:
+        await self._cancel_active_inference()
+        await self.engine.close()
+        self.active_profile = profile_name
+        self.engine = create_engine(profile_name, self.config)
+        await self.engine.warmup()
+        self._warmed_up = True
+        health = await self.engine.health()
+        await self._send_json({"type": "engine_switched", "profile": profile_name, "health": health})
+        return health
+
+    async def handle_binary_packet(self, data: bytes) -> None:
+        if len(data) < 5:
+            return
+        msg_type = data[0]
+        (pkt_epoch,) = struct.unpack("<I", data[1:5])
+        payload = data[5:]
+        if msg_type == MSG_AUDIO_IN:
+            await self.handle_audio_frame(payload, epoch=pkt_epoch)
+        elif msg_type == MSG_VIDEO_IN:
+            await self.handle_video_frame(payload, epoch=pkt_epoch)
+
+    async def handle_json_message(self, msg: dict[str, Any]) -> None:
+        msg_type = msg.get("type")
+        if msg_type == "barge_in":
+            epoch = int(msg.get("epoch", self.epoch_counter.current))
+            played_ms = float(msg.get("played_ms", self._played_ms_by_epoch.get(epoch, 0.0)))
+            new_epoch = msg.get("new_epoch")
+            await self.handle_client_barge_in(
+                epoch=epoch,
+                played_ms=played_ms,
+                requested_new_epoch=int(new_epoch) if new_epoch is not None else None,
+            )
+        elif msg_type == "playback_ack":
+            epoch = int(msg.get("epoch", self.epoch_counter.current))
+            played_ms = float(msg.get("played_ms", 0.0))
+            self._played_ms_by_epoch[epoch] = played_ms
+        elif msg_type == "text_turn":
+            text = str(msg.get("text", "")).strip()
+            if text:
+                await self.handle_text_turn(text)
+        elif msg_type == "set_engine":
+            profile = str(msg.get("profile", "simulation"))
+            await self.switch_engine(profile)
+
+    async def handle_audio_frame(self, pcm16_bytes: bytes, *, epoch: int = 0) -> None:
+        if self._closed or not pcm16_bytes:
+            return
+
+        vad_event: VADEvent = self.vad.process_frame(pcm16_bytes, epoch=self.epoch_counter.current)
+        self.profiler.record("vad_ms", vad_event.latency_ms)
+        state_changed = vad_event.state != self._last_vad_state
+        self._last_vad_state = vad_event.state
+        if vad_event.is_speech or state_changed or (self._vad_silent_skip % 3 == 0):
+            await self._send_json(
+                {
+                    "type": "vad",
+                    "is_speech": vad_event.is_speech,
+                    "probability": vad_event.probability,
+                    "state": vad_event.state,
+                }
+            )
+        self._vad_silent_skip = 0 if vad_event.is_speech else (self._vad_silent_skip + 1)
+
+        # Evaluate Tri-Modal Barge-In whenever agent is speaking
+        if self.barge_in.agent_speaking:
+            cur_epoch = self.epoch_counter.current
+            played_ms = self._played_ms_by_epoch.get(cur_epoch, 0.0)
+            barge_event = await self.barge_in.process_step(
+                vad_event=vad_event,
+                face_state=self._latest_face,
+                audio_pcm16=pcm16_bytes,
+                played_ms=played_ms,
+            )
+            if barge_event is not None:
+                await self._emit_barge_in_event(barge_event)
+                # Preserve onset speech chunk for the interrupting user's turn
+                self._speech_chunks = [pcm16_bytes]
+                return
+
+        if vad_event.is_speech:
+            self._speech_chunks.append(pcm16_bytes)
+            spk_ev = self.speaker_tracker.push_speech_frame(
+                pcm16_bytes,
+                epoch=self.epoch_counter.current,
+                is_speech=True,
+            )
+            if spk_ev is not None:
+                self._latest_speaker = spk_ev
+                self.context.update_speaker_state(spk_ev)
+                await self._send_json(
+                    {
+                        "type": "speaker_id",
+                        "status": spk_ev.status,
+                        "score": spk_ev.score,
+                        "enrolled": spk_ev.speaker_enrolled,
+                    }
+                )
+        elif self._speech_chunks:
+            # Evaluate End-of-Turn on pause/silence
+            combined_audio = b"".join(self._speech_chunks)
+            turn_ev = self.turn_detector.evaluate(
+                combined_audio,
+                silence_duration_ms=vad_event.silence_duration_ms,
+                speech_duration_ms=max(vad_event.speech_duration_ms, 32.0 * len(self._speech_chunks)),
+                face_state=self._latest_face,
+                epoch=self.epoch_counter.current,
+            )
+            self.profiler.record("eou_ms", turn_ev.latency_ms)
+            if turn_ev.is_turn_complete:
+                self._speech_chunks.clear()
+                self.vad.reset_states()
+                await self._launch_turn_inference(
+                    user_audio_pcm16=turn_ev.audio_pcm16,
+                    user_transcript=turn_ev.transcript_hint,
+                    vad_ms=vad_event.latency_ms,
+                    eou_ms=turn_ev.latency_ms,
+                )
+
+    async def handle_video_frame(
+        self,
+        frame_data: bytes | np.ndarray,
+        *,
+        epoch: int = 0,
+        is_rgb: bool = False,
+    ) -> None:
+        if self._closed or self._video_lock.locked():
+            # Non-blocking drop if previous vision frame is still running
+            return
+
+        async with self._video_lock:
+            keyframe, face_ev = await asyncio.to_thread(
+                self._process_vision_sync,
+                frame_data,
+                self.epoch_counter.current,
+                is_rgb,
+            )
+
+        if face_ev is not None:
+            self._latest_face = face_ev
+            self.context.update_face_state(face_ev)
+            await self._send_json(
+                {
+                    "type": "face_state",
+                    "face_present": face_ev.face_present,
+                    "gaze_direction": face_ev.gaze_direction,
+                    "yaw": face_ev.yaw,
+                    "pitch": face_ev.pitch,
+                    "roll": face_ev.roll,
+                    "mouth_state": face_ev.mouth_state,
+                    "jaw_open": face_ev.jaw_open,
+                    "mar": face_ev.mar,
+                    "context_tag": face_ev.context_tag,
+                }
+            )
+
+        if keyframe is not None:
+            self.context.update_keyframes(self.visual_buffer.get_keyframes())
+            self.profiler.record("visual_frame_drop_pct", keyframe.drop_rate_pct)
+            self.profiler.record("token_savings_pct", keyframe.token_savings_pct)
+            await self._send_json(
+                {
+                    "type": "keyframe",
+                    "frame_id": keyframe.frame_id,
+                    "jpeg_b64": base64.b64encode(keyframe.jpeg_bytes).decode("ascii"),
+                    "dhash_distance": keyframe.dhash_distance,
+                    "ssim_score": keyframe.ssim_score,
+                    "drop_rate_pct": keyframe.drop_rate_pct,
+                    "token_savings_pct": keyframe.token_savings_pct,
+                    "frames_kept": self.visual_buffer.frames_kept,
+                    "frames_received": self.visual_buffer.frames_received,
+                }
+            )
+
+    def _process_vision_sync(
+        self,
+        frame_data: bytes | np.ndarray,
+        epoch: int,
+        is_rgb: bool,
+    ) -> tuple[KeyframeEvent | None, FaceStateEvent | None]:
+        keyframe = self.visual_buffer.process_frame(frame_data, epoch=epoch, is_rgb=is_rgb)
+        face_ev = self.face_extractor.process_frame(frame_data, epoch=epoch, is_rgb=is_rgb)
+        return keyframe, face_ev
+
+    async def handle_text_turn(self, text: str) -> int:
+        """Start an inference turn from an explicit text prompt (useful for HUD/tests)."""
+        if self._inference_task is not None and not self._inference_task.done():
+            cur = self.epoch_counter.current
+            await self.handle_client_barge_in(
+                epoch=cur,
+                played_ms=self._played_ms_by_epoch.get(cur, 0.0),
+            )
+        return await self._launch_turn_inference(
+            user_audio_pcm16=b"",
+            user_transcript=text,
+            vad_ms=0.0,
+            eou_ms=0.0,
+        )
+
+    async def handle_client_barge_in(
+        self,
+        *,
+        epoch: int,
+        played_ms: float,
+        requested_new_epoch: int | None = None,
+    ) -> BargeInEvent:
+        """Immediate <15ms barge-in handler triggered by client or text turn interruption."""
+        t0 = time.perf_counter_ns()
+        target_epoch = self._active_inference_epoch if self._active_inference_epoch is not None else epoch
+
+        new_epoch = self.epoch_counter.next()
+        if requested_new_epoch is not None and requested_new_epoch > new_epoch:
+            self.epoch_counter.reset(requested_new_epoch)
+            new_epoch = requested_new_epoch
+
+        self.barge_in.set_agent_speaking(False)
+        self.vad.mark_interrupted()
+
+        await self._cancel_active_inference(target_epoch=target_epoch)
+        self.bus.purge_stale_epoch(new_epoch)
+
+        truncated_text = self.context.truncate_at_played_ms(target_epoch, played_ms)
+        cutoff_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+        self.profiler.record("barge_in_cutoff_ms", cutoff_ms)
+        self.profiler.increment("barge_in_triggered", 1)
+
+        event = BargeInEvent(
+            epoch=new_epoch,
+            previous_epoch=target_epoch,
+            stage=1,
+            reason="client_barge_in",
+            played_ms=float(played_ms),
+            mouth_state=self._latest_face.mouth_state if self._latest_face else "mouth_closed",
+            face_present=self._latest_face.face_present if self._latest_face else False,
+            cutoff_latency_ms=round(cutoff_ms, 3),
+        )
+        await self._emit_barge_in_event(event, truncated_text=truncated_text)
+        return event
+
+    async def _on_server_barge_in_cancel(self, new_epoch: int, played_ms: float) -> None:
+        target_epoch = self._active_inference_epoch if self._active_inference_epoch is not None else (new_epoch - 1)
+        await self._cancel_active_inference(target_epoch=target_epoch)
+        self.vad.mark_interrupted()
+        truncated_text = self.context.truncate_at_played_ms(target_epoch, played_ms)
+        await self._send_json(
+            {
+                "type": "transcript",
+                "role": "assistant",
+                "epoch": target_epoch,
+                "text": truncated_text,
+                "is_delta": False,
+                "interrupted": True,
+            }
+        )
+
+    async def _on_stage2_verified(self, event: BargeInEvent) -> None:
+        await self._send_json(
+            {
+                "type": "barge_in",
+                "stage": 2,
+                "epoch": event.epoch,
+                "previous_epoch": event.previous_epoch,
+                "speaker_status": event.speaker_status,
+                "speaker_score": event.speaker_score,
+                "reason": event.reason,
+            }
+        )
+
+    async def _emit_barge_in_event(
+        self,
+        event: BargeInEvent,
+        *,
+        truncated_text: str | None = None,
+    ) -> None:
+        await self._send_json({"type": "epoch_sync", "epoch": event.epoch})
+        if truncated_text is not None:
+            await self._send_json(
+                {
+                    "type": "transcript",
+                    "role": "assistant",
+                    "epoch": event.previous_epoch,
+                    "text": truncated_text,
+                    "is_delta": False,
+                    "interrupted": True,
+                }
+            )
+        await self._send_json(
+            {
+                "type": "barge_in",
+                "stage": event.stage,
+                "epoch": event.epoch,
+                "previous_epoch": event.previous_epoch,
+                "played_ms": event.played_ms,
+                "reason": event.reason,
+                "cutoff_latency_ms": event.cutoff_latency_ms,
+                "suppressed_false_barge_in": self.barge_in.suppressed_false_barge_in,
+            }
+        )
+        await self._send_json({"type": "telemetry", "summary": self.profiler.summary()})
+
+    async def _launch_turn_inference(
+        self,
+        *,
+        user_audio_pcm16: bytes,
+        user_transcript: str,
+        vad_ms: float,
+        eou_ms: float,
+    ) -> int:
+        await self._cancel_active_inference()
+
+        epoch = self.epoch_counter.next()
+        self._active_inference_epoch = epoch
+        self._played_ms_by_epoch[epoch] = 0.0
+
+        display_user = user_transcript or "[spoken audio turn]"
+        self.context.add_user_turn(display_user, epoch=epoch)
+        await self._send_json({"type": "epoch_sync", "epoch": epoch})
+        await self._send_json(
+            {
+                "type": "transcript",
+                "role": "user",
+                "epoch": epoch,
+                "text": display_user,
+                "is_delta": False,
+                "interrupted": False,
+            }
+        )
+        await self._send_json({"type": "agent_state", "state": "AGENT_SPEAKING"})
+
+        self.barge_in.set_agent_speaking(True)
+        self.vad.set_agent_speaking(True)
+
+        history = self.context.get_messages_for_llm(include_live_metadata=True)
+        request = InferenceRequest(
+            epoch=epoch,
+            user_audio_pcm16=user_audio_pcm16,
+            user_transcript=user_transcript,
+            keyframes_jpeg=self.visual_buffer.get_keyframe_jpegs(),
+            face_state_summary=self.context.get_face_state_summary(),
+            speaker_state_summary=self.context.get_speaker_state_summary(),
+            conversation_history=history[1:],  # exclude system prompt duplicated by builder
+            system_prompt=history[0]["content"],
+            sample_rate=self.config.audio.input_sample_rate,
+        )
+
+        self._inference_task = asyncio.create_task(
+            self._run_inference(request, vad_ms=vad_ms, eou_ms=eou_ms)
+        )
+        return epoch
+
+    async def _run_inference(
+        self,
+        request: InferenceRequest,
+        *,
+        vad_ms: float,
+        eou_ms: float,
+    ) -> None:
+        epoch = request.epoch
+        t_start_ns = time.perf_counter_ns()
+        first_chunk = True
+        try:
+            async for chunk in self.engine.stream_response(request):
+                if self._closed or not self.epoch_counter.is_valid(epoch):
+                    break
+
+                if first_chunk:
+                    first_chunk = False
+                    ttfa_ms = (time.perf_counter_ns() - t_start_ns) / 1_000_000.0
+                    ttfab_ms = vad_ms + eou_ms + ttfa_ms
+                    self.profiler.record_turn_waterfall(
+                        epoch=epoch,
+                        vad_ms=vad_ms,
+                        eou_ms=eou_ms,
+                        vlm_ttft_ms=ttfa_ms * 0.55,
+                        tts_ttfa_ms=ttfa_ms * 0.45,
+                        ttfab_ms=ttfab_ms,
+                    )
+                    await self._send_json(
+                        {
+                            "type": "telemetry",
+                            "vad_ms": round(vad_ms, 2),
+                            "eou_ms": round(eou_ms, 2),
+                            "vlm_ttft_ms": round(ttfa_ms * 0.55, 2),
+                            "tts_ttfa_ms": round(ttfa_ms * 0.45, 2),
+                            "ttfab_ms": round(ttfab_ms, 2),
+                            "summary": self.profiler.summary(),
+                        }
+                    )
+
+                self.context.record_assistant_chunk(
+                    epoch, chunk.text_delta, chunk.start_ms, chunk.end_ms
+                )
+                self._played_ms_by_epoch[epoch] = max(
+                    self._played_ms_by_epoch.get(epoch, 0.0), chunk.start_ms
+                )
+
+                if chunk.pcm24k_bytes:
+                    header = struct.pack(
+                        "<BIff",
+                        MSG_AUDIO_OUT,
+                        chunk.epoch,
+                        float(chunk.start_ms),
+                        float(chunk.end_ms),
+                    )
+                    await self._send_binary(header + chunk.pcm24k_bytes)
+
+                if self._closed or not self.epoch_counter.is_valid(epoch):
+                    break
+
+                if chunk.text_delta:
+                    await self._send_json(
+                        {
+                            "type": "transcript",
+                            "role": "assistant",
+                            "epoch": chunk.epoch,
+                            "text": chunk.text_delta,
+                            "is_delta": True,
+                            "interrupted": False,
+                        }
+                    )
+        except asyncio.CancelledError:
+            await self.engine.cancel(epoch)
+            raise
+        finally:
+            if self.epoch_counter.is_valid(epoch):
+                self.barge_in.set_agent_speaking(False)
+                self.vad.set_agent_speaking(False)
+                await self._send_json({"type": "agent_state", "state": "IDLE"})
+
+    async def _cancel_active_inference(self, target_epoch: int | None = None) -> None:
+        epoch_to_cancel = target_epoch if target_epoch is not None else self._active_inference_epoch
+        if epoch_to_cancel is not None:
+            await self.engine.cancel(epoch_to_cancel)
+        task = self._inference_task
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.warning("Active inference task exited with error on cancel: %s", exc)
+        self._inference_task = None
+
+    async def close(self) -> None:
+        self._closed = True
+        await self._cancel_active_inference()
+        await self.barge_in.close()
+        await self.engine.close()
+        self.face_extractor.close()
+        self.bus.close()

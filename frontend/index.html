@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AURA-RT // Real-Time Multimodal Voice Agent</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-pulse" id="connection-dot"></div>
+      <div>
+        <h1>AURA-RT <span class="tag">SUB-500MS MULTIMODAL</span></h1>
+        <p class="subtitle">Event-Driven Video + Audio Voice Agent &amp; AV-VAD Telemetry HUD</p>
+      </div>
+    </div>
+
+    <div class="controls">
+      <label class="control-group">
+        <span>Transport</span>
+        <select id="transport-select">
+          <option value="webrtc">WebRTC (aiortc)</option>
+          <option value="ws" selected>WebSocket (Full-Duplex)</option>
+        </select>
+      </label>
+
+      <label class="control-group">
+        <span>Engine</span>
+        <select id="engine-select">
+          <option value="simulation" selected>SimulationEngine</option>
+          <option value="lfm3_omni">LFM3-Omni-2B</option>
+          <option value="amphion_duplex">AmphionLive-0.6B</option>
+          <option value="cascaded">Cascaded VLM+TTS</option>
+        </select>
+      </label>
+
+      <button id="btn-connect" class="btn btn-primary">Connect</button>
+      <button id="btn-mute" class="btn btn-secondary" disabled>Mute Mic</button>
+      <button id="btn-barge-in" class="btn btn-danger" disabled>Simulate Barge-In</button>
+      <span id="conn-badge" class="pill pill-muted">DISCONNECTED</span>
+    </div>
+  </header>
+
+  <main class="hud-grid">
+    <!-- Left Column: Webcam + Face Telemetry + Keyframe Strip -->
+    <section class="column">
+      <article class="card">
+        <div class="card-header">
+          <h2>Webcam &amp; Face Perception</h2>
+          <span id="face-present-badge" class="pill pill-muted">NO FACE</span>
+        </div>
+        <div class="video-stage">
+          <video id="webcam-video" autoplay playsinline muted></video>
+          <canvas id="face-overlay" width="640" height="480"></canvas>
+          <div class="overlay-badges">
+            <span id="gaze-badge" class="hud-badge">Gaze: user_away</span>
+            <span id="mouth-badge" class="hud-badge">Mouth: mouth_closed</span>
+            <span id="speaker-badge" class="hud-badge">Speaker: enrolling (0.00)</span>
+          </div>
+        </div>
+        <div class="pose-strip">
+          <div><span>Yaw</span><strong id="pose-yaw">0.0°</strong></div>
+          <div><span>Pitch</span><strong id="pose-pitch">0.0°</strong></div>
+          <div><span>Roll</span><strong id="pose-roll">0.0°</strong></div>
+          <div><span>MAR / Jaw</span><strong id="pose-mar">0.00 / 0.00</strong></div>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-header">
+          <h2>Dynamic Visual Keyframe Buffer</h2>
+          <span class="pill pill-accent" id="visual-savings-pill">Tokens Saved: 0.0%</span>
+        </div>
+        <div class="kpi-row">
+          <div class="kpi">
+            <span>Frame Drop %</span>
+            <strong id="kpi-drop-pct">0.0%</strong>
+          </div>
+          <div class="kpi">
+            <span>Kept / Recv</span>
+            <strong id="kpi-frames-ratio">0 / 0</strong>
+          </div>
+          <div class="kpi">
+            <span>Token Savings</span>
+            <strong id="kpi-token-savings">0.0%</strong>
+          </div>
+        </div>
+        <div id="keyframe-strip" class="keyframe-strip">
+          <div class="empty-state">Awaiting salient keyframes (384×384)...</div>
+        </div>
+      </article>
+    </section>
+
+    <!-- Center Column: Interactive Avatar Stage + AV-VAD Waveform -->
+    <section class="column">
+      <article class="card avatar-card">
+        <div class="card-header">
+          <h2>Interactive Agent Avatar Stage</h2>
+          <div class="avatar-header-actions">
+            <button id="btn-test-avatar" class="btn btn-xs">Test Avatar</button>
+            <span id="agent-state-pill" class="pill pill-muted">IDLE</span>
+          </div>
+        </div>
+        <div id="avatar-stage" class="avatar-stage">
+          <canvas id="avatar-canvas" width="420" height="420"></canvas>
+          <div class="avatar-meta">
+            <span id="avatar-eyes-badge">Eyes: Center</span>
+            <span id="avatar-mouth-badge">Mouth: Closed</span>
+            <span id="epoch-badge">Epoch: 0</span>
+            <span id="rms-badge">RMS: 0.00</span>
+            <span id="played-ms-badge">Played: 0 ms</span>
+          </div>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-header">
+          <h2>AV-VAD &amp; Barge-In Monitor</h2>
+          <span id="vad-state-pill" class="pill pill-muted">IDLE</span>
+        </div>
+        <canvas id="vad-canvas" width="600" height="110"></canvas>
+        <div class="kpi-row">
+          <div class="kpi">
+            <span>VAD Prob</span>
+            <strong id="kpi-vad-prob">0.00</strong>
+          </div>
+          <div class="kpi">
+            <span>Suppressed False</span>
+            <strong id="kpi-suppressed">0</strong>
+          </div>
+          <div class="kpi">
+            <span>Last Cutoff</span>
+            <strong id="kpi-last-cutoff">-- ms</strong>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <!-- Right Column: Latency Waterfall + Conversation Transcript -->
+    <section class="column">
+      <article class="card">
+        <div class="card-header">
+          <h2>Latency Waterfall &amp; Percentiles</h2>
+          <span id="ttfab-target-pill" class="pill pill-ok">Target &lt;500 ms</span>
+        </div>
+        <div class="waterfall">
+          <div class="wf-row">
+            <span>VAD</span>
+            <div class="wf-track"><div id="wf-vad" class="wf-bar bar-vad"></div></div>
+            <strong id="val-vad">-- ms</strong>
+          </div>
+          <div class="wf-row">
+            <span>EOU</span>
+            <div class="wf-track"><div id="wf-eou" class="wf-bar bar-eou"></div></div>
+            <strong id="val-eou">-- ms</strong>
+          </div>
+          <div class="wf-row">
+            <span>VLM/Omni</span>
+            <div class="wf-track"><div id="wf-vlm" class="wf-bar bar-vlm"></div></div>
+            <strong id="val-vlm">-- ms</strong>
+          </div>
+          <div class="wf-row">
+            <span>TTS TTFA</span>
+            <div class="wf-track"><div id="wf-tts" class="wf-bar bar-tts"></div></div>
+            <strong id="val-tts">-- ms</strong>
+          </div>
+          <div class="wf-row">
+            <span>TTFAB Total</span>
+            <div class="wf-track"><div id="wf-ttfab" class="wf-bar bar-ttfab"></div></div>
+            <strong id="val-ttfab">-- ms</strong>
+          </div>
+        </div>
+        <div class="kpi-row">
+          <div class="kpi">
+            <span>TTFAB P50 / P95</span>
+            <strong id="kpi-ttfab-p">-- / -- ms</strong>
+          </div>
+          <div class="kpi">
+            <span>Barge-In P50 / P95</span>
+            <strong id="kpi-barge-p">-- / -- ms</strong>
+          </div>
+        </div>
+      </article>
+
+      <article class="card transcript-card">
+        <div class="card-header">
+          <h2>Live Conversation &amp; Truncation Log</h2>
+          <button id="btn-clear-log" class="btn btn-xs">Clear</button>
+        </div>
+        <div id="transcript-log" class="transcript-log"></div>
+        <form id="text-turn-form" class="prompt-form">
+          <input
+            id="text-prompt-input"
+            type="text"
+            placeholder="Send a text turn to test streaming + barge-in..."
+            autocomplete="off"
+          />
+          <button type="submit" class="btn btn-primary btn-sm">Send</button>
+        </form>
+      </article>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+  <script src="/avatar.js"></script>
+</body>
+</html>

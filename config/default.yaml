@@ -1,0 +1,126 @@
+# Real-Time Multimodal Voice Agent Configuration
+# All model and cache paths are strictly relative to the repository root (models/).
+
+active_profile: "simulation"
+
+paths:
+  models_dir: "models"
+  hf_cache_dir: "models/hf_cache"
+  torch_cache_dir: "models/torch_cache"
+  xdg_cache_dir: "models/cache"
+
+audio:
+  input_sample_rate: 16000
+  output_sample_rate: 24000
+  frame_duration_ms: 32
+  frame_samples: 512
+  channels: 1
+
+vad:
+  backend: "auto" # auto | ten_vad | silero_v6 | energy
+  ten_vad_model: "models/vad/ten_vad.onnx"
+  silero_model: "models/vad/silero_vad.onnx"
+  threshold: 0.50
+  neg_threshold: 0.35
+  min_speech_frames: 2
+  min_silence_ms: 140
+  energy_threshold_db: -40.0
+
+speaker_id:
+  enabled: true
+  model_path: "models/speaker/3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx"
+  num_threads: 2
+  enroll_min_ms: 600
+  ema_alpha: 0.25
+  window_ms: 320
+  same_speaker_threshold: 0.55
+  different_speaker_threshold: 0.45
+
+turn_detector:
+  enabled: true
+  model_path: "models/turn/smart_turn_v3.onnx"
+  eou_threshold: 0.50
+  silence_ms_mouth_closed: 120
+  silence_ms_mouth_open: 450
+  silence_ms_default: 220
+
+vision:
+  frame_width: 384
+  frame_height: 384
+  dhash_threshold: 6
+  ssim_threshold: 0.90
+  motion_threshold: 0.035
+  max_keyframes: 3
+  min_keyframe_interval_ms: 250
+  raw_tokens_per_frame: 1024
+  kept_tokens_per_frame: 256
+  jpeg_quality: 82
+  mobileclip_model: "models/vision/mobileclip2_s0.onnx"
+  mobileclip_similarity_threshold: 0.92
+  face_landmarker_model: "models/vision/face_landmarker.task"
+  jaw_open_threshold: 0.14
+  mar_open_threshold: 0.22
+  lip_motion_var_threshold: 0.0025
+
+barge_in:
+  enabled: true
+  onset_frames_required: 2
+  stage2_verify_delay_ms: 350
+  require_mouth_when_face_present: true
+  suppress_bystander_after_verify: false
+
+context:
+  max_turns: 16
+  max_context_chars: 12000
+  system_prompt: >-
+    You are a fast, helpful, real-time multimodal voice assistant.
+    Keep responses concise, natural for spoken audio, and grounded in live visual cues.
+
+telemetry:
+  history_size: 500
+
+server:
+  host: "127.0.0.1"
+  port: 8000
+  cors_origins:
+    - "*"
+
+profiles:
+  lfm3_omni:
+    engine: "lfm3_omni"
+    model_path: "models/lfm3/LFM3-Omni-2B-Q8_0.gguf"
+    mmproj_path: "models/lfm3/mmproj-LFM3-Omni-2B-F16.gguf"
+    llama_server_bin: "models/bin/llama-server.exe"
+    endpoint: "http://127.0.0.1:8081"
+    ws_endpoint: "ws://127.0.0.1:8081/v1/realtime"
+    reasoning: false
+    n_gpu_layers: -1
+    ctx_size: 8192
+
+  amphion_duplex:
+    engine: "amphion_duplex"
+    duplex_model_dir: "models/amphion/AmphionLive-1.0-0.6B"
+    vision_model_path: "models/lfm3/LFM3-VL-2B-Q8_0.gguf"
+    duplex_ws_endpoint: "ws://127.0.0.1:8082/ws/duplex"
+    vision_endpoint: "http://127.0.0.1:8081/v1/chat/completions"
+    duplex_clock_ms: 80
+
+  cascaded:
+    engine: "cascaded"
+    asr_model_dir: "models/asr"
+    vlm_endpoint: "http://127.0.0.1:8081/v1/chat/completions"
+    vlm_model: "local-vlm"
+    enable_thinking: false
+    tts_backend: "kokoro"
+    tts_model_path: "models/tts/kokoro-v1.0.onnx"
+    tts_voices_path: "models/tts/voices-v1.0.bin"
+    tts_voice: "af_heart"
+    magpie_endpoint: "http://127.0.0.1:8083/v1/audio/speech"
+
+  simulation:
+    engine: "simulation"
+    simulated_ttfa_ms: 45
+    chunk_duration_ms: 40
+    tts_model_path: "models/tts/kokoro-v1.0.onnx"
+    tts_voices_path: "models/tts/voices-v1.0.bin"
+    use_kokoro_if_available: true

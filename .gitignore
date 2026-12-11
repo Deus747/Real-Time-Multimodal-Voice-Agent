@@ -1,0 +1,26 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches & artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# Self-contained local model weights & caches (keep directory placeholder only)
+models/*
+!models/.gitkeep
+
+# Benchmark & temporary media outputs
+benchmarks/results/*.wav
+benchmarks/results/*.pcm
+benchmarks/results/*.mp4
+*.log
+.env
