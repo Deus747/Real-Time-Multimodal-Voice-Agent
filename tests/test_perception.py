@@ -726,3 +726,131 @@ async def test_session_handle_audio_frame_nonblocking() -> None:
     # Even with a 30ms synchronous speaker encoder, handle_audio_frame stays non-blocking
     assert max_call_ms < 20.0
     await session.close()
+
+
+@pytest.mark.asyncio
+async def test_session_preroll_pause_continuity_and_finalize_always_runs() -> None:
+    from backend.config import load_config
+    from backend.core.events import VADEvent
+    from backend.core.session import SessionOrchestrator
+
+    cfg = load_config()
+    cfg.profiles["simulation"]["use_kokoro_if_available"] = False
+    cfg.turn_detector.silence_ms_default = 200.0
+    cfg.turn_detector.silence_ms_mouth_closed = 200.0
+
+    class _FakeASR:
+        def __init__(self) -> None:
+            self.accepted: list[bytes] = []
+            self.finalize_calls: int = 0
+            self.reset_calls: int = 0
+
+        def accept_pcm16(self, pcm: bytes) -> str:
+            self.accepted.append(pcm)
+            return "hello world"
+
+        def finalize(self) -> str:
+            self.finalize_calls += 1
+            return "hello world today"
+
+        def reset(self) -> None:
+            self.reset_calls += 1
+
+    sent: list[dict] = []
+
+    async def _send_json(msg: dict) -> None:
+        sent.append(msg)
+
+    async def _send_binary(_buf: bytes) -> None:
+        return None
+
+    session = SessionOrchestrator(
+        config=cfg,
+        profile="simulation",
+        send_json=_send_json,
+        send_binary=_send_binary,
+    )
+    fake_asr = _FakeASR()
+    session.asr = fake_asr
+
+    # 1) Feed 4 distinct idle frames (128ms pre-roll), then 8 speech frames, then 2 pause frames
+    pre_frames = [bytes([10 + i]) * 1024 for i in range(4)]
+    speech_frames = [bytes([30 + i]) * 1024 for i in range(8)]
+    pause_frames = [bytes([50 + i]) * 1024 for i in range(2)]
+    resume_frames = [bytes([60 + i]) * 1024 for i in range(2)]
+    tail_frames = [bytes([70 + i]) * 1024 for i in range(11)]
+
+    # Deterministic mock VAD sequence so pre-roll, pause continuity, and EOU trigger predictably
+    vad_script: list[tuple[bool, float, float]] = (
+        [(False, 0.0, 0.0)] * len(pre_frames)
+        + [(True, 32.0 * (i + 1), 0.0) for i in range(len(speech_frames))]
+        + [(False, 256.0, 32.0 * (i + 1)) for i in range(len(pause_frames))]
+        + [(True, 256.0 + 32.0 * (i + 1), 0.0) for i in range(len(resume_frames))]
+        + [(False, 320.0, 32.0 * (i + 1)) for i in range(len(tail_frames))]
+    )
+    vad_idx = 0
+
+    def _mock_vad(_pcm: bytes, epoch: int = 0) -> VADEvent:
+        nonlocal vad_idx
+        is_sp, sp_ms, sil_ms = vad_script[min(vad_idx, len(vad_script) - 1)]
+        vad_idx += 1
+        return VADEvent(
+            epoch=epoch,
+            is_speech=is_sp,
+            probability=0.92 if is_sp else 0.05,
+            state="USER_SPEAKING" if is_sp else "SILENT",
+            speech_duration_ms=sp_ms,
+            silence_duration_ms=sil_ms,
+        )
+
+    session.vad.process_frame = _mock_vad  # type: ignore[method-assign]
+
+    for f in pre_frames:
+        await session.handle_audio_frame(f, epoch=1)
+    assert len(fake_asr.accepted) == 0  # Nothing fed while idle
+
+    for f in speech_frames:
+        await session.handle_audio_frame(f, epoch=1)
+    # Pre-roll frames were flushed BEFORE the first active speech frame
+    assert fake_asr.accepted[:4] == pre_frames
+    assert fake_asr.accepted[4:12] == speech_frames
+
+    # Mid-sentence pause frames MUST continue flowing to ASR seamlessly
+    for f in pause_frames:
+        await session.handle_audio_frame(f, epoch=1)
+    assert fake_asr.accepted[12:14] == pause_frames
+
+    # Resume speech briefly then trail into silence past 320ms upper bound; make partial old (>100ms)
+    for f in resume_frames:
+        await session.handle_audio_frame(f, epoch=1)
+    session._last_partial_change_ns = time.perf_counter_ns() - 250_000_000
+
+    for f in tail_frames:
+        session._last_eou_eval_ns = 0
+        await session.handle_audio_frame(f, epoch=1)
+        if session._eou_task is not None:
+            await session._eou_task
+            if any(m.get("type") == "user_transcript" and m.get("is_final") for m in sent):
+                break
+
+    # finalize() must ALWAYS run (never skipped), delivering trailing word "today"
+    assert fake_asr.finalize_calls == 1
+    finals = [m for m in sent if m.get("type") == "user_transcript" and m.get("is_final")]
+    assert len(finals) == 1
+    assert finals[0]["text"] == "hello world today"
+
+    # 2) Stray 1-frame noise burst (<220ms speech + empty transcript) is ignored cleanly
+    launched_before = session.epoch_counter.current
+    session.asr = None
+    session._speech_chunks = [bytes(1024)]
+    session._speech_frames_count = 1
+    session._silence_onset_ns = time.perf_counter_ns()
+    await session._evaluate_and_commit_eou(
+        audio_snapshot=bytes(1024),
+        silence_duration_ms=350.0,
+        speech_duration_ms=64.0,
+        vad_ms=0.5,
+        epoch=session.epoch_counter.current,
+    )
+    assert session.epoch_counter.current == launched_before
+    await session.close()

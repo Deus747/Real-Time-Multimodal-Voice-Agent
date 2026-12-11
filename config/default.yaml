@@ -20,10 +20,10 @@ vad:
   backend: "auto" # auto | ten_vad | silero_v6 | energy
   ten_vad_model: "models/vad/ten_vad.onnx"
   silero_model: "models/vad/silero_vad.onnx"
-  threshold: 0.50
-  neg_threshold: 0.35
+  threshold: 0.42
+  neg_threshold: 0.28
   min_speech_frames: 2
-  min_silence_ms: 100
+  min_silence_ms: 220
   energy_threshold_db: -40.0
 
 speaker_id:
@@ -40,9 +40,9 @@ turn_detector:
   enabled: true
   model_path: "models/turn/smart_turn_v3.onnx"
   eou_threshold: 0.50
-  silence_ms_mouth_closed: 100
-  silence_ms_mouth_open: 450
-  silence_ms_default: 160
+  silence_ms_mouth_closed: 240
+  silence_ms_mouth_open: 550
+  silence_ms_default: 320
 
 vision:
   frame_width: 384
@@ -97,6 +97,7 @@ profiles:
     reasoning: false
     max_tokens: 96
     tts_backend: "piper"
+    consistent_voice: true
     piper_model_dir: "models/tts/piper/vits-piper-en_US-ryan-medium-int8"
     n_gpu_layers: -1
     ctx_size: 8192
@@ -117,6 +118,7 @@ profiles:
     enable_thinking: false
     max_tokens: 96
     tts_backend: "piper"
+    consistent_voice: true
     piper_model_dir: "models/tts/piper/vits-piper-en_US-ryan-medium-int8"
     tts_model_path: "models/tts/kokoro-v1.0.onnx"
     tts_voices_path: "models/tts/voices-v1.0.bin"

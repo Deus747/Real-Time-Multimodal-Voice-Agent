@@ -76,6 +76,7 @@ async def test_protocol_compliance_across_all_four_engines() -> None:
     lfm = create_engine("lfm3_omni", cfg)
     assert isinstance(lfm, LFM3OmniEngine)
     assert lfm.tts_backend == "piper"
+    assert lfm.consistent_voice is True
     assert lfm.reasoning is False
     assert lfm.max_tokens == 96
     await lfm.close()
@@ -364,6 +365,7 @@ async def test_lfm3_omni_realtime_ws_and_cancel() -> None:
         engine = LFM3OmniEngine(
             endpoint=f"http://127.0.0.1:{port}",
             ws_endpoint=f"ws://127.0.0.1:{port}/v1/realtime",
+            consistent_voice=False,
         )
         # Pre-seed speculative visual cache and verify persistent WS across turns
         fake_jpeg = b"\xff\xd8\xff\xe0scene1"
@@ -513,7 +515,10 @@ def test_downloaded_models_load_cleanly_from_local_models_dir() -> None:
     ryan_sess = ort.InferenceSession(str(ryan_onnx), providers=["CPUExecutionProvider"])
     assert len(ryan_sess.get_inputs()) >= 3
 
-    # 7. Streaming Zipformer ASR
+    # 7. Streaming Zipformer ASR (2023-06-26 primary + 20M fallback)
+    asr_dir_hq = MODELS_DIR / "asr" / "sherpa-onnx-streaming-zipformer-en-2023-06-26"
+    assert (asr_dir_hq / "tokens.txt").is_file()
+    assert len(list(asr_dir_hq.glob("*.onnx"))) >= 3
     asr_dir = MODELS_DIR / "asr" / "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17"
     assert (asr_dir / "tokens.txt").is_file()
     assert len(list(asr_dir.glob("*.onnx"))) >= 3
@@ -533,6 +538,8 @@ def test_streaming_asr_engine_transcribes_wav_and_resets() -> None:
     if not asr.is_ready:
         pytest.skip("Streaming Zipformer ASR model not present")
     assert asr.backend == "sherpa_streaming_zipformer"
+    assert asr.model_dir.name == "sherpa-onnx-streaming-zipformer-en-2023-06-26"
+    assert asr.decoding_method == "modified_beam_search"
 
     wav_path = (
         MODELS_DIR
@@ -784,8 +791,10 @@ async def test_lfm3_sse_cancel_and_post_cancel_recovery() -> None:
         engine = LFM3OmniEngine(
             endpoint=f"http://127.0.0.1:{port}",
             tts_backend="formant",
-            prefer_realtime_ws=False,
+            prefer_realtime_ws=True,
+            consistent_voice=True,
         )
+        assert engine.piper.onnx_path.name == "en_US-ryan-medium.onnx"
         first_chunk_ev = asyncio.Event()
         req1 = InferenceRequest(epoch=91, user_transcript="Explain microservices.", keyframes_jpeg=[b"\xff\xd8\xff\xe0f"])
 

@@ -44,6 +44,7 @@ def create_engine(profile_name: str | None = None, config: AppConfig | None = No
             reasoning=bool(prof.get("reasoning", False)),
             max_tokens=int(prof.get("max_tokens", 96)),
             tts_backend=str(prof.get("tts_backend", "piper")),
+            consistent_voice=bool(prof.get("consistent_voice", True)),
             piper_model_dir=str(prof.get("piper_model_dir", DEFAULT_MALE_PIPER_DIR)),
         )
 

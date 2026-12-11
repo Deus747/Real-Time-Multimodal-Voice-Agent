@@ -7,6 +7,7 @@ import base64
 import logging
 import struct
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -128,7 +129,10 @@ class SessionOrchestrator:
         # Runtime turn state
         self._latest_face: FaceStateEvent | None = None
         self._latest_speaker: SpeakerIDEvent | None = None
+        self._pre_roll_pcm: deque[bytes] = deque(maxlen=8)
         self._speech_chunks: list[bytes] = []
+        self._speech_frames_count: int = 0
+        self._max_turn_chunks: int = 1000
         self._last_partial_transcript: str = ""
         self._last_partial_change_ns: int = 0
         self._silence_onset_ns: int = 0
@@ -208,6 +212,9 @@ class SessionOrchestrator:
         await self._cancel_active_inference()
         self.barge_in.set_agent_speaking(False)
         self.vad.set_agent_speaking(False)
+        self._speech_chunks.clear()
+        self._speech_frames_count = 0
+        self._pre_roll_pcm.clear()
         await self.engine.close()
         self.active_profile = profile_name
         self.engine = create_engine(profile_name, self.config)
@@ -257,6 +264,32 @@ class SessionOrchestrator:
             applied = self.barge_in.set_sensitivity(mode)
             await self._send_json({"type": "barge_in_sensitivity", **applied})
 
+    async def _accept_asr_and_emit_partial(self, pcm16_bytes: bytes) -> None:
+        if self.asr is None or not pcm16_bytes:
+            return
+        partial = self.asr.accept_pcm16(pcm16_bytes)
+        if partial and partial != self._last_partial_transcript:
+            self._last_partial_transcript = partial
+            self._last_partial_change_ns = time.perf_counter_ns()
+            await self._send_json(
+                {
+                    "type": "user_transcript",
+                    "text": partial,
+                    "is_final": False,
+                    "epoch": self.epoch_counter.current,
+                }
+            )
+
+    def _flush_pre_roll_into_turn(self) -> None:
+        if not self._pre_roll_pcm:
+            return
+        for pre in self._pre_roll_pcm:
+            if len(self._speech_chunks) < self._max_turn_chunks:
+                self._speech_chunks.append(pre)
+            if self.asr is not None:
+                self.asr.accept_pcm16(pre)
+        self._pre_roll_pcm.clear()
+
     async def handle_audio_frame(self, pcm16_bytes: bytes, *, epoch: int = 0) -> None:
         if self._closed or not pcm16_bytes:
             return
@@ -291,29 +324,26 @@ class SessionOrchestrator:
                     self.asr.reset()
                     self._last_partial_transcript = ""
                     self._last_partial_change_ns = 0
-                    self.asr.accept_pcm16(pcm16_bytes)
                 self._silence_onset_ns = 0
+                self._speech_chunks.clear()
+                self._flush_pre_roll_into_turn()
+                self._speech_chunks.append(pcm16_bytes)
+                self._speech_frames_count = 1
+                await self._accept_asr_and_emit_partial(pcm16_bytes)
                 await self._emit_barge_in_event(barge_event)
-                # Preserve onset speech chunk for the interrupting user's turn
-                self._speech_chunks = [pcm16_bytes]
                 return
+            if not self._speech_chunks:
+                self._pre_roll_pcm.append(pcm16_bytes)
+            return
 
         if vad_event.is_speech:
             self._silence_onset_ns = 0
-            self._speech_chunks.append(pcm16_bytes)
-            if self.asr is not None:
-                partial = self.asr.accept_pcm16(pcm16_bytes)
-                if partial and partial != self._last_partial_transcript:
-                    self._last_partial_transcript = partial
-                    self._last_partial_change_ns = time.perf_counter_ns()
-                    await self._send_json(
-                        {
-                            "type": "user_transcript",
-                            "text": partial,
-                            "is_final": False,
-                            "epoch": self.epoch_counter.current,
-                        }
-                    )
+            if not self._speech_chunks:
+                self._flush_pre_roll_into_turn()
+            if len(self._speech_chunks) < self._max_turn_chunks:
+                self._speech_chunks.append(pcm16_bytes)
+            self._speech_frames_count += 1
+            await self._accept_asr_and_emit_partial(pcm16_bytes)
             self._speaker_pending_pcm.append(pcm16_bytes)
             if self._speaker_task is None or self._speaker_task.done():
                 batch = b"".join(self._speaker_pending_pcm)
@@ -322,6 +352,11 @@ class SessionOrchestrator:
                     self._run_speaker_step(batch, self.epoch_counter.current)
                 )
         elif self._speech_chunks:
+            # Keep continuous natural audio (including inter-word pauses) flowing to ASR & turn buffer
+            if len(self._speech_chunks) < self._max_turn_chunks:
+                self._speech_chunks.append(pcm16_bytes)
+            await self._accept_asr_and_emit_partial(pcm16_bytes)
+
             now_ns = time.perf_counter_ns()
             if self._silence_onset_ns == 0:
                 self._silence_onset_ns = now_ns
@@ -334,7 +369,11 @@ class SessionOrchestrator:
 
             self._last_eou_eval_ns = now_ns
             audio_snapshot = b"".join(self._speech_chunks)
-            speech_dur = max(vad_event.speech_duration_ms, 32.0 * len(self._speech_chunks))
+            speech_dur = (
+                vad_event.speech_duration_ms
+                if vad_event.speech_duration_ms > 0.0
+                else 32.0 * self._speech_frames_count
+            )
             self._eou_task = self._spawn_task(
                 self._evaluate_and_commit_eou(
                     audio_snapshot=audio_snapshot,
@@ -344,6 +383,8 @@ class SessionOrchestrator:
                     epoch=self.epoch_counter.current,
                 )
             )
+        else:
+            self._pre_roll_pcm.append(pcm16_bytes)
 
     async def _run_speaker_step(self, pcm_batch: bytes, epoch: int) -> None:
         if self._closed or not pcm_batch:
@@ -409,29 +450,28 @@ class SessionOrchestrator:
 
             silence_onset_ns = self._silence_onset_ns
             self._speech_chunks.clear()
+            self._speech_frames_count = 0
+            self._pre_roll_pcm.clear()
             self._silence_onset_ns = 0
             self.vad.reset_states()
 
             t_asr0 = time.perf_counter_ns()
             final_transcript = ""
             if self.asr is not None:
-                now_ns = time.perf_counter_ns()
-                if (
-                    self._last_partial_transcript
-                    and self._last_partial_change_ns > 0
-                    and (now_ns - self._last_partial_change_ns) >= 100_000_000
-                ):
-                    final_transcript = self._last_partial_transcript
-                    self.asr.reset()
-                else:
-                    final_transcript = (
-                        await asyncio.to_thread(self.asr.finalize)
-                    ) or self._last_partial_transcript
+                final_transcript = (
+                    await asyncio.to_thread(self.asr.finalize)
+                ) or self._last_partial_transcript
                 self._last_partial_transcript = ""
                 self._last_partial_change_ns = 0
             asr_ms = (time.perf_counter_ns() - t_asr0) / 1_000_000.0
 
             transcript_text = final_transcript.strip() or turn_ev.transcript_hint
+            if speech_duration_ms < 220.0 and not transcript_text:
+                logger.debug(
+                    "Ignoring stray noise burst (speech=%.1fms, empty transcript)",
+                    speech_duration_ms,
+                )
+                return
             if transcript_text:
                 await self._send_json(
                     {
@@ -603,6 +643,8 @@ class SessionOrchestrator:
         if self.asr is not None:
             self.asr.reset()
         self._speech_chunks.clear()
+        self._speech_frames_count = 0
+        self._pre_roll_pcm.clear()
         self._last_partial_transcript = ""
 
         await self._cancel_active_inference(target_epoch=target_epoch)
@@ -885,6 +927,9 @@ class SessionOrchestrator:
                     pass
         await self._cancel_active_inference()
         await self.barge_in.close()
+        self._speech_chunks.clear()
+        self._speech_frames_count = 0
+        self._pre_roll_pcm.clear()
         await self.engine.close()
         self.face_extractor.close()
         self.bus.close()

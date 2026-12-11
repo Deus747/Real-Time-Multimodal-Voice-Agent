@@ -16,13 +16,17 @@ class StreamingASREngine:
 
     def __init__(
         self,
-        model_dir: str | Path = "models/asr/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17",
+        model_dir: str | Path = "models/asr/sherpa-onnx-streaming-zipformer-en-2023-06-26",
         *,
         sample_rate: int = 16000,
         num_threads: int = 2,
+        decoding_method: str = "modified_beam_search",
+        max_active_paths: int = 4,
     ) -> None:
         self.sample_rate = int(sample_rate)
         self.num_threads = int(num_threads)
+        self.decoding_method = str(decoding_method)
+        self.max_active_paths = int(max_active_paths)
         self.model_dir: Path = self._resolve_asr_dir(resolve_repo_path(model_dir))
         self._lock = threading.Lock()
         self._recognizer: Any = None
@@ -39,6 +43,9 @@ class StreamingASREngine:
             for child in sorted(base.iterdir()):
                 if child.is_dir() and (child / "tokens.txt").is_file():
                     return child
+        fallback = base.parent / "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17"
+        if (fallback / "tokens.txt").is_file():
+            return fallback
         return base
 
     def _pick_onnx(self, prefix: str, prefer_int8: bool = True) -> Path | None:
@@ -74,7 +81,8 @@ class StreamingASREngine:
                 num_threads=self.num_threads,
                 sample_rate=self.sample_rate,
                 feature_dim=80,
-                decoding_method="greedy_search",
+                decoding_method=self.decoding_method,
+                max_active_paths=self.max_active_paths,
                 provider="cpu",
             )
             self._stream = self._recognizer.create_stream()
@@ -137,7 +145,7 @@ class StreamingASREngine:
                 text = self._last_text
                 self._last_text = ""
                 return text
-            tail_zeros = np.zeros(int(self.sample_rate * 0.35), dtype=np.float32)
+            tail_zeros = np.zeros(int(self.sample_rate * 0.40), dtype=np.float32)
             self._stream.accept_waveform(self.sample_rate, tail_zeros)
             self._stream.input_finished()
             while self._recognizer.is_ready(self._stream):

@@ -104,6 +104,7 @@ class LFM3OmniEngine(InferenceEngine):
         reasoning: bool = False,
         max_tokens: int = 96,
         tts_backend: str = "piper",
+        consistent_voice: bool = True,
         voice: str = "female",
         prefer_realtime_ws: bool = True,
         tts_model_path: str = "models/tts/kokoro-v1.0.onnx",
@@ -129,6 +130,7 @@ class LFM3OmniEngine(InferenceEngine):
         self.reasoning = bool(reasoning)
         self.max_tokens = int(max_tokens)
         self.tts_backend = tts_backend.lower()
+        self.consistent_voice = bool(consistent_voice)
         self.voice = voice
         self.prefer_realtime_ws = bool(prefer_realtime_ws)
         self.tts_model_path: Path = resolve_repo_path(tts_model_path)
@@ -271,7 +273,7 @@ class LFM3OmniEngine(InferenceEngine):
             except Exception:
                 self._kokoro = None
 
-        if self._server_reachable and self.prefer_realtime_ws:
+        if self._server_reachable and self.prefer_realtime_ws and not self.consistent_voice:
             try:
                 await self._ensure_realtime_ws()
             except Exception:
@@ -823,7 +825,12 @@ class LFM3OmniEngine(InferenceEngine):
                 metadata=request.metadata,
             )
 
-            use_ws = self.prefer_realtime_ws and self._ws_supported and not send_sync_image
+            use_ws = (
+                (not self.consistent_voice)
+                and self.prefer_realtime_ws
+                and self._ws_supported
+                and not send_sync_image
+            )
 
             if use_ws:
                 try:
@@ -874,6 +881,7 @@ class LFM3OmniEngine(InferenceEngine):
             "ws_endpoint": self.ws_endpoint,
             "server_reachable": self._server_reachable,
             "ws_warm_connected": self._ws is not None,
+            "consistent_voice": self.consistent_voice,
             "latest_visual_scene": self._latest_visual_scene,
             "reasoning": self.reasoning,
             "piper_loaded": self.piper.is_loaded,

@@ -107,7 +107,7 @@ class TurnDetector:
             silence_threshold_ms = self.config.silence_ms_default
 
         # Deterministic upper bound: commit immediately without letting ONNX stall the user
-        silence_upper_ms = max(float(silence_threshold_ms) * 1.5, 200.0)
+        silence_upper_ms = max(float(silence_threshold_ms) * 1.5, 320.0)
         if speech_duration_ms > 0.0 and silence_duration_ms >= silence_upper_ms:
             latency_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
             return TurnCommitEvent(
