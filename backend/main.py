@@ -72,8 +72,19 @@ class WebRTCOfferRequest(BaseModel):
 
 def _masked_cloud_status() -> dict[str, Any]:
     cloud = app_state["cloud_config"]
+    key_set = bool(str(cloud.get("api_key", "")).strip())
+    if not key_set:
+        try:
+            from backend.inference.cloud_api import CloudAPIEngine
+
+            key_set = any(
+                bool(CloudAPIEngine._resolve_setting(k))
+                for k in ("DEEPSEEK_API_KEY", "CLOUD_API_KEY")
+            )
+        except Exception:
+            pass
     return {
-        "api_key_set": bool(str(cloud.get("api_key", "")).strip()),
+        "api_key_set": key_set,
         "base_url": str(cloud.get("base_url", "https://api.deepseek.com/v1")),
         "model": str(cloud.get("model", "deepseek-flash")),
         "reasoning_effort": str(cloud.get("reasoning_effort", "low")),
@@ -85,13 +96,14 @@ def _apply_cloud_to_engine(engine: Any) -> None:
     cloud = app_state["cloud_config"]
     if hasattr(engine, "configure"):
         try:
-            kwargs = {
-                "api_key": cloud.get("api_key"),
+            kwargs: dict[str, Any] = {
                 "base_url": cloud.get("base_url"),
                 "model": cloud.get("model"),
                 "vision_enabled": cloud.get("vision_enabled"),
                 "reasoning_effort": cloud.get("reasoning_effort"),
             }
+            if str(cloud.get("api_key", "")).strip():
+                kwargs["api_key"] = cloud.get("api_key")
             try:
                 engine.configure(**kwargs)
             except TypeError:

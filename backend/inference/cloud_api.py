@@ -24,6 +24,7 @@ from backend.inference.base import (
     prepare_utterance_pcm24k,
     slice_pcm_into_chunks,
 )
+from backend.inference.lfm3_omni import downscale_keyframe_jpeg
 from backend.inference.simulation import synthesize_formant_speech_pcm24k
 
 
@@ -208,15 +209,36 @@ class CloudAPIEngine(InferenceEngine):
         clause_queue: asyncio.Queue[str | None] = asyncio.Queue()
         audio_queue: asyncio.Queue[AudioOutputChunk | BaseException | None] = asyncio.Queue()
 
-        scene_note = ""
-        if not self.vision_enabled and request.keyframes_jpeg:
-            scene_note = (
-                f"{len(request.keyframes_jpeg)} live webcam keyframe(s) captured; "
-                "rely on live face/gaze/speaker tags for visual awareness."
+        meta_scene = str(
+            request.metadata.get("visual_summary") or request.metadata.get("scene_summary") or ""
+        ).strip()
+        scene_parts: list[str] = []
+        if meta_scene:
+            scene_parts.append(meta_scene)
+        if not self.vision_enabled and (request.keyframes_jpeg or request.face_state_summary):
+            scene_parts.append(
+                "Live webcam active; use the live face/gaze/mouth state tags for visual awareness."
+            )
+        scene_note = " ".join(scene_parts)
+
+        effective_request = request
+        if self.vision_enabled and request.keyframes_jpeg:
+            compact = downscale_keyframe_jpeg(request.keyframes_jpeg[-1], max_dim=256, quality=75)
+            effective_request = InferenceRequest(
+                epoch=request.epoch,
+                user_audio_pcm16=request.user_audio_pcm16,
+                user_transcript=request.user_transcript,
+                keyframes_jpeg=[compact] if compact else [],
+                face_state_summary=request.face_state_summary,
+                speaker_state_summary=request.speaker_state_summary,
+                conversation_history=request.conversation_history,
+                system_prompt=request.system_prompt,
+                sample_rate=request.sample_rate,
+                metadata=request.metadata,
             )
 
         messages = build_multimodal_messages(
-            request,
+            effective_request,
             scene_note=scene_note,
             include_images=self.vision_enabled,
         )

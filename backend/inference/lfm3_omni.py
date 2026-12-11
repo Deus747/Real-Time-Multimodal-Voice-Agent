@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -38,6 +39,46 @@ from backend.inference.base import (
     strip_thinking_tags,
 )
 from backend.inference.simulation import synthesize_formant_speech_pcm24k
+
+_VISUAL_QUERY_RE = re.compile(
+    r"\b(see|seeing|look|looking|watch|watching|holding|hold|wear|wearing|"
+    r"shirt|color|colors|background|behind|frame|camera|describe|show|showing|"
+    r"desk|room|object|face|glasses|clothes)\b",
+    re.IGNORECASE,
+)
+
+
+def is_explicit_visual_query(text: str) -> bool:
+    """Return True when the user explicitly asks to inspect the live camera frame."""
+    return bool(text and _VISUAL_QUERY_RE.search(text))
+
+
+def downscale_keyframe_jpeg(jpeg_bytes: bytes, *, max_dim: int = 256, quality: int = 75) -> bytes:
+    """Downscale a JPEG keyframe so its longest edge is <= max_dim."""
+    if not jpeg_bytes:
+        return b""
+    try:
+        import cv2
+
+        arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None or img.size == 0:
+            return jpeg_bytes
+        h, w = img.shape[:2]
+        if max(h, w) <= max_dim:
+            return jpeg_bytes
+        scale = float(max_dim) / float(max(h, w))
+        resized = cv2.resize(
+            img,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+        ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        if ok:
+            return buf.tobytes()
+    except Exception:
+        pass
+    return jpeg_bytes
 
 
 class LFM3OmniEngine(InferenceEngine):
@@ -236,6 +277,10 @@ class LFM3OmniEngine(InferenceEngine):
             except Exception:
                 self._ws = None
 
+    @property
+    def _visual_summary(self) -> str:
+        return self._latest_visual_scene
+
     @staticmethod
     def _swallow_task_exception(task: asyncio.Task[Any]) -> None:
         if task.cancelled():
@@ -277,10 +322,11 @@ class LFM3OmniEngine(InferenceEngine):
             self._latest_visual_digest = digest
             self._last_vision_t = now
             try:
+                compact_kf = downscale_keyframe_jpeg(keyframes_jpeg[-1], max_dim=256, quality=75)
                 req = InferenceRequest(
                     epoch=0,
                     user_transcript="Describe the scene, colors, and objects in one brief phrase (<15 words).",
-                    keyframes_jpeg=keyframes_jpeg[-1:],
+                    keyframes_jpeg=[compact_kf] if compact_kf else [],
                     face_state_summary=face_state_summary,
                     system_prompt="You are a concise visual indexer.",
                     metadata={"max_tokens": 32},
@@ -368,14 +414,6 @@ class LFM3OmniEngine(InferenceEngine):
         content_items: list[dict[str, Any]] = []
         if prompt_text:
             content_items.append({"type": "input_text", "text": prompt_text})
-        if request.user_audio_pcm16 and request.user_transcript.strip():
-            content_items.append(
-                {
-                    "type": "input_audio",
-                    "audio": base64.b64encode(request.user_audio_pcm16).decode("ascii"),
-                    "format": "pcm16",
-                }
-            )
 
         if content_items:
             events.append(
@@ -514,15 +552,22 @@ class LFM3OmniEngine(InferenceEngine):
         self,
         request: InferenceRequest,
         cancel_event: asyncio.Event,
+        *,
+        scene_note: str = "",
+        include_images: bool = False,
     ) -> AsyncIterator[AudioOutputChunk]:
         """Stream multimodal vision+audio+text via HTTP SSE with concurrent micro-clause TTS."""
         if not self.piper.is_loaded and self._kokoro is None:
             await self.warmup()
 
         client = self._get_http()
-        messages = build_multimodal_messages(request, include_images=True)
+        messages = build_multimodal_messages(
+            request,
+            scene_note=scene_note,
+            include_images=include_images,
+        )
 
-        if request.user_audio_pcm16:
+        if request.user_audio_pcm16 and not request.user_transcript.strip():
             wav_b64 = base64.b64encode(
                 pcm16_to_wav_bytes(request.user_audio_pcm16, request.sample_rate)
             ).decode("ascii")
@@ -750,23 +795,40 @@ class LFM3OmniEngine(InferenceEngine):
         cancel_event = self._ensure_epoch_state(request.epoch)
         self._generating = True
         try:
-            digest = self._hash_keyframes(request.keyframes_jpeg)
-            has_cached_scene = bool(
+            scene_text = (
+                self._latest_visual_scene
+                or str(request.metadata.get("visual_summary") or request.metadata.get("scene_summary") or "").strip()
+            )
+            send_sync_image = bool(
                 request.keyframes_jpeg
-                and digest == self._latest_visual_digest
-                and self._latest_visual_scene
+                and not scene_text
+                and is_explicit_visual_query(request.user_transcript)
             )
-            use_ws = (
-                self.prefer_realtime_ws
-                and self._ws_supported
-                and (not request.keyframes_jpeg or has_cached_scene)
+            if send_sync_image:
+                compact = downscale_keyframe_jpeg(request.keyframes_jpeg[-1], max_dim=256, quality=75)
+                effective_kfs = [compact] if compact else []
+            else:
+                effective_kfs = []
+
+            effective_request = InferenceRequest(
+                epoch=request.epoch,
+                user_audio_pcm16=request.user_audio_pcm16,
+                user_transcript=request.user_transcript,
+                keyframes_jpeg=effective_kfs,
+                face_state_summary=request.face_state_summary,
+                speaker_state_summary=request.speaker_state_summary,
+                conversation_history=request.conversation_history,
+                system_prompt=request.system_prompt,
+                sample_rate=request.sample_rate,
+                metadata=request.metadata,
             )
-            scene_text = self._latest_visual_scene if has_cached_scene else ""
+
+            use_ws = self.prefer_realtime_ws and self._ws_supported and not send_sync_image
 
             if use_ws:
                 try:
                     async for chunk in self._stream_realtime_ws(
-                        request, cancel_event, visual_scene=scene_text
+                        effective_request, cancel_event, visual_scene=scene_text
                     ):
                         if self.is_epoch_cancelled(request.epoch):
                             return
@@ -780,7 +842,12 @@ class LFM3OmniEngine(InferenceEngine):
                         return
 
             try:
-                async for chunk in self._stream_http_sse(request, cancel_event):
+                async for chunk in self._stream_http_sse(
+                    effective_request,
+                    cancel_event,
+                    scene_note=scene_text,
+                    include_images=send_sync_image,
+                ):
                     if self.is_epoch_cancelled(request.epoch):
                         return
                     yield chunk

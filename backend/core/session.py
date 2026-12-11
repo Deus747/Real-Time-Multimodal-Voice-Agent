@@ -156,12 +156,13 @@ class SessionOrchestrator:
     def _apply_cloud_config(self, engine: InferenceEngine) -> None:
         if self._cloud_config and hasattr(engine, "configure"):
             try:
-                kwargs = {
-                    "api_key": self._cloud_config.get("api_key"),
+                kwargs: dict[str, Any] = {
                     "base_url": self._cloud_config.get("base_url"),
                     "model": self._cloud_config.get("model"),
                     "vision_enabled": self._cloud_config.get("vision_enabled"),
                 }
+                if str(self._cloud_config.get("api_key", "")).strip():
+                    kwargs["api_key"] = self._cloud_config.get("api_key")
                 if "reasoning_effort" in self._cloud_config:
                     kwargs["reasoning_effort"] = self._cloud_config.get("reasoning_effort")
                 try:

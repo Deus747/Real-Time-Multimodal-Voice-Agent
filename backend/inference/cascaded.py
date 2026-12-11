@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import logging
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -26,8 +29,12 @@ from backend.inference.base import (
     prepare_utterance_pcm24k,
     resample_pcm16_hq,
     slice_pcm_into_chunks,
+    strip_thinking_tags,
 )
+from backend.inference.lfm3_omni import downscale_keyframe_jpeg, is_explicit_visual_query
 from backend.inference.simulation import synthesize_formant_speech_pcm24k
+
+logger = logging.getLogger(__name__)
 
 VLMTokenStreamFn = Callable[[InferenceRequest], AsyncIterator[str]]
 ClauseTTSFn = Callable[[str], Awaitable[bytes]]
@@ -138,6 +145,87 @@ class CascadedEngine(InferenceEngine):
         self._kokoro: Any = None
         self._warmed_up: bool = False
 
+        # Async Speculative Visual State Cache (max 1 <=256px frame, never stalls spoken turns)
+        self._latest_visual_digest: str = ""
+        self._latest_visual_scene: str = ""
+        self._vision_lock = asyncio.Lock()
+        self._last_vision_t: float = 0.0
+        self._vision_cooldown_s: float = 3.0
+        self._generating: bool = False
+
+    @property
+    def _visual_summary(self) -> str:
+        return self._latest_visual_scene
+
+    @staticmethod
+    def _hash_keyframes(keyframes: list[bytes]) -> str:
+        if not keyframes:
+            return ""
+        h = hashlib.sha1()
+        for kf in keyframes[-1:]:
+            h.update(len(kf).to_bytes(4, "little"))
+            h.update(kf[:256])
+        return h.hexdigest()
+
+    async def update_visual_context(
+        self,
+        keyframes_jpeg: list[bytes],
+        face_state_summary: str = "",
+    ) -> str:
+        """Speculatively caption the latest <=256px keyframe in background (never raises)."""
+        if not keyframes_jpeg or self._generating or self._vision_lock.locked():
+            return self._latest_visual_scene
+
+        digest = self._hash_keyframes(keyframes_jpeg)
+        if digest == self._latest_visual_digest and self._latest_visual_scene:
+            return self._latest_visual_scene
+        if (time.monotonic() - self._last_vision_t) < self._vision_cooldown_s and self._latest_visual_scene:
+            return self._latest_visual_scene
+
+        async with self._vision_lock:
+            if self._generating:
+                return self._latest_visual_scene
+            now = time.monotonic()
+            if (now - self._last_vision_t) < self._vision_cooldown_s and self._latest_visual_scene:
+                return self._latest_visual_scene
+            self._latest_visual_digest = digest
+            self._last_vision_t = now
+            try:
+                compact_kf = downscale_keyframe_jpeg(keyframes_jpeg[-1], max_dim=256, quality=75)
+                req = InferenceRequest(
+                    epoch=0,
+                    user_transcript="Describe the scene, colors, and objects in one brief phrase (<15 words).",
+                    keyframes_jpeg=[compact_kf] if compact_kf else [],
+                    face_state_summary=face_state_summary,
+                    system_prompt="You are a concise visual indexer.",
+                    metadata={"max_tokens": 32},
+                )
+                messages = build_multimodal_messages(req, include_images=True)
+                resp = await self._get_http().post(
+                    self.vlm_endpoint,
+                    json={
+                        "model": self.vlm_model,
+                        "messages": messages,
+                        "stream": False,
+                        "temperature": 0.0,
+                        "max_tokens": 32,
+                        "reasoning": False,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                    timeout=httpx.Timeout(connect=5.0, read=20.0, write=10.0, pool=5.0),
+                )
+                resp.raise_for_status()
+                choices = resp.json().get("choices") or []
+                raw_scene = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+                scene = strip_thinking_tags(raw_scene)
+                if scene:
+                    self._latest_visual_scene = scene
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Cascaded background visual update skipped: %s", exc)
+            return self._latest_visual_scene
+
     def _get_http(self) -> httpx.AsyncClient:
         if self._http is None or self._http.is_closed:
             self._http = httpx.AsyncClient(
@@ -174,6 +262,9 @@ class CascadedEngine(InferenceEngine):
         self,
         request: InferenceRequest,
         cancel_event: asyncio.Event,
+        *,
+        scene_note: str = "",
+        include_images: bool = False,
     ) -> AsyncIterator[str]:
         if self._vlm_stream_fn is not None:
             async for tok in self._vlm_stream_fn(request):
@@ -183,7 +274,11 @@ class CascadedEngine(InferenceEngine):
             return
 
         client = self._get_http()
-        messages = build_multimodal_messages(request, include_images=True)
+        messages = build_multimodal_messages(
+            request,
+            scene_note=scene_note,
+            include_images=include_images,
+        )
         body: dict[str, Any] = {
             "model": self.vlm_model,
             "messages": messages,
@@ -274,11 +369,27 @@ class CascadedEngine(InferenceEngine):
             transcript_hint=request.user_transcript,
             http_client=self._get_http(),
         )
+        effective_transcript = transcript or request.user_transcript
+        scene_text = (
+            self._latest_visual_scene
+            or str(request.metadata.get("visual_summary") or request.metadata.get("scene_summary") or "").strip()
+        )
+        send_sync_image = bool(
+            request.keyframes_jpeg
+            and not scene_text
+            and is_explicit_visual_query(effective_transcript)
+        )
+        if send_sync_image:
+            compact = downscale_keyframe_jpeg(request.keyframes_jpeg[-1], max_dim=256, quality=75)
+            effective_kfs = [compact] if compact else []
+        else:
+            effective_kfs = []
+
         effective_request = InferenceRequest(
             epoch=request.epoch,
             user_audio_pcm16=request.user_audio_pcm16,
-            user_transcript=transcript or request.user_transcript,
-            keyframes_jpeg=request.keyframes_jpeg,
+            user_transcript=effective_transcript,
+            keyframes_jpeg=effective_kfs,
             face_state_summary=request.face_state_summary,
             speaker_state_summary=request.speaker_state_summary,
             conversation_history=request.conversation_history,
@@ -287,6 +398,7 @@ class CascadedEngine(InferenceEngine):
             metadata=request.metadata,
         )
 
+        self._generating = True
         think_filter = StreamingThinkFilter()
         splitter = ClauseSplitter(
             min_clause_chars=5,
@@ -297,7 +409,12 @@ class CascadedEngine(InferenceEngine):
 
         async def _vlm_producer() -> None:
             try:
-                async for tok in self._stream_vlm_tokens(effective_request, cancel_event):
+                async for tok in self._stream_vlm_tokens(
+                    effective_request,
+                    cancel_event,
+                    scene_note=scene_text,
+                    include_images=send_sync_image,
+                ):
                     if cancel_event.is_set():
                         return
                     clean_tok = think_filter.push(tok) if not self.enable_thinking else tok
@@ -408,6 +525,7 @@ class CascadedEngine(InferenceEngine):
                 return
             raise
         finally:
+            self._generating = False
             if get_task is not None and not get_task.done():
                 get_task.cancel()
             if not cancel_task.done():

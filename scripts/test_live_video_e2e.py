@@ -253,6 +253,8 @@ async def run_ws_session_test(
         "mouth_states": set(),
         "drop_rate_pct": 0.0,
         "token_savings_pct": 0.0,
+        "frames_kept": 0,
+        "frames_received": 0,
         "lfm3_replies": [],
         "lfm3_audio_bytes": 0,
         "lfm3_ttfab_ms": [],
@@ -261,6 +263,10 @@ async def run_ws_session_test(
         "cascaded_audio_bytes": 0,
         "cascaded_ttfab_ms": [],
         "cascaded_reply": "",
+        "cloud_audio_bytes": 0,
+        "cloud_ttfab_ms": [],
+        "cloud_reply": "",
+        "_active_bucket": "lfm3",
     }
 
     async with websockets.connect(uri, max_size=8 * 1024 * 1024) as ws:
@@ -285,8 +291,11 @@ async def run_ws_session_test(
                     if len(raw) >= 13 and raw[0] == MSG_AUDIO_OUT:
                         ep, _s_ms, e_ms = struct.unpack("<Iff", raw[1:13])
                         pcm_len = len(raw) - 13
-                        if stats.get("_in_cascaded"):
+                        bucket = stats.get("_active_bucket", "lfm3")
+                        if bucket == "cascaded":
                             stats["cascaded_audio_bytes"] += pcm_len
+                        elif bucket == "cloud":
+                            stats["cloud_audio_bytes"] += pcm_len
                         else:
                             stats["lfm3_audio_bytes"] += pcm_len
                         active_audio_epochs.add(ep)
@@ -336,10 +345,15 @@ async def run_ws_session_test(
                 elif mtype == "keyframe":
                     stats["drop_rate_pct"] = float(msg.get("drop_rate_pct", stats["drop_rate_pct"]))
                     stats["token_savings_pct"] = float(msg.get("token_savings_pct", stats["token_savings_pct"]))
+                    stats["frames_kept"] = int(msg.get("frames_kept", stats["frames_kept"]))
+                    stats["frames_received"] = int(msg.get("frames_received", stats["frames_received"]))
                 elif mtype == "telemetry":
                     if "ttfab_ms" in msg:
-                        if stats.get("_in_cascaded"):
+                        bucket = stats.get("_active_bucket", "lfm3")
+                        if bucket == "cascaded":
                             stats["cascaded_ttfab_ms"].append(float(msg["ttfab_ms"]))
+                        elif bucket == "cloud":
+                            stats["cloud_ttfab_ms"].append(float(msg["ttfab_ms"]))
                         else:
                             stats["lfm3_ttfab_ms"].append(float(msg["ttfab_ms"]))
                 elif mtype == "transcript":
@@ -359,8 +373,11 @@ async def run_ws_session_test(
                     ep = int(msg.get("epoch", 0))
                     txt = assistant_texts.get(ep, "").strip()
                     if txt:
-                        if stats.get("_in_cascaded"):
+                        bucket = stats.get("_active_bucket", "lfm3")
+                        if bucket == "cascaded":
                             stats["cascaded_reply"] = txt
+                        elif bucket == "cloud":
+                            stats["cloud_reply"] = txt
                         else:
                             stats["lfm3_replies"].append(txt)
                     turn_done.set()
@@ -423,17 +440,32 @@ async def run_ws_session_test(
             trigger_barge_in_at_chunks = False
 
             # Phase 3b: Switch to cascaded profile and run a turn from the same YouTube video
-            stats["_in_cascaded"] = True
+            stats["_active_bucket"] = "cascaded"
             turn_done.clear()
             await ws.send(json.dumps({"type": "set_engine", "profile": "cascaded"}))
             await asyncio.sleep(0.4)
             prompt_txt = (
-                stats["final_user_transcripts"][0]
-                if stats["final_user_transcripts"]
+                stats["partial_transcripts"][-1]
+                if stats["partial_transcripts"]
                 else "What do you see and hear in this interview clip?"
             )
             await ws.send(json.dumps({"type": "text_turn", "text": prompt_txt}))
             await asyncio.wait_for(turn_done.wait(), timeout=20.0)
+
+            # Phase 3c: Switch to cloud_api (DeepSeek V4.1 deepseek-flash + reasoning_effort=low)
+            stats["_active_bucket"] = "cloud"
+            turn_done.clear()
+            await ws.send(json.dumps({"type": "set_engine", "profile": "cloud_api"}))
+            await asyncio.sleep(0.4)
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "text_turn",
+                        "text": f"The candidate said: '{prompt_txt}'. Ask one concise follow-up technical interview question.",
+                    }
+                )
+            )
+            await asyncio.wait_for(turn_done.wait(), timeout=25.0)
         except Exception as exc:
             print(f"[E2E] Error during run_ws_session_test: {exc!r}", flush=True)
             print(f"[E2E] Partial stats: vad={stats['vad_speech_frames']}, partials={len(stats['partial_transcripts'])}, finals={stats['final_user_transcripts']}, face={stats['face_present_count']}/{stats['face_events_total']}, lfm3_bytes={stats['lfm3_audio_bytes']}, lfm3_replies={stats['lfm3_replies']}, ttfab={stats['lfm3_ttfab_ms']}", flush=True)
@@ -473,6 +505,8 @@ async def async_main() -> int:
         print("\n=== REAL YOUTUBE VIDEO E2E RESULTS ===")
         print(f"Phase 1 | Silero VAD speech frames: {stats['vad_speech_frames']}")
         print(f"Phase 1 | Zipformer partial transcripts count: {len(stats['partial_transcripts'])}")
+        if stats["partial_transcripts"]:
+            print(f"Phase 1 | Zipformer last partial transcript: {stats['partial_transcripts'][-1]!r}")
         print(f"Phase 1 | Zipformer final user transcripts: {stats['final_user_transcripts']}")
         print(f"Phase 1 | ERes2NetV2 speaker events: {stats['speaker_events'][-3:]}")
         face_rate = (stats["face_present_count"] / max(1, stats["face_events_total"])) * 100.0
@@ -482,13 +516,15 @@ async def async_main() -> int:
             f"gaze={stats['gaze_samples']}, mouth={stats['mouth_states']}"
         )
         print(
-            f"Phase 2 | DynamicVisualBuffer drop_rate={stats['drop_rate_pct']:.2f}%, "
-            f"token_savings={stats['token_savings_pct']:.2f}%"
+            f"Phase 2 | DynamicVisualBuffer kept={stats['frames_kept']}/{stats['frames_received']} "
+            f"drop_rate={stats['drop_rate_pct']:.2f}%, token_savings={stats['token_savings_pct']:.2f}%"
         )
         print(f"Phase 3 | LFM3-Omni-2B TTFAB ms: {stats['lfm3_ttfab_ms']}, PCM24k bytes: {stats['lfm3_audio_bytes']}")
         print(f"Phase 3 | LFM3-Omni-2B replies: {stats['lfm3_replies']}")
         print(f"Phase 3 | Cascaded TTFAB ms: {stats['cascaded_ttfab_ms']}, PCM24k bytes: {stats['cascaded_audio_bytes']}")
         print(f"Phase 3 | Cascaded reply: {stats['cascaded_reply']}")
+        print(f"Phase 3 | Cloud API (deepseek-flash, effort=low) TTFAB ms: {stats['cloud_ttfab_ms']}, PCM24k bytes: {stats['cloud_audio_bytes']}")
+        print(f"Phase 3 | Cloud API reply: {stats['cloud_reply']}")
         print(
             f"Phase 4 | Barge-In cutoff={stats['barge_in_cutoff_ms']} ms, "
             f"truncated={stats['truncated_text']!r}"
@@ -501,6 +537,7 @@ async def async_main() -> int:
         assert stats["face_present_count"] > 0 and stats["valid_bbox_count"] > 0, "Expected MediaPipe face + bbox"
         assert stats["lfm3_audio_bytes"] > 0 and stats["lfm3_replies"], "Expected LFM3-Omni audio + text"
         assert stats["cascaded_audio_bytes"] > 0 and stats["cascaded_reply"], "Expected Cascaded audio + text"
+        assert stats["cloud_audio_bytes"] > 0 and stats["cloud_reply"], "Expected Cloud API (DeepSeek) audio + text"
         assert stats["barge_in_cutoff_ms"] is not None and stats["barge_in_cutoff_ms"] < 150.0, "Expected <150ms barge-in"
         assert "[interrupted by user]" in stats["truncated_text"], "Expected [interrupted by user] marker"
 

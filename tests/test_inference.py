@@ -896,3 +896,126 @@ async def test_cloud_api_deepseek_v4_1_reasoning_effort_payloads() -> None:
     finally:
         server.close()
         await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_lfm3_and_cascaded_never_send_multi_image_sync_stall() -> None:
+    """LFM3OmniEngine and CascadedEngine never stall turns with >1 sync image and use cached scene."""
+    import cv2
+
+    # Create a real 384x384 JPEG so downscaling <=256x256 is also exercised
+    blank = np.zeros((384, 384, 3), dtype=np.uint8)
+    ok, enc = cv2.imencode(".jpg", blank)
+    assert ok
+    kf_384 = enc.tobytes()
+
+    captured_requests: list[dict] = []
+
+    async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        raw_req = await reader.readuntil(b"\r\n\r\n")
+        content_len = 0
+        for line in raw_req.decode("utf-8", errors="ignore").splitlines():
+            if line.lower().startswith("content-length:"):
+                content_len = int(line.split(":", 1)[1].strip())
+        body_bytes = await reader.readexactly(content_len) if content_len else b"{}"
+        req_json = json.loads(body_bytes.decode("utf-8"))
+        captured_requests.append(req_json)
+
+        if not req_json.get("stream", False):
+            resp_body = json.dumps({"choices": [{"message": {"content": "Developer in blue shirt at desk."}}]}).encode("utf-8")
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                + f"Content-Length: {len(resp_body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + resp_body
+            )
+            await writer.drain()
+            writer.close()
+            return
+
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+            b"Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        )
+        await writer.drain()
+        writer.write(f"data: {json.dumps({'choices': [{'delta': {'content': 'Fast reply ready.'}}]})}\n\n".encode("utf-8"))
+        await writer.drain()
+        writer.write(b"data: [DONE]\n\n")
+        await writer.drain()
+        writer.close()
+
+    def _count_images(req_json: dict) -> int:
+        count = 0
+        for msg in req_json.get("messages", []):
+            content = msg.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "image_url":
+                        count += 1
+        return count
+
+    server = await asyncio.start_server(handle_http, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        for engine_cls, kwargs in (
+            (
+                LFM3OmniEngine,
+                {"endpoint": f"http://127.0.0.1:{port}", "tts_backend": "formant", "prefer_realtime_ws": False},
+            ),
+            (
+                CascadedEngine,
+                {"vlm_endpoint": f"http://127.0.0.1:{port}/v1/chat/completions", "tts_backend": "formant"},
+            ),
+        ):
+            captured_requests.clear()
+            eng = engine_cls(**kwargs)
+
+            # 1. Explicit visual query with empty cache -> sends AT MOST 1 downscaled <=256x256 image
+            req_vis = InferenceRequest(
+                epoch=201,
+                user_transcript="What color shirt am I wearing?",
+                keyframes_jpeg=[kf_384, kf_384, kf_384],
+                face_state_summary="[User: looking_at_camera]",
+            )
+            chunks1 = [c async for c in eng.stream_response(req_vis)]
+            assert any(c.pcm24k_bytes for c in chunks1)
+            assert _count_images(captured_requests[-1]) == 1
+
+            # Verify sent image was downscaled to <= 256x256
+            img_url = next(
+                p["image_url"]["url"]
+                for m in captured_requests[-1]["messages"]
+                if isinstance(m.get("content"), list)
+                for p in m["content"]
+                if p.get("type") == "image_url"
+            )
+            b64_data = img_url.split(",", 1)[1]
+            decoded = cv2.imdecode(np.frombuffer(base64.b64decode(b64_data), dtype=np.uint8), cv2.IMREAD_COLOR)
+            assert decoded is not None and max(decoded.shape[:2]) <= 256
+
+            # 2. Populate background cache via update_visual_context -> sends 1 <=256x256 image
+            summary = await eng.update_visual_context([kf_384, kf_384], "[User: looking_at_camera]")
+            assert "blue shirt" in summary
+            assert _count_images(captured_requests[-1]) == 1
+
+            # 3. Turn with NEW 3-frame batch uses cached [SCENE] & sends ZERO images synchronously
+            req_cached = InferenceRequest(
+                epoch=202,
+                user_transcript="What do you see on my shirt now?",
+                keyframes_jpeg=[kf_384 + b"changed", kf_384, kf_384],
+                face_state_summary="[User: looking_at_camera, actively_speaking]",
+            )
+            chunks2 = [c async for c in eng.stream_response(req_cached)]
+            assert any(c.pcm24k_bytes for c in chunks2)
+            assert _count_images(captured_requests[-1]) == 0
+            sys_msg = captured_requests[-1]["messages"][0]["content"]
+            assert "[SCENE] Developer in blue shirt at desk." in sys_msg
+            await eng.close()
+
+        cfg = load_config()
+        assert cfg.vision.dhash_threshold == 8
+        assert cfg.vision.ssim_threshold == 0.86
+        assert cfg.vision.motion_threshold == 0.055
+        assert cfg.vision.min_keyframe_interval_ms == 1200
+    finally:
+        server.close()
+        await server.wait_closed()

@@ -47,11 +47,11 @@ turn_detector:
 vision:
   frame_width: 384
   frame_height: 384
-  dhash_threshold: 6
-  ssim_threshold: 0.90
-  motion_threshold: 0.035
+  dhash_threshold: 8
+  ssim_threshold: 0.86
+  motion_threshold: 0.055
   max_keyframes: 3
-  min_keyframe_interval_ms: 250
+  min_keyframe_interval_ms: 1200
   raw_tokens_per_frame: 1024
   kept_tokens_per_frame: 256
   jpeg_quality: 82
