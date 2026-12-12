@@ -30,3 +30,7 @@ benchmarks/fixtures/*.mp4
 
 # Demo recordings (shipped separately in the submission zip)
 Video/
+
+# Submission artifacts kept local (the PDF is built by reports/build_report.py)
+REPORT.pdf
+docs/DEMO_SCRIPT.md

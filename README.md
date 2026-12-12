@@ -180,7 +180,7 @@ The suite covers binary framing and WebSocket transport, perception and turn det
 ├── config/                     default.yaml, docker.yaml
 ├── scripts/                    Model provisioning and GPU checks
 ├── tests/                      Pytest suite
-├── docs/                       ARCHITECTURE.md, DEMO_SCRIPT.md, images/
+├── docs/                       ARCHITECTURE.md, images/
 ├── reports/                    build_report.py: REPORT.pdf from the result JSON
 ├── Dockerfile
 ├── docker-compose.yml
@@ -188,7 +188,6 @@ The suite covers binary framing and WebSocket transport, perception and turn det
 ├── startup.bat
 ├── requirements.txt
 ├── REPORT.md
-├── REPORT.pdf
 └── README.md
 ```
 
