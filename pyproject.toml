@@ -1,0 +1,18 @@
+[project]
+name = "realtime-multimodal-voice-agent"
+version = "1.0.0"
+description = "Sub-500 ms real-time voice + video agent: Silero VAD, Smart Turn v3, Parakeet TDT, LFM3-VL-2B and Kokoro on the GPU"
+requires-python = ">=3.11"
+# Runtime dependencies are pinned in requirements.txt (installed by setup.bat / the Dockerfile).
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["ignore::DeprecationWarning:starlette.*", "ignore::DeprecationWarning:fastapi.*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E9", "F", "I"]

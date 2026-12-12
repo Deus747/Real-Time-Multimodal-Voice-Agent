@@ -1,17 +1,26 @@
-"""Deterministic audio and video benchmark fixtures (Kokoro speech + synthetic scenes)."""
+"""Deterministic audio, video, and inference fixtures for benchmarks (Kokoro speech, synthetic scenes, scripted engine)."""
 
 from __future__ import annotations
 
+import asyncio
 import io
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from typing import Any
 
 import cv2
 import numpy as np
 from PIL import Image
 
 from backend.config import MODELS_DIR
-from backend.inference.base import float32_to_pcm16_bytes, resample_linear_pcm16
-from backend.inference.simulation import synthesize_formant_speech_pcm24k
+from backend.inference.base import (
+    AudioOutputChunk,
+    InferenceEngine,
+    InferenceRequest,
+    float32_to_pcm16_bytes,
+    resample_pcm16_hq,
+    slice_pcm_into_chunks,
+)
 
 
 @dataclass(slots=True)
@@ -61,7 +70,7 @@ def generate_speaker_clips() -> SpeakerClipSet:
             def _synth16k(text: str, voice: str) -> bytes:
                 samples, sr = kokoro.create(text, voice=voice, speed=1.0, lang="en-us")
                 pcm = float32_to_pcm16_bytes(np.asarray(samples, dtype=np.float32))
-                return resample_linear_pcm16(pcm, int(sr), 16000)
+                return resample_pcm16_hq(pcm, int(sr), 16000)
 
             return SpeakerClipSet(
                 speaker_a_enroll=_synth16k(
@@ -155,8 +164,92 @@ def generate_scene_change_sequence(
 
 
 def make_sample_jpeg(rgb: tuple[int, int, int] = (200, 45, 45), size: int = 384) -> bytes:
-    """Create a solid-color 384x384 JPEG image for VLM/Omni latency benchmarks."""
+    """Create a solid-color 384x384 JPEG image for VLM latency benchmarks."""
     img = Image.new("RGB", (size, size), rgb)
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=85)
     return buf.getvalue()
+
+
+def scripted_pcm24k(duration_ms: int = 6000) -> bytes:
+    """Deterministic 24 kHz PCM16 pattern: 400 ms of 440 Hz tone, 200 ms of silence, repeated."""
+    n = int(24000 * (duration_ms / 1000.0))
+    t = np.arange(n, dtype=np.float32) / 24000.0
+    gate = ((t % 0.6) < 0.4).astype(np.float32)
+    return float32_to_pcm16_bytes(0.2 * np.sin(2.0 * np.pi * 440.0 * t) * gate)
+
+
+class ScriptedEngine(InferenceEngine):
+    """Deterministic streaming engine for barge-in and streaming benchmarks.
+
+    Emits fixed-duration 24 kHz PCM16 chunks from `scripted_pcm24k` with configurable
+    first-chunk and inter-chunk delays. It honors `cancel(epoch)` between chunks (waking
+    early from its delay) and never loads a model or runs TTS.
+    """
+
+    name = "scripted"
+
+    def __init__(
+        self,
+        *,
+        chunk_duration_ms: int = 20,
+        first_chunk_delay_ms: float = 0.0,
+        inter_chunk_delay_ms: float = 0.0,
+        duration_ms: int = 6000,
+        text: str = "This is a deterministic scripted benchmark reply.",
+    ) -> None:
+        super().__init__()
+        self.chunk_duration_ms = int(chunk_duration_ms)
+        self.first_chunk_delay_s = max(0.0, first_chunk_delay_ms / 1000.0)
+        self.inter_chunk_delay_s = max(0.0, inter_chunk_delay_ms / 1000.0)
+        self.duration_ms = int(duration_ms)
+        self.text = text
+        self._pcm24k = scripted_pcm24k(self.duration_ms)
+
+    async def _delay_or_cancel(self, epoch: int, delay_s: float) -> bool:
+        """Sleep for `delay_s` unless `cancel(epoch)` fires first; True means cancelled."""
+        if delay_s <= 0.0:
+            return self.is_epoch_cancelled(epoch)
+        event = self._cancel_events.get(epoch)
+        if event is None:
+            await asyncio.sleep(delay_s)
+        else:
+            try:
+                await asyncio.wait_for(event.wait(), timeout=delay_s)
+            except asyncio.TimeoutError:
+                pass
+        return self.is_epoch_cancelled(epoch)
+
+    async def warmup(self) -> None:
+        return None
+
+    async def health(self) -> dict[str, Any]:
+        return {
+            "engine": self.name,
+            "ready": True,
+            "chunk_duration_ms": self.chunk_duration_ms,
+            "duration_ms": self.duration_ms,
+        }
+
+    async def synthesize_greeting(self, text: str, epoch: int = 0) -> AsyncIterator[AudioOutputChunk]:
+        async for chunk in self.stream_response(InferenceRequest(epoch=epoch, user_transcript=text)):
+            yield chunk
+
+    async def stream_response(self, request: InferenceRequest) -> AsyncIterator[AudioOutputChunk]:
+        self._ensure_epoch_state(request.epoch)
+        try:
+            if await self._delay_or_cancel(request.epoch, self.first_chunk_delay_s):
+                return
+            for chunk in slice_pcm_into_chunks(
+                request.epoch,
+                self._pcm24k,
+                self.text,
+                chunk_duration_ms=self.chunk_duration_ms,
+            ):
+                if self.is_epoch_cancelled(request.epoch):
+                    return
+                yield chunk
+                if await self._delay_or_cancel(request.epoch, self.inter_chunk_delay_s):
+                    return
+        finally:
+            self._clear_epoch_state(request.epoch)

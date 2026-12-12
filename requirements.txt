@@ -1,7 +1,6 @@
 # Core Web & Real-Time Transport
 fastapi>=0.115.0,<1.0.0
 uvicorn[standard]>=0.32.0,<1.0.0
-websockets>=13.0
 aiortc>=1.9.0
 av>=12.0.0
 httpx>=0.27.0,<1.0.0
@@ -14,12 +13,12 @@ pyyaml>=6.0.1,<7.0.0
 # Vision & Audio Processing
 opencv-python-headless>=4.10.0,<5.0.0
 pillow>=10.4.0,<12.0.0
-soundfile>=0.12.1,<1.0.0
 
-# GPU/CPU Edge Perception & Local TTS (CUDA 13 + cuDNN 9 native RTX 5060 Ti; fallback CPU onnxruntime)
-onnxruntime-gpu[cuda,cudnn]>=1.19.0,<2.0.0
+# GPU-only model inference (CUDA 13 + cuDNN 9, RTX 5060 Ti): VAD, Smart Turn, Parakeet ASR,
+# ERes2NetV2 speaker ID and Kokoro TTS all run on onnxruntime's CUDAExecutionProvider.
+onnxruntime-gpu[cuda,cudnn]>=1.32.0,<2.0.0
+onnx-asr>=0.13.0,<1.0.0
 mediapipe>=0.10.14,<1.0.0
-sherpa-onnx>=1.10.30,<2.0.0
 kokoro-onnx>=0.4.0,<1.0.0
 
 # Testing

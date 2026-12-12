@@ -17,6 +17,7 @@ build/
 # Self-contained local model weights & caches (keep directory placeholder only)
 models/*
 !models/.gitkeep
+.scratch/
 
 # Benchmark & temporary media outputs
 benchmarks/results/*.wav

@@ -1,4 +1,5 @@
-"""Unit & integration tests for streamlined DeepSeek V4.1, Simulation, Parakeet TDT ASR, and GPU Kokoro TTS."""
+"""Inference tests: LFM3-VL streaming engine (against a mock llama-server), Kokoro GPU TTS,
+Parakeet ASR, model provisioning, and the streaming text helpers."""
 
 from __future__ import annotations
 
@@ -8,199 +9,268 @@ import json
 import os
 import time
 import zipfile
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import av
 import cv2
 import numpy as np
-import onnxruntime as ort
 import pytest
-import sherpa_onnx
 
 from backend.audio.asr import StreamingASREngine
-from backend.config import MODELS_DIR, REPO_ROOT, load_config
+from backend.config import MODELS_DIR, REPO_ROOT, LLMConfig, load_config
+from backend.gpu import create_gpu_session
 from backend.inference import (
-    AudioOutputChunk,
     ClauseSplitter,
-    CloudAPIEngine,
-    DeepSeekV4Engine,
-    InferenceEngine,
     InferenceRequest,
-    KokoroONNXSynthesizer,
-    PiperONNXSynthesizer,
-    SimulationEngine,
+    LFM3VLEngine,
     create_engine,
 )
 from backend.inference.base import (
-    StreamingThinkFilter,
+    StreamingBracketFilter,
     prepare_utterance_pcm24k,
     resample_pcm16_hq,
-    strip_thinking_tags,
 )
+from tests.fakes import tone_pcm24k
 
 
+# ---------------------------------------------------------------------------
+# Mock llama-server: OpenAI-compatible SSE on a random local port
+# ---------------------------------------------------------------------------
+class MockLlamaServer:
+    """Records request bodies/headers and streams `reply` as one SSE content delta.
+
+    With `stall_first=True` the first request sends one delta and then hangs (no [DONE]),
+    which exercises mid-stream cancellation.
+    """
+
+    def __init__(self, reply: str = "Nice, go on.", *, stall_first: bool = False) -> None:
+        self.reply = reply
+        self.stall_first = stall_first
+        self.requests: list[tuple[str, dict]] = []
+        self.base_url = ""
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        head = (await reader.readuntil(b"\r\n\r\n")).decode("utf-8", errors="ignore")
+        length = next(
+            (int(line.split(":", 1)[1]) for line in head.splitlines() if line.lower().startswith("content-length:")),
+            0,
+        )
+        body = json.loads(await reader.readexactly(length)) if length else {}
+        if not head.startswith("POST"):
+            writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{"status":"ok"}')
+        else:
+            self.requests.append((head, body))
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+            delta = {"choices": [{"delta": {"content": self.reply}}]}
+            writer.write(f"data: {json.dumps(delta)}\n\n".encode())
+            await writer.drain()
+            if self.stall_first and len(self.requests) == 1:
+                await asyncio.sleep(1.2)
+            else:
+                writer.write(b"data: [DONE]\n\n")
+        await writer.drain()
+        writer.close()
+
+    @asynccontextmanager
+    async def running(self) -> AsyncIterator[MockLlamaServer]:
+        server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self.base_url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1"
+        try:
+            yield self
+        finally:
+            server.close()
+            await server.wait_closed()
+
+
+def _engine(base_url: str, **kwargs) -> LFM3VLEngine:
+    """LFM3VLEngine against the mock server, with tone audio instead of Kokoro synthesis."""
+    engine = LFM3VLEngine(LLMConfig(base_url=base_url, autostart=False), **kwargs)
+
+    async def _tone(clause: str) -> bytes:
+        return tone_pcm24k(60.0 * len(clause.split()))
+
+    engine._synthesize_clause = _tone  # type: ignore[method-assign]
+    return engine
+
+
+def _image_parts(body: dict) -> list[dict]:
+    return [
+        part
+        for message in body["messages"]
+        if isinstance(message["content"], list)
+        for part in message["content"]
+        if part.get("type") == "image_url"
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Configuration and streaming text helpers
+# ---------------------------------------------------------------------------
 def test_local_cache_env_containment() -> None:
-    """All ML caches must resolve inside <repo_root>/models/ rather than user home."""
+    """All ML caches resolve inside <repo_root>/models/ rather than the user profile."""
     cfg = load_config()
-    assert cfg.active_profile == "deepseek_v4"
-    assert cfg.active_profile in cfg.profiles
+    assert isinstance(create_engine(cfg), LFM3VLEngine)
     for var in ("MODELS_DIR", "HF_HOME", "TORCH_HOME", "XDG_CACHE_HOME"):
         val = Path(os.environ[var]).resolve()
         assert str(val).startswith(str(MODELS_DIR.resolve())), f"{var}={val} escaped {MODELS_DIR}"
 
 
-@pytest.mark.asyncio
-async def test_protocol_compliance_and_deepseek_v4_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Both deepseek_v4 (plus cloud_api alias) and simulation implement InferenceEngine cleanly."""
-    for env_var in ("CLOUD_API_BASE_URL", "CLOUD_API_MODEL", "CLOUD_API_REASONING_EFFORT"):
-        monkeypatch.delenv(env_var, raising=False)
-    monkeypatch.setattr("backend.inference.cloud_api._read_dotenv_value", lambda _k: "")
-
-    cfg = load_config()
-    assert cfg.vad.threshold == pytest.approx(0.42)
-    assert cfg.vad.neg_threshold == pytest.approx(0.28)
-    assert cfg.vad.min_silence_ms == 220
-    assert cfg.turn_detector.silence_ms_default == 320
-    assert "Alex" in cfg.context.system_prompt
-
-    for profile in ("deepseek_v4", "cloud_api", "simulation"):
-        engine = create_engine(profile, cfg)
-        assert isinstance(engine, InferenceEngine)
-        if profile == "simulation":
-            await engine.warmup()
-        info = await engine.health()
-        assert Path(info["MODELS_DIR"]).resolve() == MODELS_DIR.resolve()
-        assert str(Path(info["HF_HOME"]).resolve()).startswith(str(MODELS_DIR.resolve()))
-        await engine.close()
-
-    ds = create_engine("deepseek_v4", cfg)
-    assert isinstance(ds, DeepSeekV4Engine)
-    assert isinstance(ds, CloudAPIEngine)
-    assert ds.name == "deepseek_v4"
-    assert ds.base_url == "https://api.deepseek.com/v1"
-    assert ds.model == "deepseek-flash"
-    assert ds.reasoning_effort == "none"
-    assert ds.vision_enabled is True
-    assert ds.tts_backend == "kokoro"
-    assert ds.tts_voice == "am_michael"
-    assert ds.chunk_duration_ms == 20
-    assert ds.first_clause_words == 3
-    await ds.close()
-
-
-def test_streaming_think_filter_and_strip() -> None:
-    """StreamingThinkFilter removes <think>...</think> across token splits."""
-    flt = StreamingThinkFilter()
-    tokens = ["<thi", "nk>internal", " chain of thought</th", "ink>Hello", " world!"]
-    out = "".join(flt.push(t) for t in tokens) + flt.flush()
-    assert out == "Hello world!"
-    assert strip_thinking_tags("<think>secret</think> Visible reply") == "Visible reply"
-
-
 def test_clause_splitter_punctuation_and_comma_flushing() -> None:
-    """ClauseSplitter flushes fast 3-word initial clauses and punctuation boundaries."""
+    """The first clause flushes after 3 words; later clauses on punctuation."""
     splitter = ClauseSplitter(min_clause_chars=4, min_comma_chars=12, max_clause_chars=80, first_clause_words=3)
     emitted: list[str] = []
-    for tok in [
-        "Hi ", "there ", "Alex, ", "let's ", "discuss ", "caching ", "today. ",
-        "How ", "do ", "you ", "handle ", "eviction?",
-    ]:
+    for tok in ["Hi ", "there ", "Alex, ", "let's ", "discuss ", "caching ", "today. ", "How ", "do ", "you ", "handle ", "eviction?"]:
         emitted.extend(splitter.push(tok))
     tail = splitter.flush()
     if tail:
         emitted.append(tail)
-
     assert len(emitted) >= 2
     assert "Hi there Alex," in emitted[0]
     assert emitted[-1].endswith("?")
 
 
+def test_bracket_filter_drops_markers_across_token_splits() -> None:
+    """Echoed context markers are never spoken; an unclosed long bracket is released as text."""
+    flt = StreamingBracketFilter(max_span=40)
+    out = "".join(flt.push(t) for t in ["Sure", " [interrup", "ted by user]", " go on."]) + flt.flush()
+    assert " ".join(out.split()) == "Sure go on."
+    long_open = "[" + "x" * 50
+    assert flt.push(long_open) + flt.flush() == long_open
+
+
+def test_hq_resampling_to_24k() -> None:
+    sine_22k = (np.sin(np.linspace(0, 40 * np.pi, 2205)) * 12000).astype("<i2").tobytes()
+    out_24k = prepare_utterance_pcm24k(resample_pcm16_hq(sine_22k, 22050, 24000))
+    assert len(out_24k) == 2400 * 2
+
+
+# ---------------------------------------------------------------------------
+# LFM3-VL engine against a mock llama-server
+# ---------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_simulation_engine_piper_fast_ttfa_and_cancel() -> None:
-    """SimulationEngine with Male Piper ONNX produces contextual audio and cancels in <25ms."""
-    engine = SimulationEngine(
-        simulated_ttfa_ms=15.0,
-        chunk_duration_ms=20,
-        inter_chunk_delay_ms=10.0,
-        tts_backend="piper",
-        use_kokoro_if_available=False,
+async def test_lfm3_vl_prompt_cache_contract_and_opener_grammar() -> None:
+    """Requests carry cache_prompt, keep the system prompt byte-identical across turns, put
+    live perception in the last user message, and record per-stage timings."""
+    async with MockLlamaServer().running() as mock:
+        engine = _engine(mock.base_url)
+        await engine.warmup()
+        assert engine.server_ready is True
+
+        for epoch, face in ((41, "gaze=center"), (42, "gaze=left, mouth=open")):
+            req = InferenceRequest(
+                epoch=epoch,
+                user_transcript="I built a cache.",
+                face_state_summary=face,
+                system_prompt="You are Alex.",
+                metadata={"visual_changed": False, "turn_index": 1},
+            )
+            chunks = [c async for c in engine.stream_response(req)]
+            assert any(c.pcm24k_bytes for c in chunks) and chunks[-1].is_final
+
+        (_, body0), (_, body1) = mock.requests
+        assert body0["cache_prompt"] is True and body1["cache_prompt"] is True
+        assert body0["messages"][0] == body1["messages"][0] == {"role": "system", "content": "You are Alex."}
+        assert "gaze=left" in body1["messages"][-1]["content"]
+        assert "grammar" not in body1
+        timings = engine.turn_timings[42]
+        assert 0 < timings["llm_first_token_ms"] <= timings["first_clause_ms"] <= timings["first_audio_ms"]
+        await engine.close()
+
+    # With reply openers the reply must start with one of them, never the previous turn's
+    openers = LFM3VLEngine(LLMConfig(autostart=False), reply_openers=["Got it.", "I see."])
+    body = openers._build_body(
+        [
+            {"role": "system", "content": "You are Alex."},
+            {"role": "assistant", "content": "Got it. Tell me more."},
+            {"role": "user", "content": "Sure."},
+        ],
+        60,
     )
-    await engine.warmup()
-    req = InferenceRequest(
-        epoch=5,
-        user_transcript="What do you see on my camera?",
-        keyframes_jpeg=[b"\xff\xd8\xff\xe0dummy_jpeg"],
-        face_state_summary="[User: looking_at_camera, smiling, mouth_closed]",
-        speaker_state_summary="[Speaker: primary]",
-    )
-
-    chunks: list[AudioOutputChunk] = []
-    t0 = time.perf_counter()
-    ttfa_ms: float | None = None
-    async for ch in engine.stream_response(req):
-        if ttfa_ms is None and ch.pcm24k_bytes:
-            ttfa_ms = (time.perf_counter() - t0) * 1000.0
-        chunks.append(ch)
-    assert ttfa_ms is not None and ttfa_ms < 280.0, f"Piper sim TTFA={ttfa_ms:.1f}ms"
-    assert chunks[-1].is_final is True
-    text = "".join(c.text_delta for c in chunks).lower()
-    assert "camera" in text and "smiling" in text
-
-    # Mid-stream cancellation (<25ms)
-    req2 = InferenceRequest(epoch=6, user_transcript="Tell me a longer update please.")
-    received: list[AudioOutputChunk] = []
-
-    async def _consume() -> None:
-        async for ch in engine.stream_response(req2):
-            received.append(ch)
-
-    task = asyncio.create_task(_consume())
-    while len(received) < 2:
-        await asyncio.sleep(0.005)
-    t_cancel = time.perf_counter()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert (time.perf_counter() - t_cancel) * 1000.0 < 25.0
-    await engine.close()
+    assert 'opener ::= "I see."' in body["grammar"]
+    assert "Got it." not in body["grammar"]
+    await openers.close()
 
 
 @pytest.mark.asyncio
-async def test_simulation_engine_with_gpu_kokoro_am_michael() -> None:
-    """KokoroONNXSynthesizer (am_michael) loads cleanly with GPU acceleration and synthesizes 24kHz PCM."""
-    kokoro_path = MODELS_DIR / "tts" / "kokoro-v1.0.onnx"
-    voices_path = MODELS_DIR / "tts" / "voices-v1.0.bin"
-    if not (kokoro_path.is_file() and voices_path.is_file()):
+async def test_lfm3_vl_visual_gating_and_keyframe_downscale() -> None:
+    """One keyframe (<= image_max_dim) is attached on turn 0, after a scene change, or for an
+    explicit visual question; steady-scene turns send text only."""
+    ok, enc = cv2.imencode(".jpg", np.zeros((480, 480, 3), dtype=np.uint8))
+    assert ok
+    frame = enc.tobytes()
+
+    async with MockLlamaServer("Great, tell me more.").running() as mock:
+        engine = _engine(mock.base_url)
+        cases = [
+            ("Hi Alex, I built distributed services.", {"visual_changed": True, "turn_index": 0}, 1),
+            ("We used Kafka and Redis.", {"visual_changed": False, "turn_index": 1}, 0),
+            ("What am I holding in my hand?", {"visual_changed": False, "turn_index": 2}, 1),
+        ]
+        for epoch, (text, meta, expected_images) in enumerate(cases, start=31):
+            req = InferenceRequest(epoch=epoch, user_transcript=text, keyframes_jpeg=[frame, frame], metadata=meta)
+            _ = [c async for c in engine.stream_response(req)]
+            images = _image_parts(mock.requests[-1][1])
+            assert len(images) == expected_images, text
+            assert req.metadata["image_attached"] is bool(expected_images)
+
+        url = _image_parts(mock.requests[0][1])[0]["image_url"]["url"]
+        decoded = cv2.imdecode(np.frombuffer(base64.b64decode(url.split(",", 1)[1]), np.uint8), cv2.IMREAD_COLOR)
+        assert max(decoded.shape[:2]) <= engine.llm.image_max_dim
+        await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_lfm3_vl_mid_stream_cancel_and_recovery() -> None:
+    """cancel(epoch) ends a stalled SSE stream in <25 ms without loop errors; the next turn works."""
+    loop = asyncio.get_running_loop()
+    orig_handler = loop.get_exception_handler()
+    loop_errors: list[dict] = []
+    loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+    try:
+        async with MockLlamaServer("Great answer! Tell me more.", stall_first=True).running() as mock:
+            engine = _engine(mock.base_url)
+            got: list = []
+            t_cancel = 0.0
+            async for chunk in engine.stream_response(InferenceRequest(epoch=61, user_transcript="Hello Alex.")):
+                got.append(chunk)
+                t_cancel = time.perf_counter()
+                await engine.cancel(61)
+            assert got
+            assert (time.perf_counter() - t_cancel) * 1000.0 < 25.0
+
+            again = [c async for c in engine.stream_response(InferenceRequest(epoch=62, user_transcript="Carry on."))]
+            assert any(c.pcm24k_bytes for c in again) and again[-1].is_final
+            await engine.close()
+        await asyncio.sleep(0.05)
+        assert not loop_errors, f"Unexpected loop exceptions: {loop_errors}"
+    finally:
+        loop.set_exception_handler(orig_handler)
+
+
+# ---------------------------------------------------------------------------
+# GPU models
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_kokoro_gpu_greeting_streams_24k_audio() -> None:
+    """Kokoro (am_michael) loads on CUDA and streams the greeting clause by clause."""
+    cfg = load_config()
+    if not (REPO_ROOT / cfg.tts.model_path).is_file():
         pytest.skip("Kokoro TTS weights not downloaded")
-
-    engine = SimulationEngine(
-        simulated_ttfa_ms=10.0,
-        chunk_duration_ms=20,
-        inter_chunk_delay_ms=2.0,
-        tts_backend="kokoro",
-        tts_voice="am_michael",
-        use_kokoro_if_available=True,
-    )
-    await engine.warmup()
-    info = await engine.health()
-    assert info["kokoro_loaded"] is True
-    assert engine.kokoro.active_provider in ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider")
-
-    greet_chunks = [c async for c in engine.synthesize_greeting("Hi there! I'm Alex.", epoch=12)]
-    assert len(greet_chunks) >= 2
-    assert greet_chunks[-1].is_final is True
-    pcm = b"".join(c.pcm24k_bytes for c in greet_chunks)
-    arr = np.frombuffer(pcm, dtype="<i2")
-    assert arr.size >= 4800 and np.max(np.abs(arr)) > 200
+    engine = LFM3VLEngine(LLMConfig(autostart=False), cfg.tts)
+    chunks = [c async for c in engine.synthesize_greeting("Hi there! I'm Alex.", epoch=12)]
+    assert engine.kokoro.active_provider == "CUDAExecutionProvider"
+    assert len(chunks) >= 2 and chunks[-1].is_final
+    pcm = np.frombuffer(b"".join(c.pcm24k_bytes for c in chunks), dtype="<i2")
+    assert pcm.size >= 4800 and np.max(np.abs(pcm)) > 200
     await engine.close()
 
 
 def test_downloaded_models_load_cleanly_from_local_models_dir() -> None:
-    """Verify all provisioned edge models in D:\\projects\\Wipro\\models\\ load cleanly."""
-    # 1. Silero VAD ONNX
-    vad_path = MODELS_DIR / "vad" / "silero_vad.onnx"
-    assert vad_path.is_file(), f"Missing {vad_path}"
-    vad_sess = ort.InferenceSession(str(vad_path), providers=["CPUExecutionProvider"])
+    """Every provisioned model under models/ loads, and the ONNX ones run on CUDA."""
+    vad_sess = create_gpu_session(MODELS_DIR / "vad" / "silero_vad.onnx")
+    assert vad_sess.get_providers()[0] == "CUDAExecutionProvider"
     out = vad_sess.run(
         None,
         {
@@ -211,350 +281,85 @@ def test_downloaded_models_load_cleanly_from_local_models_dir() -> None:
     )
     assert 0.0 <= float(np.asarray(out[0]).reshape(-1)[0]) <= 1.0
 
-    # 2. MediaPipe FaceLandmarker .task
     face_path = MODELS_DIR / "vision" / "face_landmarker.task"
     assert face_path.is_file() and zipfile.is_zipfile(face_path)
 
-    # 3. 3D-Speaker ERes2NetV2 via sherpa-onnx
-    spk_path = MODELS_DIR / "speaker" / "3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx"
-    assert spk_path.is_file()
-    ext = sherpa_onnx.SpeakerEmbeddingExtractor(
-        sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(spk_path), num_threads=1, provider="cpu")
-    )
-    assert ext.dim == 192
+    spk_sess = create_gpu_session(MODELS_DIR / "speaker" / "3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx")
+    assert spk_sess.run(None, {"x": np.zeros((1, 120, 80), dtype=np.float32)})[0].shape == (1, 192)
 
-    # 4. Smart Turn v3 ONNX
-    turn_path = MODELS_DIR / "turn" / "smart_turn_v3.onnx"
-    assert turn_path.is_file()
-    turn_sess = ort.InferenceSession(str(turn_path), providers=["CPUExecutionProvider"])
-    assert len(turn_sess.get_inputs()) >= 1
+    # Smart Turn v3.2 GPU export: fixed (1, 80, 800) Whisper log-mel input
+    turn_sess = create_gpu_session(MODELS_DIR / "turn" / "smart_turn_v3_gpu.onnx")
+    prob = turn_sess.run(None, {"input_features": np.zeros((1, 80, 800), dtype=np.float32)})[0]
+    assert 0.0 <= float(prob.reshape(-1)[0]) <= 1.0
 
-    # 5. Kokoro TTS + Male Piper Ryan INT8
-    kokoro_path = MODELS_DIR / "tts" / "kokoro-v1.0.onnx"
-    voices_path = MODELS_DIR / "tts" / "voices-v1.0.bin"
-    assert kokoro_path.is_file() and voices_path.is_file()
-    ryan_onnx = MODELS_DIR / "tts" / "piper" / "vits-piper-en_US-ryan-medium-int8" / "en_US-ryan-medium.onnx"
-    assert ryan_onnx.is_file()
-    ryan_sess = ort.InferenceSession(str(ryan_onnx), providers=["CPUExecutionProvider"])
-    assert len(ryan_sess.get_inputs()) >= 3
+    assert (MODELS_DIR / "tts" / "kokoro-v1.0.onnx").is_file()
+    assert (MODELS_DIR / "tts" / "voices-v1.0.bin").is_file()
 
-    # 6. NVIDIA Parakeet TDT 0.6B v3 INT8 + Zipformer EN partials
-    pk_dir = MODELS_DIR / "asr" / "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
-    assert (pk_dir / "tokens.txt").is_file()
-    assert (pk_dir / "encoder.int8.onnx").is_file()
-    assert (pk_dir / "decoder.int8.onnx").is_file()
-    assert (pk_dir / "joiner.int8.onnx").is_file()
+    pk_dir = MODELS_DIR / "asr" / "parakeet-tdt-0.6b-v3-onnx"
+    for name in ("vocab.txt", "nemo128.onnx", "encoder-model.onnx", "encoder-model.onnx.data", "decoder_joint-model.onnx"):
+        assert (pk_dir / name).is_file(), name
 
-    zf_dir = MODELS_DIR / "asr" / "sherpa-onnx-streaming-zipformer-en-2023-06-26"
-    assert (zf_dir / "tokens.txt").is_file()
-    assert len(list(zf_dir.glob("*.onnx"))) >= 3
+    cfg = load_config()
+    assert (REPO_ROOT / cfg.llm.model_path).is_file() and (REPO_ROOT / cfg.llm.mmproj_path).is_file()
 
 
-def test_parakeet_tdt_hybrid_asr_transcribes_and_resets() -> None:
-    """StreamingASREngine runs Parakeet TDT 0.6B v3 finalize() cleanly and resets state."""
-    asr = StreamingASREngine()
-    if not asr.is_ready:
-        pytest.skip("Parakeet / Zipformer ASR models not present")
-    assert asr.parakeet_ready is True
-    assert "parakeet" in asr.backend
+def test_parakeet_tdt_gpu_asr_partial_finalize_and_reset() -> None:
+    """Parakeet partials are non-destructive; finalize returns the punctuated utterance and clears."""
+    para_dir = MODELS_DIR / "asr" / "parakeet-tdt-0.6b-v3-onnx"
+    if not (para_dir / "config.json").is_file():
+        pytest.skip("Parakeet TDT ONNX model not present")
+    asr = StreamingASREngine(para_dir)
+    assert asr.backend.startswith("parakeet_tdt_0.6b_v3_")
 
     yt_clip = REPO_ROOT / "benchmarks" / "fixtures" / "youtube_test.mp4"
     if yt_clip.is_file():
         container = av.open(str(yt_clip))
         resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
-        pcm_parts = [rf.to_ndarray().reshape(-1) for f in container.decode(audio=0) for rf in resampler.resample(f)]
+        parts = [rf.to_ndarray().reshape(-1) for f in container.decode(audio=0) for rf in resampler.resample(f)]
         container.close()
-        pcm16 = np.concatenate(pcm_parts[:]).astype(np.int16)[: 16000 * 10]
+        pcm16 = np.concatenate(parts).astype(np.int16)[: 16000 * 10]
         for i in range(0, len(pcm16), 512):
             asr.accept_pcm16(pcm16[i : i + 512].tobytes())
+        partial = asr.transcribe()
+        assert asr.buffered_ms == pytest.approx(10_000.0)
         text = asr.finalize()
+        assert text == partial
         assert "interview" in text.lower()
         assert any(p in text for p in (".", ","))
+        assert asr.buffered_ms == 0.0
 
     asr.accept_pcm16(np.zeros(1600, dtype=np.int16).tobytes())
     asr.reset()
     assert asr.finalize() == ""
 
 
-def test_male_piper_ryan_tts_and_hq_24k_resampling() -> None:
-    """Male Piper Ryan INT8 synthesizes crisp 24kHz PCM with HQ resampler."""
-    piper = PiperONNXSynthesizer("models/tts/piper/vits-piper-en_US-ryan-medium-int8")
-    if not piper.is_available:
-        pytest.skip("Male Piper Ryan model not present")
-    assert piper.load() is True
-    pcm = piper.synthesize_pcm24k("Welcome! Tell me about your favorite architecture challenge.")
-    assert len(pcm) > 4800 and len(pcm) % 2 == 0
-    arr = np.frombuffer(pcm, dtype="<i2")
-    assert np.max(np.abs(arr)) > 500
+def test_parakeet_committed_prefix_limits_final_decode_to_new_speech() -> None:
+    """After a committed mid-utterance pause, finalize decodes only the speech after it."""
+    from backend.inference.base import KokoroONNXSynthesizer
 
-    sine_22k = (np.sin(np.linspace(0, 40 * np.pi, 2205)) * 12000).astype("<i2").tobytes()
-    out_24k = prepare_utterance_pcm24k(resample_pcm16_hq(sine_22k, 22050, 24000))
-    assert len(out_24k) == 2400 * 2
-
-
-@pytest.mark.asyncio
-async def test_deepseek_v4_smart_visual_token_gating_and_tts_switch() -> None:
-    """DeepSeekV4Engine attaches 1 <=320px frame only on visual change/turn 0/visual query and supports voice switch."""
-    blank = np.zeros((480, 480, 3), dtype=np.uint8)
-    ok, enc = cv2.imencode(".jpg", blank)
-    assert ok
-    kf_480 = enc.tobytes()
-
-    captured_bodies: list[dict] = []
-
-    async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        raw_req = await reader.readuntil(b"\r\n\r\n")
-        content_len = 0
-        for line in raw_req.decode("utf-8", errors="ignore").splitlines():
-            if line.lower().startswith("content-length:"):
-                content_len = int(line.split(":", 1)[1].strip())
-        body_bytes = await reader.readexactly(content_len) if content_len else b"{}"
-        captured_bodies.append(json.loads(body_bytes.decode("utf-8")))
-
-        writer.write(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-            b"Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
-        )
-        await writer.drain()
-        writer.write(
-            f"data: {json.dumps({'choices': [{'delta': {'content': 'Great, tell me more.'}}]})}\n\n".encode("utf-8")
-        )
-        await writer.drain()
-        writer.write(b"data: [DONE]\n\n")
-        await writer.drain()
-        writer.close()
-
-    def _count_images(req_json: dict) -> int:
-        return sum(
-            1
-            for m in req_json.get("messages", [])
-            if isinstance(m.get("content"), list)
-            for p in m["content"]
-            if isinstance(p, dict) and p.get("type") == "image_url"
-        )
-
-    server = await asyncio.start_server(handle_http, "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-    try:
-        engine = DeepSeekV4Engine(
-            base_url=f"http://127.0.0.1:{port}/v1",
-            model="deepseek-flash",
-            reasoning_effort="none",
-            vision_enabled=True,
-            api_key="sk-test-123",
-            tts_backend="piper",
-            tts_voice="en_US-ryan-medium",
-        )
-        await engine.warmup()
-
-        # Turn 0 with visual_changed=True -> sends 1 <=320x320 image
-        req0 = InferenceRequest(
-            epoch=31,
-            user_transcript="Hi Alex, I built distributed services.",
-            keyframes_jpeg=[kf_480, kf_480],
-            face_state_summary="[User: looking_at_camera]",
-            metadata={"visual_changed": True, "turn_index": 0},
-        )
-        ch0 = [c async for c in engine.stream_response(req0)]
-        assert any(c.pcm24k_bytes for c in ch0)
-        assert _count_images(captured_bodies[-1]) == 1
-
-        img_url = next(
-            p["image_url"]["url"]
-            for m in captured_bodies[-1]["messages"]
-            if isinstance(m.get("content"), list)
-            for p in m["content"]
-            if p.get("type") == "image_url"
-        )
-        decoded = cv2.imdecode(np.frombuffer(base64.b64decode(img_url.split(",", 1)[1]), dtype=np.uint8), cv2.IMREAD_COLOR)
-        assert decoded is not None and max(decoded.shape[:2]) <= 320
-
-        # Turn 1 steady scene + non-visual question -> sends 0 images!
-        req1 = InferenceRequest(
-            epoch=32,
-            user_transcript="We used Kafka and Redis.",
-            keyframes_jpeg=[kf_480],
-            face_state_summary="[User: looking_at_camera]",
-            metadata={"visual_changed": False, "turn_index": 1},
-        )
-        _ = [c async for c in engine.stream_response(req1)]
-        assert _count_images(captured_bodies[-1]) == 0
-
-        # Turn 2 steady scene + explicit visual question -> sends 1 image!
-        req2 = InferenceRequest(
-            epoch=33,
-            user_transcript="What am I holding in my hand?",
-            keyframes_jpeg=[kf_480],
-            metadata={"visual_changed": False, "turn_index": 2},
-        )
-        _ = [c async for c in engine.stream_response(req2)]
-        assert _count_images(captured_bodies[-1]) == 1
-
-        # Runtime TTS backend switch + synthesize_greeting
-        cfg_res = engine.configure(tts_backend="kokoro", tts_voice="am_michael")
-        assert cfg_res["tts_backend"] == "kokoro"
-        assert cfg_res["tts_voice"] == "am_michael"
-        greet = [c async for c in engine.synthesize_greeting("Welcome to the interview!", epoch=34)]
-        assert len(greet) >= 2 and greet[-1].is_final is True
-        await engine.close()
-    finally:
-        server.close()
-        await server.wait_closed()
-
-
-@pytest.mark.asyncio
-async def test_deepseek_v4_mock_sse_cancel_and_recovery() -> None:
-    """DeepSeekV4Engine cancels mid-SSE stream in <25ms without loop errors and recovers cleanly."""
-    loop = asyncio.get_running_loop()
-    orig_handler = loop.get_exception_handler()
-    loop_errors: list[dict] = []
-    loop.set_exception_handler(lambda lp, ctx: loop_errors.append(ctx))
-
-    call_idx = 0
-
-    async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        nonlocal call_idx
-        call_idx += 1
-        raw_req = await reader.readuntil(b"\r\n\r\n")
-        content_len = 0
-        for line in raw_req.decode("utf-8", errors="ignore").splitlines():
-            if line.lower().startswith("content-length:"):
-                content_len = int(line.split(":", 1)[1].strip())
-        if content_len:
-            await reader.readexactly(content_len)
-
-        writer.write(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-            b"Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
-        )
-        await writer.drain()
-        writer.write(
-            f"data: {json.dumps({'choices': [{'delta': {'content': 'Great answer! Tell me more.'}}]})}\n\n".encode("utf-8")
-        )
-        await writer.drain()
-        if call_idx == 1:
-            await asyncio.sleep(1.2)
-        else:
-            writer.write(b"data: [DONE]\n\n")
-            await writer.drain()
-        try:
-            writer.close()
-        except Exception:
-            pass
-
-    server = await asyncio.start_server(handle_http, "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-    try:
-        engine = DeepSeekV4Engine(
-            base_url=f"http://127.0.0.1:{port}/v1",
-            model="deepseek-flash",
-            reasoning_effort="none",
-            api_key="sk-test-cancel",
-            tts_backend="formant",
-        )
-        req1 = InferenceRequest(epoch=61, user_transcript="Hello Alex.")
-        got1: list[AudioOutputChunk] = []
-        t_cancel = 0.0
-        async for ch in engine.stream_response(req1):
-            got1.append(ch)
-            t_cancel = time.perf_counter()
-            await engine.cancel(61)
-        assert len(got1) >= 1
-        assert (time.perf_counter() - t_cancel) * 1000.0 < 25.0
-
-        req2 = InferenceRequest(epoch=62, user_transcript="Carry on.")
-        got2 = [c async for c in engine.stream_response(req2)]
-        assert any(c.pcm24k_bytes for c in got2) and got2[-1].is_final is True
-        await engine.close()
-        await asyncio.sleep(0.05)
-        assert not loop_errors, f"Unexpected loop exceptions: {loop_errors}"
-    finally:
-        loop.set_exception_handler(orig_handler)
-        server.close()
-        await server.wait_closed()
-
-
-def test_deepseek_v4_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
-    """DeepSeekV4Engine honors CLOUD_API_BASE_URL, CLOUD_API_MODEL, and CLOUD_API_REASONING_EFFORT."""
-    monkeypatch.setenv("CLOUD_API_BASE_URL", "https://example.invalid/v2/")
-    monkeypatch.setenv("CLOUD_API_MODEL", "deepseek-v4-pro")
-    monkeypatch.setenv("CLOUD_API_REASONING_EFFORT", "low")
-    engine = DeepSeekV4Engine()
-    assert engine.base_url == "https://example.invalid/v2"
-    assert engine.model == "deepseek-v4-pro"
-    assert engine.reasoning_effort == "low"
-
+    para_dir = MODELS_DIR / "asr" / "parakeet-tdt-0.6b-v3-onnx"
     cfg = load_config()
-    assert cfg.profiles["deepseek_v4"]["model"] == "deepseek-flash"
-    assert cfg.profiles["deepseek_v4"]["reasoning_effort"] == "none"
-    assert cfg.profiles["deepseek_v4"]["vision_enabled"] is True
+    if not (para_dir / "config.json").is_file() or not (REPO_ROOT / cfg.tts.model_path).is_file():
+        pytest.skip("Parakeet or Kokoro model not present")
+    tts = KokoroONNXSynthesizer(cfg.tts.model_path, cfg.tts.voices_path, voice=cfg.tts.voice)
+    assert tts.load()
 
+    def speech(text: str) -> bytes:
+        return resample_pcm16_hq(tts.synthesize_pcm24k(text, voice=cfg.tts.voice), 24000, 16000)
 
-@pytest.mark.asyncio
-async def test_deepseek_v4_reasoning_effort_payloads() -> None:
-    """DeepSeek V4.1 sends disabled+temperature for none, and enabled+reasoning_effort without temp for low."""
-    captured_bodies: list[dict] = []
+    first, second = speech("The quick brown fox jumps over the lazy dog."), speech("Then it ran into the forest.")
+    pause = np.zeros(16000 * 3 // 10, dtype=np.int16).tobytes()
 
-    async def handle_http(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        raw_req = await reader.readuntil(b"\r\n\r\n")
-        content_len = 0
-        for line in raw_req.decode("utf-8", errors="ignore").splitlines():
-            if line.lower().startswith("content-length:"):
-                content_len = int(line.split(":", 1)[1].strip())
-        body_bytes = await reader.readexactly(content_len) if content_len else b"{}"
-        captured_bodies.append(json.loads(body_bytes.decode("utf-8")))
+    asr = StreamingASREngine(para_dir)
+    asr.accept_pcm16(first + pause)
+    prefix, extent = asr.transcribe_extent()
+    assert "fox" in prefix.lower() and extent == (len(first) + len(pause)) // 2
+    asr.commit_prefix(prefix, extent)
+    asr.accept_pcm16(second)
 
-        writer.write(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-            b"Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
-        )
-        await writer.drain()
-        for payload in (
-            {"choices": [{"delta": {"reasoning_content": "private reasoning tokens"}}]},
-            {"choices": [{"delta": {"content": "Clean spoken answer."}}]},
-        ):
-            writer.write(f"data: {json.dumps(payload)}\n\n".encode("utf-8"))
-            await writer.drain()
-        writer.write(b"data: [DONE]\n\n")
-        await writer.drain()
-        writer.close()
-
-    server = await asyncio.start_server(handle_http, "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-    try:
-        engine = DeepSeekV4Engine(
-            base_url=f"http://127.0.0.1:{port}/v1",
-            model="deepseek-flash",
-            reasoning_effort="none",
-            api_key="sk-test-v41",
-            tts_backend="formant",
-            temperature=0.5,
-        )
-        chunks1 = [c async for c in engine.stream_response(InferenceRequest(epoch=101, user_transcript="Hi."))]
-        spoken1 = "".join(c.text_delta for c in chunks1)
-        assert "Clean spoken answer." in spoken1
-        assert "private reasoning" not in spoken1
-
-        cfg_low = engine.configure(reasoning_effort="low")
-        assert cfg_low["reasoning_effort"] == "low"
-        chunks2 = [c async for c in engine.stream_response(InferenceRequest(epoch=102, user_transcript="Hi again."))]
-        assert any(c.pcm24k_bytes for c in chunks2)
-
-        assert len(captured_bodies) == 2
-        none_body, low_body = captured_bodies
-        assert none_body["model"] == "deepseek-flash"
-        assert none_body["thinking"] == {"type": "disabled"}
-        assert "reasoning_effort" not in none_body
-        assert none_body["temperature"] == 0.5
-        assert none_body["max_tokens"] == 120
-
-        assert low_body["thinking"] == {"type": "enabled"}
-        assert low_body["reasoning_effort"] == "low"
-        assert low_body["max_tokens"] >= 384
-        assert "temperature" not in low_body
-        assert engine.chunk_duration_ms == 20
-        assert engine.first_clause_words == 3
-        await engine.close()
-    finally:
-        server.close()
-        await server.wait_closed()
+    decoded_lengths: list[int] = []
+    real_decode = asr._decode
+    asr._decode = lambda audio: decoded_lengths.append(audio.size) or real_decode(audio)
+    text = asr.finalize().lower()
+    assert "fox" in text and "forest" in text
+    assert decoded_lengths == [len(second) // 2]

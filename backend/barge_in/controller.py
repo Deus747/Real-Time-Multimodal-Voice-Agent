@@ -1,4 +1,10 @@
-"""Tri-Modal AV-VAD BargeInController: Stage 1 (<100ms) cutoff + Stage 2 (~350ms) voiceprint verify."""
+"""Two-stage barge-in: Stage 1 cancels reply audio in <100 ms, Stage 2 verifies the speaker.
+
+Stage 1 combines the acoustic VAD onset with the visual mouth cue and a short consecutive-frame
+requirement, then advances the epoch so every queued/generated reply packet becomes stale.
+Stage 2 runs asynchronously after ~350 ms of captured speech and compares the voiceprint with the
+enrolled candidate, so a bystander can be reported without delaying the cutoff.
+"""
 
 from __future__ import annotations
 
@@ -18,6 +24,13 @@ from backend.core.events import BargeInEvent, EpochCounter, FaceStateEvent, VADE
 from backend.core.telemetry import StageProfiler
 
 logger = logging.getLogger(__name__)
+
+# Echo floor: mic RMS tracked while the agent speaks. It rises slowly (time constant ~1.6 s at
+# 32 ms frames) so sustained echo raises it but a short burst of the user's own voice barely
+# does, and falls fast when the room goes quiet. An interruption must be this many times louder.
+ECHO_FLOOR_RISE = 0.02
+ECHO_FLOOR_FALL = 0.10
+ECHO_FLOOR_FACTOR = 2.5
 
 BARGE_IN_SENSITIVITY_PRESETS: dict[str, dict[str, float | int]] = {
     "strict": {
@@ -39,7 +52,7 @@ BARGE_IN_SENSITIVITY_PRESETS: dict[str, dict[str, float | int]] = {
 
 
 class BargeInController:
-    """Two-stage Tri-Modal AV-VAD Barge-In controller with monotonic epoch guard."""
+    """Two-stage AV-VAD barge-in controller with a monotonic epoch guard."""
 
     def __init__(
         self,
@@ -48,8 +61,6 @@ class BargeInController:
         speaker_tracker: SpeakerContinuityTracker | None = None,
         bus: AsyncEventBus | None = None,
         profiler: StageProfiler | None = None,
-        lip_motion_threshold: float = 0.008,
-        jaw_open_threshold: float = 0.16,
         barge_in_vad_threshold: float = 0.78,
         barge_in_rms_threshold: float = 0.022,
         grace_period_ms: float | None = None,
@@ -60,27 +71,21 @@ class BargeInController:
         self.speaker_tracker = speaker_tracker
         self.bus = bus
         self.profiler = profiler
-        self.lip_motion_threshold = float(lip_motion_threshold)
-        self.jaw_open_threshold = float(jaw_open_threshold)
         self.barge_in_vad_threshold = float(barge_in_vad_threshold)
         self.barge_in_rms_threshold = float(barge_in_rms_threshold)
-        if grace_period_ms is not None:
-            self.grace_period_ms = float(grace_period_ms)
-        else:
-            # Preserve zero-sleep benchmark/unit behavior when BargeInConfig is supplied
-            self.grace_period_ms = 250.0 if config is None else 0.0
+        self.grace_period_ms = float(grace_period_ms or 0.0)
         if onset_frames_required is not None:
             self.onset_frames_required = max(1, int(onset_frames_required))
-        elif config is not None:
-            self.onset_frames_required = max(1, int(config.onset_frames_required))
         else:
-            self.onset_frames_required = 4
+            self.onset_frames_required = max(1, int(config.onset_frames_required if config else 4))
         self.sensitivity_mode: str = "balanced"
 
         self._agent_speaking: bool = False
         self._speaking_started_ns: int = 0
         self._onset_count: int = 0
         self._onset_start_ns: int = 0
+        # Running mic level while the agent speaks (echo residue); persists across turns
+        self._echo_rms: float = 0.0
         self._cancel_callbacks: list[Callable[[int, float], Any]] = []
         self._stage2_callbacks: list[Callable[[BargeInEvent], Any]] = []
         self._stage2_audio_chunks: list[bytes] = []
@@ -89,8 +94,6 @@ class BargeInController:
 
         # Observable counters & recent events
         self.suppressed_false_barge_in: int = 0
-        self.triggered_barge_in_count: int = 0
-        self.last_stage1_event: BargeInEvent | None = None
         self.last_stage2_event: BargeInEvent | None = None
 
     @property
@@ -136,7 +139,7 @@ class BargeInController:
         self._stage2_callbacks.append(callback)
 
     def feed_audio_for_stage2(self, audio_pcm16: bytes) -> None:
-        """Append incoming audio during the post-barge-in Stage 2 speaker verification window."""
+        """Append post-barge-in speech while Stage 2 gathers its verification window."""
         if self._collecting_stage2 and audio_pcm16:
             self._stage2_audio_chunks.append(audio_pcm16)
 
@@ -171,12 +174,18 @@ class BargeInController:
                 return None
 
         acoustic_onset = float(vad_event.probability) >= self.barge_in_vad_threshold
-        if acoustic_onset and audio_pcm16:
-            samples = np.frombuffer(audio_pcm16, dtype=np.int16)
-            if samples.size > 0:
-                rms = float(np.sqrt(np.mean((samples.astype(np.float32) / 32768.0) ** 2)))
-                if rms < self.barge_in_rms_threshold:
-                    acoustic_onset = False
+        samples = np.frombuffer(audio_pcm16, dtype=np.int16) if audio_pcm16 else None
+        if samples is not None and samples.size > 0:
+            rms = float(np.sqrt(np.mean((samples.astype(np.float32) / 32768.0) ** 2)))
+            # Without headphones the agent's own voice leaks back through the speakers; browser
+            # echo cancellation removes most but not all of it, and the residue is speech-like.
+            # A real interruption must be clearly louder than that echo floor (the user's
+            # direct voice is far louder than the echo residue).
+            required_rms = max(self.barge_in_rms_threshold, ECHO_FLOOR_FACTOR * self._echo_rms)
+            rate = ECHO_FLOOR_RISE if rms > self._echo_rms else ECHO_FLOOR_FALL
+            self._echo_rms += rate * (rms - self._echo_rms)
+            if rms < required_rms:
+                acoustic_onset = False
 
         if not acoustic_onset:
             self._onset_count = 0
@@ -192,11 +201,7 @@ class BargeInController:
 
         face_present = face_state.face_present if face_state is not None else False
         mouth_state = face_state.mouth_state if face_state is not None else "mouth_closed"
-        lip_energy = face_state.lip_motion_energy if face_state is not None else 0.0
-        jaw_open = float(getattr(face_state, "jaw_open", 0.0)) if face_state is not None else 0.0
-        mouth_active = mouth_state in ("mouth_open", "actively_speaking") or (
-            lip_energy >= self.lip_motion_threshold and jaw_open >= self.jaw_open_threshold
-        )
+        mouth_active = mouth_state in ("mouth_open", "actively_speaking")
 
         # Tri-modal gate: if face is clearly visible with closed mouth, suppress acoustic false trigger
         if self.config.require_mouth_when_face_present and face_present and not mouth_active:
@@ -211,7 +216,6 @@ class BargeInController:
         self._agent_speaking = False
         self._speaking_started_ns = 0
         self._onset_count = 0
-        self.triggered_barge_in_count += 1
 
         # Invoke immediate cancellation callbacks before finalizing telemetry
         await self._invoke_cancel_callbacks(new_epoch, played_ms)
@@ -232,7 +236,6 @@ class BargeInController:
             speaker_score=0.0,
             cutoff_latency_ms=round(cutoff_ms, 3),
         )
-        self.last_stage1_event = event
 
         if self.bus is not None:
             self.bus.purge_stale_epoch(new_epoch)
@@ -359,9 +362,15 @@ class BargeInController:
         except asyncio.CancelledError:
             self._collecting_stage2 = False
             raise
+        except Exception as exc:
+            # The session never awaits this task, so a GPU/embedding failure must be logged
+            # here instead of surfacing as an unhandled task exception.
+            self._collecting_stage2 = False
+            logger.warning("Stage 2 barge-in verification failed: %s", exc)
+            return None
 
     async def wait_stage2(self) -> BargeInEvent | None:
-        """Await pending Stage 2 verification task (useful in deterministic tests)."""
+        """Await the pending Stage 2 verification task, if any."""
         if self._stage2_task is None:
             return self.last_stage2_event
         return await self._stage2_task

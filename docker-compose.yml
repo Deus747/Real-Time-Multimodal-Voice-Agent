@@ -1,4 +1,56 @@
 services:
+  # llama.cpp server hosting LFM3-VL-2B (Q8_0) with the F16 multimodal projector, all layers on
+  # the GPU. Flags match backend/inference/llama_server.py server_args().
+  llama-lfm3:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    container_name: lfm3-vl-server
+    expose:
+      - "8081"
+    volumes:
+      - ./models:/models:ro
+    command:
+      - -m
+      - /models/lfm3/LFM3-VL-2B-Q8_0.gguf
+      - --mmproj
+      - /models/lfm3/mmproj-LFM3-VL-2B-F16.gguf
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8081"
+      - --ctx-size
+      - "16384"
+      - --parallel
+      - "2"
+      - --n-gpu-layers
+      - "99"
+      - --flash-attn
+      - "on"
+      - --reasoning
+      - "off"
+      - --jinja
+      - --threads
+      - "2"
+      - --threads-batch
+      - "2"
+      - --poll
+      - "0"
+      - --swa-full
+    healthcheck:
+      # The upstream image's healthcheck probes port 8080; this server is on 8081.
+      test: ["CMD", "curl", "-f", "http://localhost:8081/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
   voice-agent:
     build:
       context: .
@@ -11,43 +63,18 @@ services:
       - ./config:/app/config:ro
       - ./benchmarks/results:/app/benchmarks/results
     environment:
+      # config/docker.yaml is identical to config/default.yaml except llm.base_url (service DNS)
+      # and llm.autostart: false - the compose `llama-lfm3` service owns the server.
+      - VOICE_AGENT_CONFIG=/app/config/docker.yaml
       - MODELS_DIR=/app/models
       - HF_HOME=/app/models/hf_cache
       - HUGGINGFACE_HUB_CACHE=/app/models/hf_cache/hub
       - TRANSFORMERS_CACHE=/app/models/hf_cache/transformers
       - TORCH_HOME=/app/models/torch_cache
       - XDG_CACHE_HOME=/app/models/cache
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    restart: unless-stopped
-
-  llama-lfm3:
-    image: ghcr.io/ggml-org/llama.cpp:server-cuda
-    container_name: lfm3-omni-server
-    profiles: ["gpu"]
-    ports:
-      - "8081:8081"
-    volumes:
-      - ./models:/models:ro
-    command:
-      - -m
-      - /models/lfm3/LFM3-Omni-2B-Q8_0.gguf
-      - --mmproj
-      - /models/lfm3/mmproj-LFM3-Omni-2B-F16.gguf
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8081"
-      - --ctx-size
-      - "8192"
-      - --n-gpu-layers
-      - "99"
-      - --reasoning
-      - "off"
-      - --temp
-      - "0"
-      - --flash-attn
-      - "on"
+    depends_on:
+      llama-lfm3:
+        condition: service_healthy
     deploy:
       resources:
         reservations:

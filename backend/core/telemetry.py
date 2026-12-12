@@ -1,11 +1,16 @@
-"""High-resolution nanosecond stage profiler and P50/P95/P99 telemetry aggregator."""
+"""Per-stage latency profiler with P50/P90/P95/P99 summaries and per-turn waterfalls.
+
+Every pipeline stage records a duration in milliseconds; the telemetry message sent to the UI
+reports count/mean/min/max/percentiles for each, plus the last turn waterfalls. Samples are kept
+in a bounded ring per metric so a long session cannot grow memory without bound.
+"""
 
 from __future__ import annotations
 
 import math
 import time
 from collections import defaultdict, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -16,6 +21,7 @@ class LatencySummary:
     min: float
     max: float
     p50: float
+    p90: float
     p95: float
     p99: float
 
@@ -26,6 +32,7 @@ class LatencySummary:
             "min": round(self.min, 3),
             "max": round(self.max, 3),
             "p50": round(self.p50, 3),
+            "p90": round(self.p90, 3),
             "p95": round(self.p95, 3),
             "p99": round(self.p99, 3),
         }
@@ -67,6 +74,7 @@ class StageProfiler:
         )
         self._active_spans: dict[str, int] = {}
         self._counters: dict[str, int] = defaultdict(int)
+        # The UI shows the last few turns; older waterfalls are not needed for the summary
         self._turn_waterfalls: deque[dict[str, Any]] = deque(maxlen=100)
 
     def start_span(self, span_key: str) -> int:
@@ -89,9 +97,6 @@ class StageProfiler:
     def increment(self, counter_name: str, delta: int = 1) -> int:
         self._counters[counter_name] += delta
         return self._counters[counter_name]
-
-    def get_counter(self, counter_name: str) -> int:
-        return self._counters.get(counter_name, 0)
 
     def record_turn_waterfall(
         self,
@@ -128,13 +133,14 @@ class StageProfiler:
     def stats(self, metric_name: str) -> LatencySummary:
         values = sorted(self._samples.get(metric_name, ()))
         if not values:
-            return LatencySummary(count=0, mean=0.0, min=0.0, max=0.0, p50=0.0, p95=0.0, p99=0.0)
+            return LatencySummary(count=0, mean=0.0, min=0.0, max=0.0, p50=0.0, p90=0.0, p95=0.0, p99=0.0)
         return LatencySummary(
             count=len(values),
             mean=sum(values) / len(values),
             min=values[0],
             max=values[-1],
             p50=compute_percentile(values, 50.0),
+            p90=compute_percentile(values, 90.0),
             p95=compute_percentile(values, 95.0),
             p99=compute_percentile(values, 99.0),
         )
@@ -151,6 +157,3 @@ class StageProfiler:
             "recent_waterfalls": list(self._turn_waterfalls)[-10:],
         }
 
-
-class TelemetryCollector(StageProfiler):
-    """Alias/extension of StageProfiler for session-wide telemetry aggregation."""

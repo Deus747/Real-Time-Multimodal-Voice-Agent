@@ -1,35 +1,20 @@
 # Real-Time Multimodal Voice Agent Configuration
 # All model and cache paths are strictly relative to the repository root (models/).
 
-active_profile: "deepseek_v4"
-
-paths:
-  models_dir: "models"
-  hf_cache_dir: "models/hf_cache"
-  torch_cache_dir: "models/torch_cache"
-  xdg_cache_dir: "models/cache"
-
 audio:
   input_sample_rate: 16000
-  output_sample_rate: 24000
-  frame_duration_ms: 32
   frame_samples: 512
-  channels: 1
 
 vad:
-  backend: "auto" # auto | ten_vad | silero_v6 | energy
-  ten_vad_model: "models/vad/ten_vad.onnx"
-  silero_model: "models/vad/silero_vad.onnx"
+  silero_model: "models/vad/silero_vad.onnx" # Silero VAD v6, 512-sample frames on CUDA
   threshold: 0.42
   neg_threshold: 0.28
   min_speech_frames: 2
   min_silence_ms: 220
-  energy_threshold_db: -40.0
 
 speaker_id:
   enabled: true
   model_path: "models/speaker/3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx"
-  num_threads: 2
   enroll_min_ms: 600
   ema_alpha: 0.25
   window_ms: 320
@@ -38,11 +23,29 @@ speaker_id:
 
 turn_detector:
   enabled: true
-  model_path: "models/turn/smart_turn_v3.onnx"
+  model_path: "models/turn/smart_turn_v3_gpu.onnx" # smart-turn-v3.2-gpu (fp32, CUDA)
   eou_threshold: 0.50
   silence_ms_mouth_closed: 240
   silence_ms_mouth_open: 550
   silence_ms_default: 320
+  # Smart Turn probability for an early commit after this much silence. The reply is already
+  # being pre-generated from 64 ms, so waiting ~224 ms costs no TTFAB but avoids answering
+  # mid-sentence pauses.
+  fast_commit_threshold: 0.80
+  fast_commit_silence_ms: 224
+
+asr:
+  model_dir: "models/asr/parakeet-tdt-0.6b-v3-onnx"
+  bucket_s: 1.0 # pad to whole buckets so cuDNN reuses pre-warmed shapes
+  warmup_max_s: 20.0
+  partial_interval_ms: 320
+  # A mid-utterance pause at least this long freezes the transcript so far; the end-of-turn
+  # decode then covers only the speech after it (decode time grows with utterance length).
+  segment_pause_ms: 160
+
+speculation:
+  enabled: true
+  start_silence_ms: 64 # start ASR + LLM + TTS here; audio is held until end-of-turn commit
 
 vision:
   frame_width: 384
@@ -51,12 +54,16 @@ vision:
   ssim_threshold: 0.86
   motion_threshold: 0.055
   max_keyframes: 3
-  min_keyframe_interval_ms: 1200
   raw_tokens_per_frame: 1024
   kept_tokens_per_frame: 256
   jpeg_quality: 82
   mobileclip_model: "models/vision/mobileclip2_s0.onnx"
   mobileclip_similarity_threshold: 0.92
+  # A turn re-attaches the camera image only when the latest keyframe's MobileCLIP cosine to
+  # the last image sent drops below this (a talking head stays ~0.87-0.97), or that image is
+  # older than image_refresh_s. Explicit visual questions ("what am I holding?") always attach.
+  scene_change_similarity: 0.85
+  image_refresh_s: 30.0
   face_landmarker_model: "models/vision/face_landmarker.task"
   jaw_open_threshold: 0.14
   mar_open_threshold: 0.22
@@ -67,11 +74,13 @@ barge_in:
   onset_frames_required: 4
   stage2_verify_delay_ms: 350
   require_mouth_when_face_present: true
-  suppress_bystander_after_verify: false
 
 context:
-  max_turns: 16
-  max_context_chars: 12000
+  # History is trimmed in blocks (to half) when either bound is hit; each trim re-prefills the
+  # remaining history once (~150 ms), so a large budget keeps trims rare. 16k chars ~ 4k tokens,
+  # well inside one 8k llama-server slot (ctx_size 16384 / parallel 2).
+  max_turns: 48
+  max_context_chars: 16000
   system_prompt: >-
     You are Alex, a sharp, warm male technical interviewer conducting a real-time spoken voice-and-video interview.
     Follow a natural four-stage conversation flow:
@@ -82,6 +91,23 @@ context:
     Speak in concise, natural conversational English (1 to 3 short sentences per turn, zero markdown, bullets, or lists).
     If your previous turn ends with [interrupted by user], acknowledge gracefully and pivot directly to what the candidate just said.
     Use live webcam/gaze cues subtly and naturally without reciting raw tag names or metrics.
+  # Replies open with one of these (instruction appended to the system prompt). Their audio is
+  # pre-synthesized at startup, so the first clause plays without waiting on TTS.
+  reply_openers:
+    - "Got it."
+    - "I see."
+    - "Okay."
+    - "Great."
+    - "Nice."
+    - "Makes sense."
+    - "That makes sense."
+    - "Interesting."
+    - "Good point."
+    - "Thanks for sharing."
+    - "Great question."
+    - "Sounds good."
+    - "Understood."
+    - "Right."
 
 telemetry:
   history_size: 500
@@ -92,30 +118,25 @@ server:
   cors_origins:
     - "*"
 
-profiles:
-  deepseek_v4:
-    engine: "deepseek_v4"
-    base_url: "https://api.deepseek.com/v1"
-    model: "deepseek-flash"
-    reasoning_effort: "none"
-    api_key_env: "DEEPSEEK_API_KEY"
-    vision_enabled: true
-    max_tokens: 120
-    temperature: 0.5
-    tts_backend: "kokoro"
-    tts_voice: "am_michael"
-    kokoro_model_path: "models/tts/kokoro-v1.0.onnx"
-    kokoro_voices_path: "models/tts/voices-v1.0.bin"
-    piper_model_dir: "models/tts/piper/vits-piper-en_US-ryan-medium-int8"
-    chunk_duration_ms: 20
+llm:
+  # LFM3-VL-2B (GGUF) on llama.cpp llama-server, all layers on the GPU. The backend starts the
+  # server itself (autostart) with --swa-full so each turn re-processes only the new tokens.
+  base_url: "http://127.0.0.1:8081/v1"
+  model: "lfm3-vl-2b"
+  model_path: "models/lfm3/LFM3-VL-2B-Q8_0.gguf"
+  mmproj_path: "models/lfm3/mmproj-LFM3-VL-2B-F16.gguf"
+  llama_server_bin: "models/bin/llama-server.exe" # LLAMA_SERVER_BIN overrides
+  autostart: true
+  ctx_size: 16384
+  parallel: 2 # a cancelled speculative request never blocks the next one
+  n_gpu_layers: 99
+  max_tokens: 120
+  temperature: 0.5
+  vision_enabled: true
+  image_max_dim: 224 # keyframe longest edge; 224 px encodes ~30 ms faster than 320 px
 
-  simulation:
-    engine: "simulation"
-    simulated_ttfa_ms: 25
-    chunk_duration_ms: 20
-    tts_backend: "piper"
-    tts_voice: "am_michael"
-    piper_model_dir: "models/tts/piper/vits-piper-en_US-ryan-medium-int8"
-    tts_model_path: "models/tts/kokoro-v1.0.onnx"
-    tts_voices_path: "models/tts/voices-v1.0.bin"
-    use_kokoro_if_available: false
+tts:
+  model_path: "models/tts/kokoro-v1.0.onnx"
+  voices_path: "models/tts/voices-v1.0.bin"
+  voice: "am_michael"
+  chunk_duration_ms: 20

@@ -1,7 +1,14 @@
-"""Speaker continuity verification via 3D-Speaker ERes2NetV2 (sherpa-onnx) + spectral fallback."""
+"""Primary-speaker continuity via 3D-Speaker ERes2NetV2 embeddings on CUDA.
+
+`kaldi_fbank` reproduces the Kaldi 80-dim log-mel front end the model was trained with.
+After a barge-in, the tracker compares the normalized embedding of the recent speech window
+against an EMA-updated enrollment; the cosine score tells the session whether the same
+candidate kept talking or a bystander did. Extraction is dispatched off the audio event loop.
+"""
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any
 
@@ -9,6 +16,57 @@ import numpy as np
 
 from backend.config import SpeakerIDConfig, resolve_repo_path
 from backend.core.events import SpeakerIDEvent, SpeakerStatus
+from backend.gpu import create_gpu_session, require_model_file
+
+_FBANK_WIN = 400
+_FBANK_HOP = 160
+_FBANK_NFFT = 512
+_FBANK_BINS = 80
+
+
+def _kaldi_mel_banks(sample_rate: int) -> np.ndarray:
+    """(n_fft/2, 80) Kaldi triangular mel banks (20 Hz .. Nyquist, 1127*ln(1+f/700))."""
+    def mel(f: np.ndarray | float) -> np.ndarray:
+        return 1127.0 * np.log(1.0 + np.asarray(f, dtype=np.float64) / 700.0)
+
+    mel_low, mel_high = float(mel(20.0)), float(mel(sample_rate / 2.0))
+    delta = (mel_high - mel_low) / (_FBANK_BINS + 1)
+    left = mel_low + delta * np.arange(_FBANK_BINS)
+    center, right = left + delta, left + 2.0 * delta
+    fft_mel = mel(np.arange(_FBANK_NFFT // 2) * (sample_rate / _FBANK_NFFT))[:, None]
+    up = (fft_mel - left) / (center - left)
+    down = (right - fft_mel) / (right - center)
+    weights = np.where(fft_mel <= center, up, down)
+    weights[(fft_mel <= left) | (fft_mel >= right)] = 0.0
+    return weights.astype(np.float32)
+
+
+_POVEY_WINDOW = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(_FBANK_WIN) / (_FBANK_WIN - 1))) ** 0.85
+
+
+def kaldi_fbank(audio_f32: np.ndarray, mel_banks: np.ndarray) -> np.ndarray:
+    """80-dim Kaldi log fbank matching `torchaudio.compliance.kaldi.fbank` defaults (dither 0,
+    snip_edges, povey window, DC removal, 0.97 pre-emphasis, 20 Hz..Nyquist), the front end
+    3D-Speaker trained ERes2NetV2 with. Verified against kaldi-native-fbank to <1e-4."""
+    if audio_f32.size < _FBANK_WIN:
+        return np.zeros((0, _FBANK_BINS), dtype=np.float32)
+    frames = np.lib.stride_tricks.sliding_window_view(audio_f32.astype(np.float32), _FBANK_WIN)[::_FBANK_HOP]
+    frames = frames - frames.mean(axis=1, keepdims=True)
+    prev = np.concatenate([frames[:, :1], frames[:, :-1]], axis=1)
+    frames = (frames - 0.97 * prev) * _POVEY_WINDOW
+    power = np.abs(np.fft.rfft(frames, n=_FBANK_NFFT, axis=1)[:, : _FBANK_NFFT // 2]) ** 2
+    return np.log(np.maximum(power @ mel_banks, np.finfo(np.float32).eps)).astype(np.float32)
+
+
+_SESSION_LOCK = threading.Lock()
+_SESSIONS: dict[str, Any] = {}
+
+
+def _shared_session(model_path: str) -> Any:
+    with _SESSION_LOCK:
+        if model_path not in _SESSIONS:
+            _SESSIONS[model_path] = create_gpu_session(model_path)
+        return _SESSIONS[model_path]
 
 
 class SpeakerContinuityTracker:
@@ -21,8 +79,9 @@ class SpeakerContinuityTracker:
     ) -> None:
         self.config = config or SpeakerIDConfig()
         self.sample_rate = int(sample_rate)
-        self._extractor: Any = None
-        self._backend: str = "mfcc_fallback"
+        self._session: Any = None
+        self._fbank_mel = _kaldi_mel_banks(self.sample_rate)
+        self._backend: str = "disabled"
 
         self._enrolled_embedding: np.ndarray | None = None
         self._enrolled_ms: float = 0.0
@@ -33,18 +92,9 @@ class SpeakerContinuityTracker:
             int(self.sample_rate * 0.25),
             int(self.sample_rate * (self.config.window_ms / 1000.0)),
         )
-        self._eval_window_samples: int = self._window_samples
-
-        # Precompute 24-band mel filterbank for fast zero-dependency fallback
-        self._n_fft = 512
-        self._hop = 160
-        self._mel_fb = self._build_mel_filterbank(
-            sample_rate=self.sample_rate, n_fft=self._n_fft, n_mels=24
-        )
-        self._load_sherpa_backend()
-        if self._extractor is not None:
-            # ERes2NetV2 needs >=1.0-1.2s of active speech context for stable cosine >0.70
-            self._eval_window_samples = max(self._window_samples, int(self.sample_rate * 1.2))
+        # ERes2NetV2 needs >=1.2 s of active speech context for a stable cosine score
+        self._eval_window_samples: int = max(self._window_samples, int(self.sample_rate * 1.2))
+        self._load_gpu_backend()
 
     @property
     def backend(self) -> str:
@@ -54,54 +104,28 @@ class SpeakerContinuityTracker:
     def is_enrolled(self) -> bool:
         return self._enrolled_embedding is not None and self._enrolled_ms >= self.config.enroll_min_ms
 
-    def _load_sherpa_backend(self) -> None:
+    def _load_gpu_backend(self) -> None:
         if not self.config.enabled:
             return
-        model_path = resolve_repo_path(self.config.model_path)
-        if not model_path.is_file():
-            return
-        try:
-            import sherpa_onnx
-
-            cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-                model=str(model_path),
-                num_threads=self.config.num_threads,
-                debug=False,
-                provider="cpu",
-            )
-            extractor = sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
-            self._extractor = extractor
-            self._backend = "sherpa_eres2netv2"
-        except Exception:
-            self._extractor = None
-            self._backend = "mfcc_fallback"
-
-    def reset(self) -> None:
-        self._enrolled_embedding = None
-        self._enrolled_ms = 0.0
-        self._audio_buffer.clear()
-        self._buffered_samples = 0
-        self._samples_since_eval = 0
+        model_path = require_model_file(
+            resolve_repo_path(self.config.model_path), "3D-Speaker ERes2NetV2 speaker embedding"
+        )
+        self._session = _shared_session(str(model_path))
+        self._backend = "eres2netv2_cuda"
 
     def extract_embedding(self, audio_pcm16: bytes | np.ndarray) -> np.ndarray | None:
-        """Compute L2-normalized speaker embedding for a speech window."""
+        """Compute the L2-normalized ERes2NetV2 embedding for a speech window."""
+        if self._session is None:
+            return None
         audio_f32 = self._to_float32(audio_pcm16)
         if audio_f32.size < int(self.sample_rate * 0.12):
             return None
-
-        if self._extractor is not None:
-            try:
-                stream = self._extractor.create_stream()
-                stream.accept_waveform(sample_rate=self.sample_rate, waveform=audio_f32)
-                stream.input_finished()
-                if self._extractor.is_ready(stream):
-                    emb = np.asarray(self._extractor.compute(stream), dtype=np.float32)
-                    return self._l2_normalize(emb)
-            except Exception:
-                self._extractor = None
-                self._backend = "mfcc_fallback"
-
-        return self._compute_fallback_embedding(audio_f32)
+        feats = kaldi_fbank(audio_f32, self._fbank_mel)
+        if feats.shape[0] == 0:
+            return None
+        feats -= feats.mean(axis=0, keepdims=True)  # model metadata: global mean
+        emb = self._session.run(None, {"x": feats[None, :, :]})[0][0]
+        return self._l2_normalize(np.asarray(emb, dtype=np.float32))
 
     def push_speech_frame(
         self,
@@ -111,7 +135,7 @@ class SpeakerContinuityTracker:
         is_speech: bool = True,
     ) -> SpeakerIDEvent | None:
         """Accumulate verified speech frames and evaluate on a rolling >=1.2s speech window."""
-        if not is_speech:
+        if not is_speech or self._session is None:
             return None
         arr = self._to_float32(pcm16)
         if arr.size == 0 or float(np.sqrt(np.mean(arr * arr))) < 0.005:
@@ -127,10 +151,9 @@ class SpeakerContinuityTracker:
             self._audio_buffer = [combined]
             self._buffered_samples = combined.size
 
-        enroll_samples = (
-            max(self._window_samples, int(self.sample_rate * max(1.0, self.config.enroll_min_ms / 1000.0)))
-            if self._extractor is not None
-            else max(self._window_samples, int(self.sample_rate * (self.config.enroll_min_ms / 1000.0)))
+        enroll_samples = max(
+            self._window_samples,
+            int(self.sample_rate * max(1.0, self.config.enroll_min_ms / 1000.0)),
         )
         min_required = (
             enroll_samples
@@ -168,7 +191,7 @@ class SpeakerContinuityTracker:
                 status="enrolling" if not self.is_enrolled else "uncertain",
                 score=0.0,
                 speaker_enrolled=self.is_enrolled,
-                backend=self._backend,
+                backend=self.backend,
                 latency_ms=latency_ms,
             )
 
@@ -182,7 +205,7 @@ class SpeakerContinuityTracker:
                 status=status,
                 score=round(score, 4),
                 speaker_enrolled=self.is_enrolled,
-                backend=self._backend,
+                backend=self.backend,
                 latency_ms=latency_ms,
             )
 
@@ -203,7 +226,7 @@ class SpeakerContinuityTracker:
             status=status,
             score=round(score, 4),
             speaker_enrolled=True,
-            backend=self._backend,
+            backend=self.backend,
             latency_ms=latency_ms,
         )
 
@@ -216,75 +239,15 @@ class SpeakerContinuityTracker:
             self._enrolled_embedding = self._l2_normalize(blended)
         self._enrolled_ms += max(0.0, duration_ms)
 
-    def _compute_fallback_embedding(self, audio_f32: np.ndarray) -> np.ndarray:
-        """Fast spectral + pitch-profile embedding for offline/no-weights execution."""
-        rms = float(np.sqrt(np.mean(audio_f32 * audio_f32) + 1e-12))
-        norm_audio = audio_f32 / max(rms, 1e-4)
-
-        if norm_audio.size < self._n_fft:
-            norm_audio = np.pad(norm_audio, (0, self._n_fft - norm_audio.size))
-
-        # Frame audio into overlapping 512-sample windows
-        num_frames = 1 + (norm_audio.size - self._n_fft) // self._hop
-        strides = (norm_audio.strides[0] * self._hop, norm_audio.strides[0])
-        frames = np.lib.stride_tricks.as_strided(
-            norm_audio, shape=(num_frames, self._n_fft), strides=strides
-        )
-        window = np.hanning(self._n_fft).astype(np.float32)
-        power = (np.abs(np.fft.rfft(frames * window, axis=1)) ** 2).astype(np.float32)
-
-        mel_spec = np.log1p(power @ self._mel_fb.T)
-        mel_mean = np.mean(mel_spec, axis=0)
-        mel_mean = mel_mean - np.mean(mel_mean)
-
-        # Coarse pitch/periodicity histogram (lags corresponding to ~75Hz..450Hz)
-        min_lag = max(16, int(self.sample_rate / 450))
-        max_lag = min(norm_audio.size // 2, int(self.sample_rate / 75))
-        pitch_bins = np.zeros(16, dtype=np.float32)
-        if max_lag > min_lag + 16:
-            seg = norm_audio[: min(norm_audio.size, 3200)]
-            ac = np.correlate(seg, seg, mode="full")[seg.size - 1 :]
-            ac0 = float(ac[0]) + 1e-9
-            lags = ac[min_lag:max_lag] / ac0
-            # Pool into 16 pitch bins
-            chunks = np.array_split(lags, 16)
-            pitch_bins = np.array([float(np.max(c)) if c.size else 0.0 for c in chunks], dtype=np.float32)
-            pitch_bins = pitch_bins - np.mean(pitch_bins)
-
-        emb = np.concatenate([mel_mean, pitch_bins * 2.0]).astype(np.float32)
-        return self._l2_normalize(emb)
-
-    @staticmethod
-    def _build_mel_filterbank(sample_rate: int, n_fft: int, n_mels: int) -> np.ndarray:
-        def hz_to_mel(hz: float) -> float:
-            return 2595.0 * np.log10(1.0 + hz / 700.0)
-
-        def mel_to_hz(mel: float) -> float:
-            return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
-
-        low_mel = hz_to_mel(80.0)
-        high_mel = hz_to_mel(min(7600.0, sample_rate / 2.0))
-        mel_points = np.linspace(low_mel, high_mel, n_mels + 2)
-        hz_points = np.array([mel_to_hz(float(m)) for m in mel_points])
-        bins = np.floor((n_fft + 1) * hz_points / sample_rate).astype(int)
-
-        fb = np.zeros((n_mels, n_fft // 2 + 1), dtype=np.float32)
-        for m in range(1, n_mels + 1):
-            f_left, f_center, f_right = bins[m - 1], bins[m], bins[m + 1]
-            if f_center > f_left:
-                for k in range(f_left, f_center):
-                    fb[m - 1, k] = (k - f_left) / (f_center - f_left)
-            if f_right > f_center:
-                for k in range(f_center, f_right):
-                    fb[m - 1, k] = (f_right - k) / (f_right - f_center)
-        return fb
-
     @staticmethod
     def _to_float32(pcm16: bytes | np.ndarray) -> np.ndarray:
         if isinstance(pcm16, (bytes, bytearray, memoryview)):
             return np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
-        arr = np.asarray(pcm16, dtype=np.float32)
-        if arr.dtype == np.int16 or np.max(np.abs(arr), initial=0.0) > 1.5:
+        arr = np.asarray(pcm16)
+        if arr.dtype == np.int16:
+            return arr.astype(np.float32) / 32768.0
+        arr = arr.astype(np.float32, copy=False)
+        if np.max(np.abs(arr), initial=0.0) > 1.5:
             return arr / 32768.0
         return arr
 

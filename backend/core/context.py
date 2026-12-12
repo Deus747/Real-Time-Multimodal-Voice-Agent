@@ -1,11 +1,15 @@
-"""Conversation context manager with playback-clock alignment and bounded history."""
+"""Conversation history, heard-text truncation, and live multimodal context tags.
+
+Assistant chunks are recorded on the playback clock, so a barge-in can cut the transcript back
+to exactly the text the user heard. History is trimmed in blocks rather than one turn at a time
+so the llama-server prompt prefix stays cacheable across turns.
+"""
 
 from __future__ import annotations
 
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any
 
 from backend.core.events import FaceStateEvent, KeyframeEvent, SpeakerIDEvent
 
@@ -55,12 +59,6 @@ class ChunkAlignmentLedger:
                 end_ms=float(max(start_ms, end_ms)),
             )
         )
-
-    def get_segments(self, epoch: int) -> list[AlignmentSegment]:
-        return list(self._by_epoch.get(epoch, ()))
-
-    def full_text(self, epoch: int) -> str:
-        return "".join(seg.text_segment for seg in self._by_epoch.get(epoch, ()))
 
     def text_up_to_ms(self, epoch: int, played_ms: float) -> str:
         """Return exact text heard by the user up to played_ms, discarding unheard tail."""
@@ -180,6 +178,8 @@ class ConversationContextManager:
         self.ledger.record_chunk(epoch, text_delta, start_ms, end_ms)
         turn = self._find_assistant_turn(epoch)
         if turn is None:
+            if not text_delta:
+                return
             turn = ConversationTurn(
                 role="assistant",
                 content=text_delta,
@@ -191,15 +191,31 @@ class ConversationContextManager:
             turn.content += text_delta
         self._enforce_bounds()
 
-    def add_assistant_turn(self, content: str, epoch: int = 0) -> ConversationTurn:
-        turn = self._find_assistant_turn(epoch)
-        if turn is None:
-            turn = ConversationTurn(role="assistant", content=content, epoch=epoch)
-            self._turns.append(turn)
-        else:
-            turn.content = content
-        self._enforce_bounds()
-        return turn
+    def set_user_turn_content(self, epoch: int, content: str) -> None:
+        """Replace the LLM-facing content of the user turn of `epoch` (e.g. with the exact text
+        the engine sent, live-context suffix included)."""
+        for turn in reversed(self._turns):
+            if turn.epoch == epoch and turn.role == "user":
+                turn.content = content
+                return
+
+    def retract_exchange(self, epoch: int) -> str:
+        """Remove the user turn and (unheard) assistant reply of `epoch`; return the user text.
+
+        Used when the user keeps talking before any reply audio was heard: the committed
+        utterance was only a pause, so the exchange never happened.
+        """
+        user_text = ""
+        kept: deque[ConversationTurn] = deque()
+        for turn in self._turns:
+            if turn.epoch == epoch:
+                if turn.role == "user":
+                    user_text = turn.content
+                continue
+            kept.append(turn)
+        self._turns = kept
+        self.ledger.clear_epoch(epoch)
+        return user_text
 
     def truncate_at_played_ms(self, epoch: int, played_ms: float) -> str:
         """Truncate assistant response strictly to heard audio and mark interruption."""
@@ -225,7 +241,12 @@ class ConversationContextManager:
         return truncated
 
     def get_messages_for_llm(self, include_live_metadata: bool = True) -> list[dict[str, str]]:
-        """Return bounded OpenAI-style messages list with live multimodal context tag."""
+        """Return bounded OpenAI-style messages.
+
+        With include_live_metadata the system prompt carries the live perception tag and user
+        turns carry the tag captured when they were spoken. Without it the messages are plain
+        text that stays byte-identical across turns (prefix-cache friendly).
+        """
         system_content = self.system_prompt
         if include_live_metadata:
             system_content = f"{system_content}\nLive Perception: {self.build_live_metadata_tag()}"
@@ -233,7 +254,7 @@ class ConversationContextManager:
         messages: list[dict[str, str]] = [{"role": "system", "content": system_content}]
         for turn in self._turns:
             text = turn.content
-            if turn.role == "user" and turn.metadata_tag:
+            if include_live_metadata and turn.role == "user" and turn.metadata_tag:
                 text = f"{turn.metadata_tag} {text}".strip()
             messages.append({"role": turn.role, "content": text})
         return messages
@@ -262,9 +283,21 @@ class ConversationContextManager:
         return None
 
     def _enforce_bounds(self) -> None:
-        while len(self._turns) > self.max_turns:
+        """Trim the oldest turns in blocks, down to half the budget.
+
+        Dropping one turn per new turn shifts the whole history every turn, so the LLM server's
+        prompt-prefix cache misses after the system prompt and re-processes the full history.
+        Block trimming keeps the prefix stable for max_turns/2 turns between trims.
+        """
+        if len(self._turns) <= self.max_turns and self._total_chars() <= self.max_context_chars:
+            return
+        keep_turns = max(2, self.max_turns // 2)
+        while len(self._turns) > keep_turns:
             self._turns.popleft()
-        while len(self._turns) > 1 and self._total_chars() > self.max_context_chars:
+        while len(self._turns) > 1 and self._total_chars() > self.max_context_chars // 2:
+            self._turns.popleft()
+        # Chat templates expect history to open with a user turn after the system prompt
+        while len(self._turns) > 1 and self._turns[0].role != "user":
             self._turns.popleft()
 
     def _total_chars(self) -> int:

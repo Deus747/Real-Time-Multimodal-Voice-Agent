@@ -1,15 +1,20 @@
-"""Per-client real-time multimodal SessionOrchestrator wiring perception, barge-in, context, and inference."""
+"""Per-client session: wires perception, turn-taking, speculation, barge-in and inference.
+
+Audio frames flow VAD -> Smart Turn (end of utterance) -> Parakeet ASR -> LFM3-VL -> Kokoro.
+The reply is pre-generated from the first ~64 ms of silence and released only when the turn
+commits; verified user speech during playback cancels it (barge-in).
+"""
 
 from __future__ import annotations
 
 import asyncio
 import base64
-import inspect
 import logging
 import struct
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -20,7 +25,7 @@ from backend.audio.vad import VoiceActivityDetector
 from backend.barge_in.controller import BargeInController
 from backend.config import AppConfig, get_config
 from backend.core.bus import AsyncEventBus
-from backend.core.context import ConversationContextManager
+from backend.core.context import INTERRUPTION_MARKER, ConversationContextManager
 from backend.core.events import (
     BargeInEvent,
     EpochCounter,
@@ -41,6 +46,10 @@ MSG_AUDIO_IN = 0x01
 MSG_VIDEO_IN = 0x02
 MSG_AUDIO_OUT = 0x11
 
+# An interruption before this much reply audio was played means the user never heard the
+# agent: the committed utterance was only a mid-sentence pause.
+UNHEARD_REPLY_MS = 200.0
+
 JsonSender = Callable[[dict[str, Any]], Awaitable[None]]
 BinarySender = Callable[[bytes], Awaitable[None]]
 
@@ -53,13 +62,36 @@ async def _noop_binary(_payload: bytes) -> None:
     return None
 
 
-def _build_asr_engine() -> Any:
-    try:
-        from backend.audio.asr import StreamingASREngine
+def _build_asr_engine(config: AppConfig) -> Any:
+    from backend.audio.asr import StreamingASREngine
 
-        return StreamingASREngine()
-    except Exception:
-        return None
+    return StreamingASREngine(
+        config.asr.model_dir,
+        sample_rate=config.audio.input_sample_rate,
+        bucket_s=config.asr.bucket_s,
+    )
+
+
+def _heard_text(history_text: str | None) -> str:
+    """The part of an interrupted reply the user heard, without the LLM-facing marker."""
+    return (history_text or "").replace(INTERRUPTION_MARKER, "").strip()
+
+
+@dataclass(slots=True, eq=False)
+class _Speculation:
+    """A reply pre-generated during the end-of-turn pause, held until the turn commits."""
+
+    epoch: int
+    started_ns: int = 0
+    transcript_ns: int = 0
+    transcript: str = ""
+    request: InferenceRequest | None = None
+    transcript_ready: asyncio.Event = field(default_factory=asyncio.Event)
+    # Set on cancel; a queued speculative ASR decode checks it and skips the GPU work
+    cancelled: bool = False
+    extent: int = 0  # ASR samples covered by `transcript`
+    queue: asyncio.Queue[Any] = field(default_factory=asyncio.Queue)
+    task: asyncio.Task[Any] | None = None
 
 
 class SessionOrchestrator:
@@ -69,15 +101,11 @@ class SessionOrchestrator:
         self,
         *,
         config: AppConfig | None = None,
-        profile: str | None = None,
         engine: InferenceEngine | None = None,
-        cloud_config: dict[str, Any] | None = None,
         send_json: JsonSender | None = None,
         send_binary: BinarySender | None = None,
     ) -> None:
         self.config = config or get_config()
-        self.active_profile = profile or self.config.active_profile
-        self._cloud_config: dict[str, Any] = dict(cloud_config or {})
         self._send_json: JsonSender = send_json or _noop_json
         self._send_binary: BinarySender = send_binary or _noop_binary
 
@@ -85,7 +113,7 @@ class SessionOrchestrator:
         self.bus = AsyncEventBus(default_maxsize=256)
         self.profiler = StageProfiler(history_size=self.config.telemetry.history_size)
         self.context = ConversationContextManager(
-            system_prompt=self.config.context.system_prompt,
+            system_prompt=self.config.context.llm_system_prompt,
             max_turns=self.config.context.max_turns,
             max_context_chars=self.config.context.max_context_chars,
         )
@@ -112,46 +140,53 @@ class SessionOrchestrator:
             speaker_tracker=self.speaker_tracker,
             bus=self.bus,
             profiler=self.profiler,
-            lip_motion_threshold=max(0.008, float(self.config.vision.lip_motion_var_threshold)),
-            jaw_open_threshold=0.16,
             barge_in_vad_threshold=0.78,
             barge_in_rms_threshold=0.022,
             grace_period_ms=250.0,
-            onset_frames_required=4,
+            onset_frames_required=self.config.barge_in.onset_frames_required,
         )
         self.barge_in.register_cancel_callback(self._on_server_barge_in_cancel)
         self.barge_in.register_stage2_callback(self._on_stage2_verified)
 
-        # Pluggable inference engine & optional streaming local ASR
-        self.asr: Any = _build_asr_engine()
-        self.engine: InferenceEngine = engine or create_engine(self.active_profile, self.config)
-        self._apply_cloud_config(self.engine)
+        # Streaming ASR (GPU-only; construction raises when Parakeet weights are missing)
+        self.asr: Any = _build_asr_engine(self.config)
+        self.engine: InferenceEngine = engine or create_engine(self.config)
 
         # Runtime turn state
         self._latest_face: FaceStateEvent | None = None
-        self._latest_speaker: SpeakerIDEvent | None = None
         self._pre_roll_pcm: deque[bytes] = deque(maxlen=8)
         self._speech_chunks: list[bytes] = []
         self._speech_frames_count: int = 0
         self._max_turn_chunks: int = 1000
         self._last_partial_transcript: str = ""
-        self._last_partial_change_ns: int = 0
+        self._partial_task: asyncio.Task[Any] | None = None
+        self._partial_at_ms: float = 0.0
+        self._utterance_id: int = 0
         self._silence_onset_ns: int = 0
+        self._last_speech_ns: int = 0
+        self._spec: _Speculation | None = None
+        self._spec_epoch: int = 0
+        self._last_turn_audio: tuple[int, bytes] = (-1, b"")
+        self._continuation_audio: bytes = b""
         self._last_eou_eval_ns: int = 0
         self._eou_task: asyncio.Task[Any] | None = None
         self._speaker_pending_pcm: list[bytes] = []
         self._speaker_task: asyncio.Task[Any] | None = None
         self._played_ms_by_epoch: dict[int, float] = {}
+        self._audio_start_ns_by_epoch: dict[int, int] = {}
         self._inference_task: asyncio.Task[None] | None = None
         self._active_inference_epoch: int | None = None
         self._pending_video: tuple[bytes | np.ndarray, int, bool] | None = None
         self._video_event = asyncio.Event()
         self._video_worker_task: asyncio.Task[None] | None = None
-        self._vision_caption_task: asyncio.Task[Any] | None = None
         self._last_vad_state: str = "IDLE"
         self._vad_silent_skip: int = 0
+        # Per-turn image gate (see _scene_changed_since_last_image)
         self._last_sent_keyframe_id: int = -1
         self._latest_keyframe_id: int = 0
+        self._latest_keyframe_emb: np.ndarray | None = None
+        self._sent_keyframe_emb: np.ndarray | None = None
+        self._sent_keyframe_ns: int = 0
         self._turn_index: int = 0
         self._speaker_safe_mode: bool = False
         self._base_barge_in_mode: str = self.barge_in.sensitivity_mode
@@ -174,41 +209,6 @@ class SessionOrchestrator:
         task.add_done_callback(self._consume_task_exception)
         return task
 
-    def _apply_cloud_config(self, engine: InferenceEngine) -> None:
-        if self._cloud_config and hasattr(engine, "configure"):
-            try:
-                kwargs: dict[str, Any] = {
-                    "base_url": self._cloud_config.get("base_url"),
-                    "model": self._cloud_config.get("model"),
-                    "vision_enabled": self._cloud_config.get("vision_enabled"),
-                }
-                if str(self._cloud_config.get("api_key", "")).strip():
-                    kwargs["api_key"] = self._cloud_config.get("api_key")
-                for key in ("reasoning_effort", "tts_backend", "tts_voice"):
-                    if key in self._cloud_config and self._cloud_config.get(key) is not None:
-                        kwargs[key] = self._cloud_config.get(key)
-                for _ in range(4):
-                    try:
-                        engine.configure(**kwargs)
-                        break
-                    except TypeError as exc:
-                        removed = False
-                        for opt in ("tts_backend", "tts_voice", "reasoning_effort"):
-                            if opt in str(exc) and opt in kwargs:
-                                kwargs.pop(opt, None)
-                                removed = True
-                        if not removed:
-                            for opt in ("tts_backend", "tts_voice", "reasoning_effort"):
-                                kwargs.pop(opt, None)
-                            engine.configure(**kwargs)
-                            break
-            except Exception as exc:
-                logger.warning("Failed to apply cloud_config to engine: %s", exc)
-
-    def configure_cloud(self, cloud_config: dict[str, Any]) -> None:
-        self._cloud_config = dict(cloud_config)
-        self._apply_cloud_config(self.engine)
-
     def set_senders(self, send_json: JsonSender, send_binary: BinarySender) -> None:
         self._send_json = send_json
         self._send_binary = send_binary
@@ -221,28 +221,6 @@ class SessionOrchestrator:
             self._video_worker_task = self._spawn_task(self._video_worker_loop())
         await self._send_json({"type": "epoch_sync", "epoch": self.epoch_counter.current})
         await self._send_json({"type": "agent_state", "state": "IDLE"})
-
-    async def switch_engine(self, profile_name: str) -> dict[str, Any]:
-        if profile_name not in self.config.profiles:
-            logger.warning("Ignoring unknown engine profile switch request: %s", profile_name)
-            return {"status": "error", "error": f"Unknown profile '{profile_name}'"}
-        await self._cancel_active_inference()
-        self.barge_in.set_agent_speaking(False)
-        self.vad.set_agent_speaking(False)
-        self._speech_chunks.clear()
-        self._speech_frames_count = 0
-        self._pre_roll_pcm.clear()
-        self._last_sent_keyframe_id = -1
-        await self.engine.close()
-        self.active_profile = profile_name
-        self.engine = create_engine(profile_name, self.config)
-        self._apply_cloud_config(self.engine)
-        await self.engine.warmup()
-        self._warmed_up = True
-        health = await self.engine.health()
-        await self._send_json({"type": "agent_state", "state": "IDLE"})
-        await self._send_json({"type": "engine_switched", "profile": profile_name, "health": health})
-        return health
 
     async def handle_binary_packet(self, data: bytes) -> None:
         if len(data) < 5:
@@ -259,7 +237,7 @@ class SessionOrchestrator:
         msg_type = msg.get("type")
         if msg_type == "barge_in":
             epoch = int(msg.get("epoch", self.epoch_counter.current))
-            played_ms = float(msg.get("played_ms", self._played_ms_by_epoch.get(epoch, 0.0)))
+            played_ms = float(msg.get("played_ms", self._played_ms(epoch)))
             new_epoch = msg.get("new_epoch")
             await self.handle_client_barge_in(
                 epoch=epoch,
@@ -274,9 +252,6 @@ class SessionOrchestrator:
             text = str(msg.get("text", "")).strip()
             if text:
                 await self.handle_text_turn(text)
-        elif msg_type == "set_engine":
-            profile = str(msg.get("profile", "simulation"))
-            await self.switch_engine(profile)
         elif msg_type == "set_barge_in_sensitivity":
             mode = str(msg.get("mode", "balanced"))
             self._base_barge_in_mode = mode.strip().lower() or "balanced"
@@ -303,21 +278,98 @@ class SessionOrchestrator:
         elif msg_type == "start_interview":
             await self.handle_start_interview()
 
-    async def _accept_asr_and_emit_partial(self, pcm16_bytes: bytes) -> None:
-        if self.asr is None or not pcm16_bytes:
+    def _feed_asr(self, pcm16_bytes: bytes, *, schedule_partial: bool = True) -> None:
+        """Buffer audio for ASR and schedule an off-loop live-caption decode every interval."""
+        if not pcm16_bytes:
             return
-        partial = self.asr.accept_pcm16(pcm16_bytes)
-        if partial and partial != self._last_partial_transcript:
-            self._last_partial_transcript = partial
-            self._last_partial_change_ns = time.perf_counter_ns()
-            await self._send_json(
-                {
-                    "type": "user_transcript",
-                    "text": partial,
-                    "is_final": False,
-                    "epoch": self.epoch_counter.current,
-                }
-            )
+        self.asr.accept_pcm16(pcm16_bytes)
+        buffered_ms = self.asr.buffered_ms
+        if (
+            schedule_partial
+            and buffered_ms - self._partial_at_ms >= self.config.asr.partial_interval_ms
+            and (self._partial_task is None or self._partial_task.done())
+        ):
+            self._partial_at_ms = buffered_ms
+            self._partial_task = self._spawn_task(self._run_partial(self._utterance_id))
+
+    async def _run_partial(self, utterance_id: int) -> None:
+        partial = await asyncio.to_thread(self.asr.transcribe, lambda: utterance_id != self._utterance_id)
+        if (
+            self._closed
+            or utterance_id != self._utterance_id
+            or not partial
+            or partial == self._last_partial_transcript
+        ):
+            return
+        self._last_partial_transcript = partial
+        await self._send_json(
+            {
+                "type": "user_transcript",
+                "text": partial,
+                "is_final": False,
+                "epoch": self.epoch_counter.current,
+            }
+        )
+
+    def _reset_asr_utterance(self) -> None:
+        """Drop the buffered utterance and invalidate in-flight partial decodes."""
+        self.asr.reset()
+        self._utterance_id += 1
+        self._partial_at_ms = 0.0
+        self._last_partial_transcript = ""
+
+    def _start_speculation(self) -> None:
+        """Start ASR -> LLM -> TTS for the utterance so far; audio is held until commit."""
+        self._spec_epoch = max(self._spec_epoch, self.epoch_counter.current) + 1
+        spec = _Speculation(epoch=self._spec_epoch, started_ns=time.perf_counter_ns())
+        self._spec = spec
+        spec.task = self._spawn_task(self._run_speculation(spec, b"".join(self._speech_chunks)))
+
+    async def _run_speculation(self, spec: _Speculation, audio: bytes) -> None:
+        try:
+            # Skipped if the user resumed speaking (or a newer pause took over) while queued
+            transcript, spec.extent = await asyncio.to_thread(self.asr.transcribe_extent, lambda: spec.cancelled)
+            if transcript:
+                spec.request = self._build_turn_request(
+                    epoch=spec.epoch,
+                    user_transcript=transcript,
+                    user_audio_pcm16=audio,
+                )
+            spec.transcript = transcript
+        finally:
+            spec.transcript_ns = time.perf_counter_ns()
+            spec.transcript_ready.set()
+        try:
+            if spec.request is not None:
+                async for chunk in self.engine.stream_response(spec.request):
+                    spec.queue.put_nowait(chunk)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            spec.queue.put_nowait(exc)
+        finally:
+            spec.queue.put_nowait(None)
+
+    def _cancel_speculation(self) -> asyncio.Task[Any] | None:
+        """Cancel the held speculative reply and return its task so callers can await teardown."""
+        spec = self._spec
+        self._spec = None
+        if spec is not None:
+            spec.cancelled = True
+        if spec is not None and spec.task is not None and not spec.task.done():
+            spec.task.cancel()
+            return spec.task
+        return None
+
+    @staticmethod
+    async def _drain_speculation(spec: _Speculation) -> AsyncIterator[Any]:
+        while True:
+            item = await spec.queue.get()
+            if item is None:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield item
 
     def _flush_pre_roll_into_turn(self) -> None:
         if not self._pre_roll_pcm:
@@ -325,8 +377,7 @@ class SessionOrchestrator:
         for pre in self._pre_roll_pcm:
             if len(self._speech_chunks) < self._max_turn_chunks:
                 self._speech_chunks.append(pre)
-            if self.asr is not None:
-                self.asr.accept_pcm16(pre)
+            self._feed_asr(pre)
         self._pre_roll_pcm.clear()
 
     async def handle_audio_frame(self, pcm16_bytes: bytes, *, epoch: int = 0) -> None:
@@ -348,6 +399,10 @@ class SessionOrchestrator:
             )
         self._vad_silent_skip = 0 if vad_event.is_speech else (self._vad_silent_skip + 1)
 
+        # Stage 2 speaker verification keeps collecting after Stage 1 silenced the agent.
+        if vad_event.is_speech and not self.barge_in.agent_speaking:
+            self.barge_in.feed_audio_for_stage2(pcm16_bytes)
+
         # Evaluate Tri-Modal Barge-In whenever agent is speaking
         if self.barge_in.agent_speaking:
             # In Speaker-Safe Mode, suppress acoustic-only triggers when face is absent
@@ -358,7 +413,7 @@ class SessionOrchestrator:
                     self._pre_roll_pcm.append(pcm16_bytes)
                 return
             cur_epoch = self.epoch_counter.current
-            played_ms = self._played_ms_by_epoch.get(cur_epoch, 0.0)
+            played_ms = self._played_ms(cur_epoch)
             barge_event = await self.barge_in.process_step(
                 vad_event=vad_event,
                 face_state=self._latest_face,
@@ -366,16 +421,16 @@ class SessionOrchestrator:
                 played_ms=played_ms,
             )
             if barge_event is not None:
-                if self.asr is not None:
-                    self.asr.reset()
-                    self._last_partial_transcript = ""
-                    self._last_partial_change_ns = 0
+                self._cancel_speculation()
+                self._reset_asr_utterance()
                 self._silence_onset_ns = 0
+                self._last_speech_ns = time.perf_counter_ns()
                 self._speech_chunks.clear()
+                self._seed_continuation()
                 self._flush_pre_roll_into_turn()
                 self._speech_chunks.append(pcm16_bytes)
                 self._speech_frames_count = 1
-                await self._accept_asr_and_emit_partial(pcm16_bytes)
+                self._feed_asr(pcm16_bytes)
                 await self._emit_barge_in_event(barge_event)
                 return
             if not self._speech_chunks:
@@ -383,13 +438,27 @@ class SessionOrchestrator:
             return
 
         if vad_event.is_speech:
+            # User kept talking: any reply pre-generated for the pause is now stale, but its
+            # transcript of everything before a real pause stays valid; freeze it so the
+            # end-of-turn decode only covers the speech after this pause.
+            spec = self._spec
+            if (
+                spec is not None
+                and spec.transcript
+                and spec.transcript_ready.is_set()
+                and self._silence_onset_ns
+                and (time.perf_counter_ns() - self._silence_onset_ns) / 1e6 >= self.config.asr.segment_pause_ms
+            ):
+                self.asr.commit_prefix(spec.transcript, spec.extent)
+            self._cancel_speculation()
             self._silence_onset_ns = 0
+            self._last_speech_ns = time.perf_counter_ns()
             if not self._speech_chunks:
                 self._flush_pre_roll_into_turn()
             if len(self._speech_chunks) < self._max_turn_chunks:
                 self._speech_chunks.append(pcm16_bytes)
             self._speech_frames_count += 1
-            await self._accept_asr_and_emit_partial(pcm16_bytes)
+            self._feed_asr(pcm16_bytes)
             self._speaker_pending_pcm.append(pcm16_bytes)
             if self._speaker_task is None or self._speaker_task.done():
                 batch = b"".join(self._speaker_pending_pcm)
@@ -401,12 +470,19 @@ class SessionOrchestrator:
             # Keep continuous natural audio (including inter-word pauses) flowing to ASR & turn buffer
             if len(self._speech_chunks) < self._max_turn_chunks:
                 self._speech_chunks.append(pcm16_bytes)
-            await self._accept_asr_and_emit_partial(pcm16_bytes)
+            # No live-caption decode during pauses: the GPU goes to the speculative transcript
+            self._feed_asr(pcm16_bytes, schedule_partial=False)
 
             now_ns = time.perf_counter_ns()
             if self._silence_onset_ns == 0:
                 self._silence_onset_ns = now_ns
-            if vad_event.silence_duration_ms < 80.0:
+            if (
+                self._spec is None
+                and self.config.speculation.enabled
+                and vad_event.silence_duration_ms >= self.config.speculation.start_silence_ms
+            ):
+                self._start_speculation()
+            if vad_event.silence_duration_ms < self.config.turn_detector.fast_commit_silence_ms:
                 return
             if (now_ns - self._last_eou_eval_ns) < 100_000_000:
                 return
@@ -451,7 +527,6 @@ class SessionOrchestrator:
 
             spk_ev = await asyncio.to_thread(_eval)
             if spk_ev is not None and not self._closed:
-                self._latest_speaker = spk_ev
                 self.context.update_speaker_state(spk_ev)
                 await self._send_json(
                     {
@@ -487,30 +562,74 @@ class SessionOrchestrator:
                 face_state=self._latest_face,
                 epoch=epoch,
             )
-            eou_ms = (time.perf_counter_ns() - t_eou0) / 1_000_000.0
-            self.profiler.record("eou_ms", eou_ms)
+            self.profiler.record("smart_turn_ms", (time.perf_counter_ns() - t_eou0) / 1_000_000.0)
 
             # Abort if user resumed speaking or session closed while EOU evaluated off-loop
             if not turn_ev.is_turn_complete or self._closed or self._silence_onset_ns == 0 or not self._speech_chunks:
                 return
 
-            silence_onset_ns = self._silence_onset_ns
+            commit_ns = time.perf_counter_ns()
+            speech_end_ns = self._last_speech_ns or self._silence_onset_ns
+            # End-of-utterance latency: last speech frame -> turn committed
+            eou_ms = (commit_ns - speech_end_ns) / 1_000_000.0
             self._speech_chunks.clear()
             self._speech_frames_count = 0
             self._pre_roll_pcm.clear()
             self._silence_onset_ns = 0
             self.vad.reset_states()
 
-            t_asr0 = time.perf_counter_ns()
+            # Adopt the reply pre-generated during this pause; its transcript covers every
+            # speech frame of the turn because any later speech frame would have cancelled it.
+            spec = self._spec
+            self._spec = None
             final_transcript = ""
-            if self.asr is not None:
+            if spec is not None:
+                try:
+                    await asyncio.wait_for(spec.transcript_ready.wait(), timeout=2.0)
+                except TimeoutError:
+                    logger.warning(
+                        "Speculative transcript did not finish within 2s; using final ASR pass"
+                    )
+                    spec.cancelled = True
+                    if spec.task is not None:
+                        spec.task.cancel()
+                    spec = None
+                if spec is not None:
+                    # The speculative ASR decode runs off-loop; if the user resumed speaking or
+                    # a barge-in advanced the epoch, this pause was not the turn end.
+                    if (
+                        self._closed
+                        or not self.epoch_counter.is_valid(epoch)
+                        or self._speech_chunks
+                        or self._silence_onset_ns != 0
+                    ):
+                        if spec.task is not None:
+                            spec.task.cancel()
+                        return
+                    final_transcript = spec.transcript
+                    if final_transcript:
+                        self._reset_asr_utterance()
+                    else:
+                        if spec.task is not None:
+                            spec.task.cancel()
+                        spec = None
+            if spec is None:
+                if (
+                    self._closed
+                    or not self.epoch_counter.is_valid(epoch)
+                    or self._speech_chunks
+                    or self._silence_onset_ns != 0
+                ):
+                    return
                 final_transcript = (
                     await asyncio.to_thread(self.asr.finalize)
                 ) or self._last_partial_transcript
-                self._last_partial_transcript = ""
-                self._last_partial_change_ns = 0
-            asr_ms = (time.perf_counter_ns() - t_asr0) / 1_000_000.0
+                self._reset_asr_utterance()
+            asr_ms = (time.perf_counter_ns() - commit_ns) / 1_000_000.0
 
+            # The ASR pass runs off-loop; a barge-in or new speech during it invalidates the commit.
+            if self._closed or not self.epoch_counter.is_valid(epoch) or self._speech_chunks:
+                return
             transcript_text = final_transcript.strip() or turn_ev.transcript_hint
             if speech_duration_ms < 220.0 and not transcript_text:
                 logger.debug(
@@ -527,13 +646,16 @@ class SessionOrchestrator:
                         "epoch": self.epoch_counter.current,
                     }
                 )
+            if self._closed or not self.epoch_counter.is_valid(epoch) or self._speech_chunks:
+                return
             await self._launch_turn_inference(
                 user_audio_pcm16=turn_ev.audio_pcm16,
                 user_transcript=transcript_text,
                 vad_ms=vad_ms,
                 eou_ms=eou_ms,
                 asr_ms=asr_ms,
-                silence_onset_ns=silence_onset_ns,
+                speech_end_ns=speech_end_ns,
+                speculation=spec,
             )
         except asyncio.CancelledError:
             raise
@@ -608,20 +730,11 @@ class SessionOrchestrator:
 
         if keyframe is not None:
             self._latest_keyframe_id = int(keyframe.frame_id)
+            self._latest_keyframe_emb = keyframe.embedding
             keyframes = self.visual_buffer.get_keyframes()
             self.context.update_keyframes(keyframes)
             self.profiler.record("visual_frame_drop_pct", keyframe.drop_rate_pct)
             self.profiler.record("token_savings_pct", keyframe.token_savings_pct)
-            if (
-                not self._closed
-                and hasattr(self.engine, "update_visual_context")
-                and (self._vision_caption_task is None or self._vision_caption_task.done())
-            ):
-                jpegs = self.visual_buffer.get_keyframe_jpegs()
-                if jpegs:
-                    self._vision_caption_task = self._spawn_task(
-                        self._safe_update_visual_context(jpegs)
-                    )
             await self._send_json(
                 {
                     "type": "keyframe",
@@ -646,21 +759,13 @@ class SessionOrchestrator:
         face_ev = self.face_extractor.process_frame(frame_data, epoch=epoch, is_rgb=is_rgb)
         return keyframe, face_ev
 
-    async def _safe_update_visual_context(self, keyframes_jpeg: list[bytes]) -> None:
-        try:
-            await self.engine.update_visual_context(keyframes_jpeg)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.debug("Background visual context update skipped: %s", exc)
-
     async def handle_text_turn(self, text: str) -> int:
         """Start an inference turn from an explicit text prompt (useful for HUD/tests)."""
         if self._inference_task is not None and not self._inference_task.done():
             cur = self.epoch_counter.current
             await self.handle_client_barge_in(
                 epoch=cur,
-                played_ms=self._played_ms_by_epoch.get(cur, 0.0),
+                played_ms=self._played_ms(cur),
             )
         return await self._launch_turn_inference(
             user_audio_pcm16=b"",
@@ -687,17 +792,19 @@ class SessionOrchestrator:
 
         self.barge_in.set_agent_speaking(False)
         self.vad.mark_interrupted()
-        if self.asr is not None:
-            self.asr.reset()
+        self._cancel_speculation()
+        self._reset_asr_utterance()
         self._speech_chunks.clear()
         self._speech_frames_count = 0
         self._pre_roll_pcm.clear()
-        self._last_partial_transcript = ""
+        self._silence_onset_ns = 0
+        self._last_speech_ns = time.perf_counter_ns()
 
         await self._cancel_active_inference(target_epoch=target_epoch)
         self.bus.purge_stale_epoch(new_epoch)
 
-        truncated_text = self.context.truncate_at_played_ms(target_epoch, played_ms)
+        truncated_text = self._reconcile_interruption(target_epoch, played_ms)
+        self._seed_continuation()
         cutoff_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
         self.profiler.record("barge_in_cutoff_ms", cutoff_ms)
         self.profiler.increment("barge_in_triggered", 1)
@@ -719,17 +826,51 @@ class SessionOrchestrator:
         target_epoch = self._active_inference_epoch if self._active_inference_epoch is not None else (new_epoch - 1)
         await self._cancel_active_inference(target_epoch=target_epoch)
         self.vad.mark_interrupted()
-        truncated_text = self.context.truncate_at_played_ms(target_epoch, played_ms)
+        truncated_text = self._reconcile_interruption(target_epoch, played_ms)
         await self._send_json(
             {
                 "type": "transcript",
                 "role": "assistant",
                 "epoch": target_epoch,
-                "text": truncated_text,
+                "text": _heard_text(truncated_text),
                 "is_delta": False,
                 "interrupted": True,
             }
         )
+
+    def _played_ms(self, epoch: int) -> float:
+        """Reply audio played so far: sent/acknowledged ms, capped by wall-clock playback time.
+
+        Speculative replies are sent in a burst, so the sent position can run far ahead of the
+        speaker; playback can never exceed the time elapsed since the first audio byte.
+        """
+        start_ns = self._audio_start_ns_by_epoch.get(epoch)
+        if start_ns is None:
+            return 0.0
+        elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+        return min(self._played_ms_by_epoch.get(epoch, 0.0), elapsed_ms)
+
+    def _reconcile_interruption(self, epoch: int, played_ms: float) -> str:
+        """Truncate the interrupted reply to what was heard and return the heard text.
+
+        If nothing was heard, the committed utterance was a mid-sentence pause: retract the
+        exchange from history and keep its audio so the continuation is transcribed and
+        answered together with it as one turn.
+        """
+        turn_epoch, turn_audio = self._last_turn_audio
+        if played_ms < UNHEARD_REPLY_MS and turn_epoch == epoch and turn_audio:
+            self.context.retract_exchange(epoch)
+            self._continuation_audio = turn_audio
+            return ""
+        return self.context.truncate_at_played_ms(epoch, played_ms)
+
+    def _seed_continuation(self) -> None:
+        """Prepend a retracted utterance's audio to the new turn's buffers (ASR + Smart Turn)."""
+        audio = self._continuation_audio
+        self._continuation_audio = b""
+        if audio:
+            self._speech_chunks.append(audio)
+            self._feed_asr(audio, schedule_partial=False)
 
     async def _on_stage2_verified(self, event: BargeInEvent) -> None:
         await self._send_json(
@@ -757,7 +898,7 @@ class SessionOrchestrator:
                     "type": "transcript",
                     "role": "assistant",
                     "epoch": event.previous_epoch,
-                    "text": truncated_text,
+                    "text": _heard_text(truncated_text),
                     "is_delta": False,
                     "interrupted": True,
                 }
@@ -784,13 +925,36 @@ class SessionOrchestrator:
         vad_ms: float,
         eou_ms: float,
         asr_ms: float = 0.0,
-        silence_onset_ns: int = 0,
+        speech_end_ns: int = 0,
+        speculation: _Speculation | None = None,
     ) -> int:
         await self._cancel_active_inference()
 
-        epoch = self.epoch_counter.next()
+        spec = speculation
+        if spec is not None and spec.request is not None and spec.epoch > self.epoch_counter.current:
+            epoch = self.epoch_counter.reset(spec.epoch)
+            request = spec.request
+        else:
+            if spec is not None and spec.task is not None:
+                spec.task.cancel()
+            spec = None
+            self._cancel_speculation()
+            epoch = self.epoch_counter.next()
+            request = self._build_turn_request(
+                epoch=epoch,
+                user_transcript=user_transcript,
+                user_audio_pcm16=user_audio_pcm16,
+            )
         self._active_inference_epoch = epoch
         self._played_ms_by_epoch[epoch] = 0.0
+        self._last_turn_audio = (epoch, user_audio_pcm16)
+
+        # Commit per-turn visual gating state for the request actually being answered
+        self._turn_index += 1
+        if request.metadata.get("visual_changed") and int(request.metadata.get("keyframe_id", 0)) > 0:
+            self._last_sent_keyframe_id = int(request.metadata["keyframe_id"])
+            self._sent_keyframe_emb = self._latest_keyframe_emb
+            self._sent_keyframe_ns = time.perf_counter_ns()
 
         display_user = user_transcript or "[spoken audio turn]"
         self.context.add_user_turn(display_user, epoch=epoch)
@@ -810,38 +974,69 @@ class SessionOrchestrator:
         self.barge_in.set_agent_speaking(True)
         self.vad.set_agent_speaking(True)
 
-        turn_index = self._turn_index
-        self._turn_index += 1
-        visual_changed = (turn_index == 0) or (
-            self._latest_keyframe_id > self._last_sent_keyframe_id
-        )
-        if visual_changed and self._latest_keyframe_id > 0:
-            self._last_sent_keyframe_id = self._latest_keyframe_id
-
-        history = self.context.get_messages_for_llm(include_live_metadata=True)
-        request = InferenceRequest(
-            epoch=epoch,
-            user_audio_pcm16=user_audio_pcm16,
-            user_transcript=user_transcript,
-            keyframes_jpeg=self.visual_buffer.get_keyframe_jpegs(),
-            face_state_summary=self.context.get_face_state_summary(),
-            speaker_state_summary=self.context.get_speaker_state_summary(),
-            conversation_history=history[1:],  # exclude system prompt duplicated by builder
-            system_prompt=history[0]["content"],
-            sample_rate=self.config.audio.input_sample_rate,
-            metadata={"visual_changed": visual_changed, "turn_index": turn_index},
-        )
-
         self._inference_task = self._spawn_task(
             self._run_inference(
                 request,
                 vad_ms=vad_ms,
                 eou_ms=eou_ms,
                 asr_ms=asr_ms,
-                silence_onset_ns=silence_onset_ns,
+                speech_end_ns=speech_end_ns,
+                speculation=spec,
             )
         )
         return epoch
+
+    def _build_turn_request(
+        self,
+        *,
+        epoch: int,
+        user_transcript: str,
+        user_audio_pcm16: bytes,
+    ) -> InferenceRequest:
+        """Snapshot context into a request without mutating turn state (safe for speculation).
+
+        History excludes the new user turn (the builder appends it with live perception), and
+        the system prompt carries no per-turn data, so the prompt prefix stays cache-stable.
+        """
+        turn_index = self._turn_index
+        visual_changed = turn_index == 0 or self._scene_changed_since_last_image()
+        history = self.context.get_messages_for_llm(include_live_metadata=False)
+        return InferenceRequest(
+            epoch=epoch,
+            user_audio_pcm16=user_audio_pcm16,
+            user_transcript=user_transcript,
+            keyframes_jpeg=self.visual_buffer.get_keyframe_jpegs(),
+            face_state_summary=self.context.get_face_state_summary(),
+            speaker_state_summary=self.context.get_speaker_state_summary(),
+            conversation_history=history[1:],
+            system_prompt=history[0]["content"],
+            sample_rate=self.config.audio.input_sample_rate,
+            metadata={
+                "visual_changed": visual_changed,
+                "turn_index": turn_index,
+                "keyframe_id": self._latest_keyframe_id,
+            },
+        )
+
+    def _scene_changed_since_last_image(self) -> bool:
+        """True when the camera shows something the LLM has not seen yet.
+
+        New keyframes arrive whenever the frame filter sees motion (a talking head produces
+        one every few seconds), which is too often to re-encode an image every turn. A turn
+        attaches a fresh image only if the latest keyframe is semantically different from the
+        last image actually sent (MobileCLIP cosine below `scene_change_similarity`), or that
+        image is older than `image_refresh_s`. Explicit visual questions always attach one
+        (decided by the engine).
+        """
+        if self._latest_keyframe_id <= self._last_sent_keyframe_id:
+            return False
+        latest, sent = self._latest_keyframe_emb, self._sent_keyframe_emb
+        if latest is None or sent is None:
+            return True
+        age_s = (time.perf_counter_ns() - self._sent_keyframe_ns) / 1e9
+        if age_s >= self.config.vision.image_refresh_s:
+            return True
+        return float(np.dot(latest, sent)) < self.config.vision.scene_change_similarity
 
     async def handle_start_interview(self) -> int:
         """Speak Alex's warm opening interviewer greeting using the active engine's TTS."""
@@ -850,7 +1045,16 @@ class SessionOrchestrator:
             "To kick things off, could you introduce yourself and tell me a bit about "
             "what you've been working on lately?"
         )
+        self._cancel_speculation()
         await self._cancel_active_inference()
+        # Starting the greeting discards any partially captured user utterance.
+        self._reset_asr_utterance()
+        self._speech_chunks.clear()
+        self._speech_frames_count = 0
+        self._pre_roll_pcm.clear()
+        self._speaker_pending_pcm.clear()
+        self._silence_onset_ns = 0
+        self._continuation_audio = b""
         epoch = self.epoch_counter.next()
         self._active_inference_epoch = epoch
         self._played_ms_by_epoch[epoch] = 0.0
@@ -866,52 +1070,8 @@ class SessionOrchestrator:
         return epoch
 
     async def _run_greeting(self, *, epoch: int, text: str) -> None:
-        from backend.inference.base import AudioOutputChunk
-
         try:
-            chunks_iter: Any = None
-            if hasattr(self.engine, "synthesize_greeting"):
-                res = self.engine.synthesize_greeting(text, epoch=epoch)
-                if hasattr(res, "__aiter__"):
-                    chunks_iter = res
-                else:
-                    chunks = await res
-                    async def _wrap_list(items: list[Any]) -> Any:
-                        for item in items:
-                            yield item
-                    chunks_iter = _wrap_list(chunks or [])
-            else:
-                # Fallback for engines without synthesize_greeting
-                pcm_bytes = b""
-                if hasattr(self.engine, "_tts") and self.engine._tts is not None:
-                    pcm_bytes = await asyncio.to_thread(
-                        self.engine._tts.synthesize_pcm24k, text
-                    )
-                if not pcm_bytes:
-                    pcm_bytes = np.zeros(int(24000 * 0.6), dtype=np.int16).tobytes()
-                chunk_bytes = 960  # 20ms @ 24kHz Int16
-                async def _wrap_pcm() -> Any:
-                    total = len(pcm_bytes)
-                    offset = 0
-                    idx = 0
-                    while offset < total:
-                        part = pcm_bytes[offset : offset + chunk_bytes]
-                        s_ms = idx * 20.0
-                        e_ms = s_ms + (len(part) / 48.0)
-                        yield AudioOutputChunk(
-                            epoch=epoch,
-                            text_delta=text if idx == 0 else "",
-                            pcm24k_bytes=part,
-                            start_ms=s_ms,
-                            end_ms=e_ms,
-                            is_final=(offset + chunk_bytes >= total),
-                        )
-                        offset += chunk_bytes
-                        idx += 1
-                        await asyncio.sleep(0.015)
-                chunks_iter = _wrap_pcm()
-
-            async for chunk in chunks_iter:
+            async for chunk in self.engine.synthesize_greeting(text, epoch=epoch):
                 if self._closed or not self.epoch_counter.is_valid(epoch):
                     break
                 self.context.record_assistant_chunk(
@@ -921,6 +1081,7 @@ class SessionOrchestrator:
                     self._played_ms_by_epoch.get(epoch, 0.0), chunk.start_ms
                 )
                 if chunk.pcm24k_bytes:
+                    self._audio_start_ns_by_epoch.setdefault(epoch, time.perf_counter_ns())
                     header = struct.pack(
                         "<BIff",
                         MSG_AUDIO_OUT,
@@ -962,56 +1123,24 @@ class SessionOrchestrator:
         vad_ms: float,
         eou_ms: float,
         asr_ms: float = 0.0,
-        silence_onset_ns: int = 0,
+        speech_end_ns: int = 0,
+        speculation: _Speculation | None = None,
     ) -> None:
         epoch = request.epoch
         t_start_ns = time.perf_counter_ns()
-        first_chunk = True
+        first_audio = True
+        stream: AsyncIterator[Any] = (
+            self._drain_speculation(speculation)
+            if speculation is not None
+            else self.engine.stream_response(request)
+        )
         try:
-            async for chunk in self.engine.stream_response(request):
+            async for chunk in stream:
                 if self._closed or not self.epoch_counter.is_valid(epoch):
                     break
 
-                if first_chunk:
-                    first_chunk = False
-                    now_ns = time.perf_counter_ns()
-                    ttfa_ms = (now_ns - t_start_ns) / 1_000_000.0
-                    ttfab_ms = vad_ms + eou_ms + asr_ms + ttfa_ms
-                    total_from_silence_ms = (
-                        (now_ns - silence_onset_ns) / 1_000_000.0
-                        if silence_onset_ns > 0
-                        else ttfab_ms
-                    )
-                    logger.info(
-                        "[TURN] profile=%s eou=%.1fms asr=%.1fms ttfab=%.1fms total_from_silence=%.1fms",
-                        self.active_profile,
-                        eou_ms,
-                        asr_ms,
-                        ttfab_ms,
-                        total_from_silence_ms,
-                    )
-                    self.profiler.record_turn_waterfall(
-                        epoch=epoch,
-                        vad_ms=vad_ms,
-                        eou_ms=eou_ms,
-                        vlm_ttft_ms=ttfa_ms * 0.55,
-                        tts_ttfa_ms=ttfa_ms * 0.45,
-                        ttfab_ms=ttfab_ms,
-                    )
-                    await self._send_json(
-                        {
-                            "type": "telemetry",
-                            "vad_ms": round(vad_ms, 2),
-                            "eou_ms": round(eou_ms, 2),
-                            "asr_ms": round(asr_ms, 2),
-                            "vlm_ttft_ms": round(ttfa_ms * 0.55, 2),
-                            "tts_ttfa_ms": round(ttfa_ms * 0.45, 2),
-                            "ttfab_ms": round(ttfab_ms, 2),
-                            "total_from_silence_ms": round(total_from_silence_ms, 2),
-                            "summary": self.profiler.summary(),
-                        }
-                    )
-
+                if first_audio and "sent_user_text" in request.metadata:
+                    self.context.set_user_turn_content(epoch, request.metadata["sent_user_text"])
                 self.context.record_assistant_chunk(
                     epoch, chunk.text_delta, chunk.start_ms, chunk.end_ms
                 )
@@ -1020,6 +1149,7 @@ class SessionOrchestrator:
                 )
 
                 if chunk.pcm24k_bytes:
+                    self._audio_start_ns_by_epoch.setdefault(epoch, time.perf_counter_ns())
                     header = struct.pack(
                         "<BIff",
                         MSG_AUDIO_OUT,
@@ -1028,6 +1158,18 @@ class SessionOrchestrator:
                         float(chunk.end_ms),
                     )
                     await self._send_binary(header + chunk.pcm24k_bytes)
+                    if first_audio:
+                        first_audio = False
+                        await self._report_turn_latency(
+                            epoch,
+                            t_start_ns=t_start_ns,
+                            speech_end_ns=speech_end_ns,
+                            vad_ms=vad_ms,
+                            eou_ms=eou_ms,
+                            asr_ms=asr_ms,
+                            speculation=speculation,
+                            image_attached=bool(request.metadata.get("image_attached")),
+                        )
 
                 if self._closed or not self.epoch_counter.is_valid(epoch):
                     break
@@ -1052,11 +1194,90 @@ class SessionOrchestrator:
             else:
                 logger.warning("Inference turn %d error: %s", epoch, exc)
         finally:
+            if speculation is not None and speculation.task is not None and not speculation.task.done():
+                speculation.task.cancel()
             if self.epoch_counter.is_valid(epoch):
                 self.barge_in.set_agent_speaking(False)
                 self.vad.set_agent_speaking(False)
                 await self._send_json({"type": "stream_end", "epoch": epoch})
                 await self._send_json({"type": "agent_state", "state": "IDLE"})
+
+    async def _report_turn_latency(
+        self,
+        epoch: int,
+        *,
+        t_start_ns: int,
+        speech_end_ns: int,
+        vad_ms: float,
+        eou_ms: float,
+        asr_ms: float,
+        speculation: _Speculation | None,
+        image_attached: bool = False,
+    ) -> None:
+        """Record TTFAB = last user speech frame -> first agent audio byte sent.
+
+        Turns that sent a camera image to the LLM are also tracked separately
+        (`ttfab_image_ms` / `ttfab_text_ms`): image encoding adds a fixed cost that a single
+        mixed percentile would hide.
+        """
+        now_ns = time.perf_counter_ns()
+        speculative = speculation is not None
+        spec_fields: dict[str, float] = {}
+        if speculation is not None and speech_end_ns > 0:
+            spec_fields = {
+                "spec_start_ms": round((speculation.started_ns - speech_end_ns) / 1_000_000.0, 2),
+                "spec_asr_ms": round((speculation.transcript_ns - speculation.started_ns) / 1_000_000.0, 2),
+            }
+        launch_to_audio_ms = (now_ns - t_start_ns) / 1_000_000.0
+        ttfab_ms = (
+            (now_ns - speech_end_ns) / 1_000_000.0
+            if speech_end_ns > 0
+            else vad_ms + eou_ms + asr_ms + launch_to_audio_ms
+        )
+        timings = getattr(self.engine, "turn_timings", {}).pop(epoch, {})
+        vlm_ms = float(timings.get("first_clause_ms", 0.0))
+        tts_ms = float(timings.get("tts_first_ms", 0.0))
+        logger.info(
+            "[TURN] ttfab=%.1fms eou=%.1fms asr=%.1fms llm_first_clause=%.1fms "
+            "tts_first=%.1fms launch_to_audio=%.1fms speculative=%s image=%s spec=%s",
+            ttfab_ms,
+            eou_ms,
+            asr_ms,
+            vlm_ms,
+            tts_ms,
+            launch_to_audio_ms,
+            speculative,
+            image_attached,
+            spec_fields,
+        )
+        self.profiler.record("ttfab_image_ms" if image_attached else "ttfab_text_ms", ttfab_ms)
+        self.profiler.record("asr_ms", asr_ms)
+        self.profiler.record("launch_to_audio_ms", launch_to_audio_ms)
+        self.profiler.record_turn_waterfall(
+            epoch=epoch,
+            vad_ms=vad_ms,
+            eou_ms=eou_ms,
+            vlm_ttft_ms=vlm_ms,
+            tts_ttfa_ms=tts_ms,
+            ttfab_ms=ttfab_ms,
+        )
+        await self._send_json(
+            {
+                "type": "telemetry",
+                "vad_ms": round(vad_ms, 2),
+                "eou_ms": round(eou_ms, 2),
+                "asr_ms": round(asr_ms, 2),
+                "vlm_ttft_ms": round(vlm_ms, 2),
+                "llm_first_token_ms": round(float(timings.get("llm_first_token_ms", 0.0)), 2),
+                "tts_ttfa_ms": round(tts_ms, 2),
+                "launch_to_audio_ms": round(launch_to_audio_ms, 2),
+                "ttfab_ms": round(ttfab_ms, 2),
+                "speculative": speculative,
+                "image_attached": image_attached,
+                **spec_fields,
+                "summary": self.profiler.summary(),
+            }
+        )
 
     async def _cancel_active_inference(self, target_epoch: int | None = None) -> None:
         epoch_to_cancel = target_epoch if target_epoch is not None else self._active_inference_epoch
@@ -1079,11 +1300,12 @@ class SessionOrchestrator:
     async def close(self) -> None:
         self._closed = True
         self._video_event.set()
+        spec_task = self._cancel_speculation()
         for bg in (
             self._video_worker_task,
-            self._vision_caption_task,
             self._speaker_task,
             self._eou_task,
+            self._partial_task,
         ):
             if bg is not None and not bg.done():
                 bg.cancel()
@@ -1093,6 +1315,13 @@ class SessionOrchestrator:
                     pass
                 except Exception:
                     pass
+        if spec_task is not None:
+            try:
+                await spec_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
         await self._cancel_active_inference()
         await self.barge_in.close()
         self._speech_chunks.clear()

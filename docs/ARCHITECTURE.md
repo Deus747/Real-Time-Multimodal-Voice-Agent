@@ -1,249 +1,215 @@
-# Technical Architecture Blueprint
+# Architecture
 
-This document provides the low-level protocol specifications, concurrency flows, API schemas, repository module map, and configuration tuning guide for the streamlined **Real-Time Multimodal Voice Agent** (`D:\projects\Wipro` — DeepSeek V4.1 Vision + Hybrid Parakeet TDT 0.6B v3 / Zipformer ASR + CUDA Kokoro `am_michael`).
+The voice agent runs as a single FastAPI/Uvicorn process. Each client connection gets a `SessionOrchestrator`; the heavy shared models are warmed once at startup. Audio and images arrive over WebRTC or a binary WebSocket, the reply is pre-generated during the end-of-turn pause, and every outbound packet is tagged with a monotonic epoch so a barge-in can invalidate work already in flight.
 
----
+## 1. Process model
 
-## 1. End-to-End Sequence Diagrams
+- **One event loop.** Uvicorn runs a single asyncio loop. Inbound audio handling stays on the loop only for VAD scoring, buffer bookkeeping and dispatch.
+- **Off-loop GPU work.** ASR, Smart Turn evaluation, speaker verification, vision processing, Kokoro synthesis and the vision worker run in `asyncio.to_thread`. LLM streaming is async HTTP against `llama-server`.
+- **One session per connection.** `SessionOrchestrator` owns the VAD state machine, the utterance buffers, the speculative task, the active inference task, the context ledger and the outbound send callbacks. It keeps one long-lived video worker task and short-lived tasks for partial ASR, EOU evaluation, speaker scoring, speculation and the active inference stream; `_spawn_task()` attaches an exception consumer, and `close()` cancels the set.
+- **Shared heavy models.** The llama-server child process, the Parakeet TDT model and the Kokoro ONNX session are process-wide. `create_engine()` returns a lightweight engine object per session that uses them; each session constructs its own VAD, Smart Turn and speaker modules.
+- **Startup prewarm.** The lifespan task starts llama-server, primes the system-prompt prefix, warms every Parakeet length bucket up to 20 s, warms Kokoro token lengths 1–64, and synthesizes all reply openers. `GET /api/health` exposes `prewarm.done`; `_create_session()` waits on it, so no live session starts cold.
 
-### 1.1 Normal Multimodal Turn (Pre-Roll, Hybrid ASR, Smart Visual Gating & CUDA Kokoro)
+## 2. Module map
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Client as Browser Client<br/>(AudioWorklet + Canvas + Mic Meter)
-    participant Server as FastAPI + SessionOrchestrator
-    participant Local as Local Edge Workers<br/>(Silero / Zipformer / Parakeet / ERes2NetV2 / SmartTurn)
-    participant Engine as DeepSeekV4Engine<br/>(DeepSeek V4.1 + CUDA Kokoro)
+| Path | Responsibility |
+| :--- | :--- |
+| `backend/main.py` | FastAPI app, lifespan prewarm, `/api/health`, WebRTC offer, WebSocket stream, static frontend mount, Windows Proactor disconnect handling |
+| `backend/config.py` | Pydantic config models, YAML loader (`VOICE_AGENT_CONFIG`), local cache environment, repo-relative path resolution |
+| `backend/gpu.py` | CUDA provider selection, `require_cuda()`, GPU session options with small non-spinning host pools, CUDA/cuDNN DLL preload |
+| `backend/core/session.py` | `SessionOrchestrator`: audio/video handlers, turn buffers, speculation, EOU commit, inference launch, barge-in reconciliation, telemetry emission |
+| `backend/core/bus.py` | `AsyncEventBus`: bounded per-topic queues, drop-oldest backpressure, `purge_stale_epoch()` |
+| `backend/core/events.py` | Typed events (`VADEvent`, `TurnCommitEvent`, `FaceStateEvent`, `KeyframeEvent`, `BargeInEvent`, …) and the monotonic `EpochCounter` |
+| `backend/core/context.py` | Conversation history, cache-stable message building, live-context tag, `ChunkAlignmentLedger` for `played_ms` truncation and exchange retraction |
+| `backend/core/telemetry.py` | `StageProfiler`: nanosecond spans, per-turn waterfall, count/mean/min/max/P50/P90/P95/P99 summaries |
+| `backend/audio/vad.py` | Silero VAD v6 ONNX on CUDA, 32 ms frames, pre-roll and speech-state machine |
+| `backend/audio/asr.py` | Parakeet TDT 0.6B v3 fp32 ONNX on CUDA via `onnx-asr`, 1 s buckets, live partials and final transcript |
+| `backend/audio/turn_detector.py` | Smart Turn v3.2 GPU inference, Whisper mel front end, silence/mouth fusion, fast commit |
+| `backend/audio/speaker_id.py` | ERes2NetV2 embeddings, Kaldi-compatible fbank, enrollment and continuity scoring |
+| `backend/vision/frame_filter.py` | `DynamicVisualBuffer`: 384×384 downscale, dHash, SSIM, motion, MobileCLIP2 scene gate, keyframe ring |
+| `backend/vision/face_features.py` | MediaPipe FaceLandmarker worker: landmarks, blendshapes, pose, gaze, mouth state, lip motion |
+| `backend/barge_in/controller.py` | Two-stage AV-VAD barge-in: presets, AEC grace, RMS floor, mouth gate, epoch bump, Stage 2 speaker verification |
+| `backend/inference/base.py` | `InferenceEngine` interface, `InferenceRequest`/`AudioOutputChunk`, clause splitter, bracket filter, Kokoro synthesizer, resampling/chunk helpers |
+| `backend/inference/lfm3_vl.py` | The reply engine: request building, image gating, GBNF opener grammar, LLM stream, clause-to-TTS pipeline, epoch cancellation |
+| `backend/inference/llama_server.py` | Binary resolution (`LLAMA_SERVER_BIN`), health polling, server arguments, autostart and shutdown |
+| `backend/inference/__init__.py` | `create_engine(config)` factory |
 
-    Note over Client,Local: Idle Pre-Roll + Continuous Streaming Ingestion (16 kHz / 32 ms PCM + ~4.5 fps JPEG)
-    Client->>Server: Binary 0x01 [epoch:u32][1024B PCM16]
-    Server->>Server: Buffer last 8 frames (256 ms) in _pre_roll_pcm while idle
-    Server->>Local: Silero VAD v6 (0.165 ms P50) -> is_speech=true
-    Server->>Local: Flush 256 ms pre-roll + live frames -> Zipformer (2023-06-26) partials
-    Local-->>Server: Live partial user_transcript (continuous across inter-word pauses)
-    Server-->>Client: JSON {type: "user_transcript", is_final: false}
-    Server->>Local: asyncio.to_thread(ERes2NetV2 push_speech_frame)
-
-    Note over Client,Local: User Finishes Utterance (Mouth Closed >= 240 ms / Default >= 320 ms)
-    Client->>Server: Binary 0x01 (silence frames)
-    Server->>Local: asyncio.to_thread(Smart Turn v3 evaluate + FaceState mouth_closed)
-    Local-->>Server: TurnCommitEvent (is_turn_complete=true)
-    Server->>Local: asyncio.to_thread(Parakeet TDT 0.6B v3 finalize() + 400 ms tail)
-    Local-->>Server: Clean punctuated English transcript
-    Server-->>Client: JSON {type: "epoch_sync", epoch: N} + {type: "agent_state", state: "AGENT_SPEAKING"}
-
-    Note over Server,Engine: Pipelined Cloud VLM SSE -> 3-Word ClauseSplitter -> CUDA Kokoro am_michael
-    Server->>Engine: stream_response(InferenceRequest, metadata={visual_changed, turn_index})
-    Engine->>Engine: Attach 1 <=320px JPEG ONLY if visual_changed / turn 0 / visual query
-    Engine-->>Server: First AudioOutputChunk (20 ms / 960 B 24 kHz PCM + text_delta)
-    Server-->>Client: JSON {type: "telemetry", vad_ms, eou_ms, asr_ms, ttfab_ms}
-    Server-->>Client: Binary 0x11 [epoch:u32][start_ms:f32][end_ms:f32][PCM24k]
-    Client->>Client: AudioWorklet 24 ms prebuf -> 24->48 kHz resample -> 16 ms agentRms -> 2D Avatar lip-sync
-    Engine-->>Server: Remaining 20 ms chunks ... is_final=true
-    Server-->>Client: JSON {type: "stream_end", epoch: N} + {type: "agent_state", state: "IDLE"}
-```
-
-### 1.2 Tri-Modal Barge-In, Speaker-Safe Mode & `played_ms` Context Truncation
+## 3. One turn with speculation
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Client as Browser Client<br/>(playback-processor.js)
-    participant Orch as SessionOrchestrator
-    participant BI as BargeInController
-    participant Ctx as ChunkAlignmentLedger
-    participant Eng as Active InferenceEngine
+    participant C as Browser
+    participant T as Transport<br/>WebRTC / WebSocket
+    participant O as SessionOrchestrator
+    participant G as GPU workers<br/>VAD, ASR, Smart Turn, speaker
+    participant E as LFM3VLEngine<br/>llama-server + Kokoro
 
-    Note over Client,Eng: Agent actively streaming Epoch N (24 kHz PCM — greeting or reply)
-    Client-->>Orch: JSON {type: "playback_ack", epoch: N, played_ms: 1140.0}
-    Client->>Orch: Binary 0x01 (consecutive 32 ms frames: prob>=0.78, RMS>=0.022)
-    Orch->>BI: process_step(vad_event, latest_face, pcm16, played_ms=1140.0)
+    Note over C,G: Idle. The last 256 ms of audio sit in the pre-roll deque.
+    C->>T: 0x01 audio packet (epoch, 32 ms PCM16)
+    T->>O: handle_binary_packet
+    O->>G: VAD frame (inline, CUDA)
+    G-->>O: speech detected
+    O->>O: flush pre-roll + append to turn buffer
+    O->>G: partial ASR every 320 ms of new audio
+    G-->>O: transcript so far
+    O-->>C: user_transcript (is_final=false)
 
-    alt elapsed < 250 ms AEC grace OR (face_present && mouth_closed) OR (speaker_safe && face_absent)
-        BI-->>Orch: None (suppressed_false_barge_in += 1; echo guard returns early so no false turn opens)
-    else Stage 1 Confirmed (mouth_open / lip_energy>=0.008 & jaw_open>=0.16, or audio fallback)
-        BI->>BI: EpochCounter.next() -> Epoch N+1
-        BI->>Orch: _on_server_barge_in_cancel(new_epoch=N+1, played_ms=1140.0)
-        Orch->>Eng: engine.cancel(N) + inference_task.cancel() (abort HTTPS SSE + TTS tasks)
-        Orch->>Ctx: truncate_at_played_ms(epoch=N, played_ms=1140.0)
-        Ctx-->>Orch: "<heard words only> [interrupted by user]"
-        Orch->>Orch: Flush 256 ms pre-roll into interrupting user turn
-        Orch-->>Client: JSON {type: "epoch_sync", epoch: N+1}
-        Orch-->>Client: JSON {type: "transcript", epoch: N, interrupted: true}
-        Orch-->>Client: JSON {type: "barge_in", stage: 1, cutoff_latency_ms: 0.53-0.73}
-        Client->>Client: playback-processor flush (2.5 ms linear ramp-down, drop all epoch != N+1)
-        Client->>Client: 2D Avatar snaps mouth closed + reactive blink
+    Note over O,E: 64 ms of silence. Speculation starts. Audio is held.
+    O->>O: _start_speculation - snapshot speech chunks
+    O->>G: asyncio.to_thread(final ASR on the snapshot)
+    G-->>O: speculative transcript
+    O->>E: stream_response(cache-stable request)
+    E-->>O: AudioOutputChunks into the speculation queue
+    Note over O: Any further speech frame cancels the task and discards the queue.
 
-        Note over BI,Orch: Stage 2 Async Verification (~350 ms later, non-blocking)
-        BI->>BI: asyncio.to_thread(ERes2NetV2 verify_window)
-        BI-->>Orch: _on_stage2_verified(same_speaker / different_speaker, score)
-        Orch-->>Client: JSON {type: "barge_in", stage: 2, speaker_status, speaker_score}
-    end
+    Note over C,G: User stops. Smart Turn earns a commit.
+    O->>G: Smart Turn evaluate (to_thread) every 100 ms after the fast-commit floor
+    G-->>O: complete at 0.80 or higher after 224 ms of silence
+    O->>O: adopt speculative transcript; bump epoch
+    O-->>C: epoch_sync + agent_state=AGENT_SPEAKING
+    O-->>C: 0x11 audio chunk (epoch, start_ms, end_ms, PCM24k)
+    O-->>C: telemetry (eou_ms, vlm_ttft_ms, tts_ttfa_ms, ttfab_ms)
+    E-->>O: remaining chunks
+    O-->>C: transcript deltas
+    O-->>C: stream_end + agent_state=IDLE
 ```
 
-### 1.3 Smart Visual Token Gating Loop
+The key invariant: the speculative transcript is only adopted if no speech frame arrived after the snapshot. A speech frame cancels the task, so a stale transcript can never be committed. If Smart Turn fires without a speculative task, the session falls back to a normal off-loop `finalize()`.
+
+The request is built for prefix reuse. The system prompt is byte-stable, live perception is appended to the final user message as `[Live context | ...]`, and the exact user text sent is stored in history. Combined with `cache_prompt: true` and `--swa-full` on llama-server, a turn processes only the new suffix of the prompt. History is trimmed in blocks to half when the 48-turn / 16,000-character budget is hit, so a prefix invalidation is rare; when one happens, the remaining history re-prefills once at roughly 130–240 ms for 500–740 tokens.
+
+Vision follows the same per-turn discipline. A turn attaches one keyframe on the first turn, when the latest keyframe's MobileCLIP cosine similarity to the last image sent drops below `vision.scene_change_similarity` (0.85), when that image is older than `vision.image_refresh_s` (30 s), or on an explicit visual question. A talking head stays at roughly 0.87–0.97 cosine against the previous frame, so ordinary turns send no image and stay on the text-only path; image-attached turns are reported as a separate `ttfab_image_ms` series.
+
+## 4. Barge-in
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Client as Browser (~4.5 fps JPEG)
-    participant Video as Latest-Frame-Wins<br/>Video Worker
-    participant Filter as DynamicVisualBuffer<br/>+ MediaPipe FaceLandmarker
-    participant Orch as SessionOrchestrator<br/>(_latest_keyframe_id)
-    participant Cloud as DeepSeekV4Engine<br/>(deepseek-flash)
+    participant C as Browser<br/>playback worklet
+    participant O as SessionOrchestrator
+    participant B as BargeInController
+    participant G as GPU workers
+    participant E as Active engine
 
-    Client->>Video: Binary 0x02 [epoch][384x384 JPEG] (overwrites _pending_video slot)
-    Video->>Filter: asyncio.to_thread(_process_vision_sync)
-    Filter-->>Video: FaceStateEvent (3.36 ms P50) + KeyframeEvent (only if salient)
-    Video-->>Client: JSON {type: "face_state", bbox, irises, gaze, mouth_state}
+    Note over C,E: Agent is speaking epoch N.
+    C-->>O: playback_ack (epoch=N, played_ms)
+    C->>O: 0x01 frames with speech onset
+    O->>B: process_step(vad, face, pcm, played_ms)
 
-    opt Salient Keyframe Emitted (dHash>=8 OR SSIM<0.86 OR motion>=0.055, interval>=1200 ms)
-        Video->>Orch: _latest_keyframe_id = keyframe.frame_id
-        Video-->>Client: JSON {type: "keyframe", jpeg_b64, drop_rate_pct, token_savings_pct}
-    end
-
-    Note over Orch,Cloud: On User Turn Commit (turn_index = T)
-    Orch->>Orch: visual_changed = (T == 0) || (_latest_keyframe_id != _last_sent_keyframe_id)
-    Orch->>Cloud: InferenceRequest(keyframes_jpeg, metadata={visual_changed, turn_index: T})
-    alt vision_enabled && (visual_changed || T == 0 || is_explicit_visual_query())
-        Cloud->>Cloud: Downscale latest keyframe to <= 320x320 JPEG & attach image_url (1 image max)
-    else Static Scene Turn
-        Cloud->>Cloud: Send 0 image bytes + compact MediaPipe gaze/mouth/speaker context tags (~474 ms faster)
+    alt AEC grace, RMS floor, or face present with mouth closed
+        B-->>O: None
+        Note over B: suppressed_false_barge_in += 1
+    else Stage 1 confirmed after onset frames
+        B->>B: EpochCounter advances to N+1
+        B->>O: cancel callback(new_epoch, played_ms)
+        O->>E: cancel(N) + task.cancel()
+        O->>O: bus.purge_stale_epoch(N+1)
+        alt played_ms < 200 ms
+            O->>O: retract exchange + re-seed committed audio into ASR
+        else played_ms >= 200 ms
+            O->>O: truncate assistant text at played_ms
+        end
+        O-->>C: epoch_sync(N+1)
+        O-->>C: transcript(interrupted=true, text heard so far)
+        O-->>C: barge_in(stage=1, cutoff_latency_ms)
+        C->>C: drop old-epoch packets and ramp down in 2.5 ms
+        B->>G: Stage 2 speaker verification (to_thread, ~350 ms later)
+        G-->>B: same_speaker / different_speaker + score
+        O-->>C: barge_in(stage=2, speaker_status, speaker_score)
     end
 ```
 
----
+`played_ms` is the minimum of the sent/acknowledged playback position and wall-clock time since the first audio byte, because a speculative reply is sent in a burst and the sent position can run far ahead of what the user heard. The Stage 2 verification never delays the cutoff; it only updates the speaker badge and context.
 
-## 2. Wire Protocol Specifications
+## 5. Concurrency and epochs
 
-Both **Binary WebSocket (`/ws/stream`)** and **WebRTC `RTCDataChannel` (`av_control`, `ordered: true`)** share the identical binary and JSON wire framing handled by `SessionOrchestrator.handle_binary_packet()` and `SessionOrchestrator.handle_json_message()`.
+| Concern | Mechanism |
+| :--- | :--- |
+| Monotonic invalidation | `EpochCounter` in `core/events.py`; every binary packet carries an epoch, and the client drops audio whose epoch is not current |
+| Stale queue contents | `AsyncEventBus.purge_stale_epoch()` drains queued events for epochs older than the new one |
+| Stale generation | `InferenceEngine` keeps an epoch-scoped cancellation event and an abort callback; `cancel(epoch)` aborts the llama-server request and stops TTS |
+| Slow vision | Latest-frame-wins `_pending_video` slot and a dedicated worker task; a new frame overwrites an unprocessed one |
+| Slow perception | Partial ASR, final ASR, Smart Turn, speaker ID and vision run through `asyncio.to_thread`, never inline on the audio path |
+| CPU oversubscription | `backend/gpu.py` gives every ONNX session one host thread, one inter-op thread and disables intra-op spinning |
+| Send ordering | Transports serialize sends (WebSocket lock; WebRTC data channel is ordered) and tolerate disconnects without raising into the session |
+| Background task errors | Session tasks attach a done-callback that consumes exceptions; a failed speculative task cannot kill the connection |
 
-### 2.1 Binary Frame Layout (Little-Endian)
+The async generators and cancellation points are all epoch-aware: a task that wakes up after a barge-in sees `is_valid(epoch) == false` and exits without sending.
 
-| Message Constant | Byte 0 (`uint8`) | Direction | Header Struct | Header Size | Payload |
-| :--- | :---: | :---: | :--- | :---: | :--- |
-| `MSG_AUDIO_IN` | `0x01` | Client → Server | `<BI` (`type`, `epoch: uint32`) | **5 bytes** | `1,024` bytes (`512` samples @ 16 kHz mono Int16 PCM, 32 ms) |
-| `MSG_VIDEO_IN` | `0x02` | Client → Server | `<BI` (`type`, `epoch: uint32`) | **5 bytes** | `384×384` JPEG bytes (`q=0.68`, ~4.5 fps async pump) |
-| `MSG_AUDIO_OUT` | `0x11` | Server → Client | `<BIff` (`type`, `epoch: uint32`, `start_ms: float32`, `end_ms: float32`) | **13 bytes** | `960` bytes (`480` samples @ 24 kHz mono Int16 PCM, 20 ms chunks) |
+## 6. Wire protocol
 
-- **Zombie Packet Rejection:** On receipt of `0x11`, `frontend/app.js` reads `epoch = view.getUint32(1, true)`. If `epoch !== activeEpoch`, the frame is discarded immediately before reaching `playback-processor.js`.
+Both transports carry the same framing. The WebRTC `av_control` data channel and the WebSocket `/ws/stream` both route binary messages to `SessionOrchestrator.handle_binary_packet()` and text messages to `handle_json_message()`.
 
-### 2.2 JSON Control & Telemetry Schemas
+### 6.1 Binary packets (little-endian)
 
-#### Client → Server JSON Messages
-| `type` | Required / Optional Fields | Behavior |
+| Constant | Byte 0 | Direction | Header | Header size | Payload |
+| :--- | :---: | :--- | :--- | :---: | :--- |
+| `MSG_AUDIO_IN` | `0x01` | Client → server | `<BI`: type, epoch (`uint32`) | 5 bytes | 1,024 bytes = 512 samples × 16-bit mono PCM at 16 kHz (32 ms) |
+| `MSG_VIDEO_IN` | `0x02` | Client → server | `<BI`: type, epoch (`uint32`) | 5 bytes | JPEG bytes from the browser frame pump. On WebRTC, the video track also delivers decoded BGR frames directly to `handle_video_frame()`. |
+| `MSG_AUDIO_OUT` | `0x11` | Server → client | `<BIff`: type, epoch (`uint32`), `start_ms` (`float32`), `end_ms` (`float32`) | 13 bytes | 20 ms chunks of 24 kHz mono PCM16 (960 bytes) |
+
+`struct` format strings in use are exactly `<I` for the inbound epoch and `<BIff` for outbound audio. The client checks the epoch at byte offset 1 before passing a chunk to the playback worklet; packets from an older epoch are discarded.
+
+### 6.2 JSON messages
+
+Client → server:
+
+| `type` | Fields | Behavior |
 | :--- | :--- | :--- |
-| `start_interview` | — | Triggers `handle_start_interview()`: streams Alex's opening greeting through the active engine's TTS (interruptible `<150 ms`) and records it in `ConversationContextManager`. |
-| `barge_in` | `epoch: int`, `played_ms: float`, `new_epoch?: int` | Immediate client-initiated barge-in; cancels inference, bumps epoch, truncates assistant turn at `played_ms`. |
-| `playback_ack` | `epoch: int`, `played_ms: float` | Sent every ~80 ms by `playback-processor.js` so the server holds an accurate client playback cursor. |
-| `text_turn` | `text: str`, `epoch?: int` | Triggers an explicit multimodal turn (auto-cancels any active turn first). |
-| `set_engine` | `profile: "deepseek_v4" \| "simulation"` | Live-switches `SessionOrchestrator` engine (`cloud_api` also accepted as alias), warms it up, and returns `engine_switched`. |
-| `set_barge_in_sensitivity` | `mode: "strict" \| "balanced" \| "fast"` | Applies `BARGE_IN_SENSITIVITY_PRESETS[mode]` live and returns `barge_in_sensitivity` ACK. |
-| `set_speaker_safe` | `enabled: bool` | Enables/disables **Speaker-Safe Mode** (locks `strict` thresholds + suppresses acoustic-only triggers without visible mouth motion while Alex speaks). |
+| `start_interview` | — | Cancels any active turn and streams the opening greeting with the active engine's TTS |
+| `text_turn` | `text` | Starts a turn from typed text through the same inference and TTS path, without audio speculation |
+| `barge_in` | `epoch`, `played_ms`, optional `new_epoch` | Client-initiated cancellation and context reconciliation |
+| `playback_ack` | `epoch`, `played_ms` | Playback cursor used for exact truncation |
+| `set_barge_in_sensitivity` | `mode`: `strict`, `balanced`, `fast` | Applies an onset/threshold preset live |
+| `set_speaker_safe` | `enabled` | Forces the strict preset and suppresses acoustic-only triggers when no face is visible |
 
-#### Server → Client JSON Messages
-| `type` | Key Fields | Purpose |
+Server → client:
+
+| `type` | Key fields | Purpose |
 | :--- | :--- | :--- |
-| `epoch_sync` | `epoch: int` | Synchronizes active monotonic epoch across client and `playback-processor.js`. |
-| `agent_state` | `state: "IDLE" \| "USER_SPEAKING" \| "AGENT_SPEAKING" \| "BARGE_IN"` | Drives UI status pill and 2D Avatar state aura ring. |
-| `vad` | `is_speech: bool`, `probability: float`, `state: str` | Real-time VAD waveform and speech state HUD (throttled every 3rd silent frame). |
-| `user_transcript` | `text: str`, `is_final: bool`, `epoch: int` | Live incremental Zipformer partials (`is_final: false`) and Parakeet TDT 0.6B v3 punctuated final (`is_final: true`). |
-| `transcript` | `role: "user" \| "assistant"`, `epoch: int`, `text: str`, `is_delta: bool`, `interrupted: bool` | Streaming assistant deltas, opening greeting, user turns, and `[interrupted by user]` replacements. |
-| `face_state` | `face_present`, `gaze_direction`, `yaw`, `pitch`, `roll`, `mouth_state`, `jaw_open`, `mar`, `lip_motion_energy`, `context_tag`, `bbox`, `left_eye`, `right_eye`, `left_iris`, `right_iris`, `nose_tip`, `mouth_box`, `mouth_points`, `landmarks_subset` | Drives 60 FPS Sci-Fi HUD Face Tracker and 2D Avatar eye-gaze tracking. |
-| `speaker_id` | `status`, `score`, `enrolled` | Updates `ERes2NetV2` speaker continuity badge (`enrolling`, `same_speaker`, `uncertain`, `different_speaker`). |
-| `keyframe` | `frame_id`, `jpeg_b64`, `dhash_distance`, `ssim_score`, `drop_rate_pct`, `token_savings_pct`, `frames_kept`, `frames_received` | Updates Visual Keyframe Buffer strip and compression KPIs. |
-| `barge_in` | `stage: 1 \| 2`, `epoch`, `previous_epoch`, `played_ms?`, `reason`, `cutoff_latency_ms?`, `suppressed_false_barge_in?`, `speaker_status?`, `speaker_score?` | Triggers client `AudioWorklet` flush (`stage: 1`) and updates barge-in / bystander verification metrics (`stage: 2`). |
-| `telemetry` | `vad_ms?`, `eou_ms?`, `asr_ms?`, `vlm_ttft_ms?`, `tts_ttfa_ms?`, `ttfab_ms?`, `total_from_silence_ms?`, `summary` | Updates live latency waterfall bars and rolling P50/P95 KPIs. |
-| `stream_end` | `epoch: int` | Signals `playback-processor.js` to drain remaining pre-buffered samples cleanly. |
-| `engine_switched` | `profile: str`, `health: object` | Confirms live engine switch and new backend readiness. |
-| `barge_in_sensitivity` | `mode`, `onset_frames_required`, `barge_in_vad_threshold`, `barge_in_rms_threshold` | Confirms applied barge-in preset. |
+| `epoch_sync` | `epoch` | Active epoch for the client and playback worklet |
+| `agent_state` | `state`: `IDLE`, `AGENT_SPEAKING` | Status indicator and avatar state |
+| `vad` | `is_speech`, `probability`, `state` | VAD meter and indicator |
+| `user_transcript` | `text`, `is_final`, `epoch` | Live Parakeet partials; `is_final` is false for partials |
+| `transcript` | `role`, `epoch`, `text`, `is_delta`, `interrupted` | User turns, assistant deltas, and the truncated text after a barge-in |
+| `speaker_id` | `status`, `score`, `enrolled` | Speaker-continuity badge |
+| `face_state` | `face_present`, `gaze_direction`, `yaw`, `pitch`, `roll`, `mouth_state`, `jaw_open`, `mar`, `lip_motion_energy`, `context_tag`, `bbox`, eye/iris/nose/mouth geometry | Face overlay, gaze tracking and mouth cues |
+| `keyframe` | `frame_id`, `jpeg_b64`, `dhash_distance`, `ssim_score`, `drop_rate_pct`, `token_savings_pct`, `frames_kept`, `frames_received` | Keyframe strip and filter KPIs |
+| `barge_in` | Stage 1: `stage`, `epoch`, `previous_epoch`, `played_ms`, `reason`, `cutoff_latency_ms`, `suppressed_false_barge_in`. Stage 2 adds `speaker_status`, `speaker_score` | Cutoff and verification |
+| `telemetry` | `vad_ms`, `eou_ms`, `asr_ms`, `vlm_ttft_ms`, `llm_first_token_ms`, `tts_ttfa_ms`, `launch_to_audio_ms`, `ttfab_ms`, `speculative`, `image_attached`, optional `spec_start_ms`/`spec_asr_ms`, `summary` | Per-turn waterfall plus rolling summary |
+| `stream_end` | `epoch` | No more audio for this epoch |
+| `barge_in_sensitivity` | `mode`, `onset_frames_required`, `barge_in_vad_threshold`, `barge_in_rms_threshold`, `speaker_safe` | Confirms the applied preset |
+| `speaker_safe` | `enabled`, `barge_in` | Confirms speaker-safe state |
 
----
+`telemetry.summary` is the `StageProfiler` snapshot: `metrics.<name>` contains `count`, `mean`, `min`, `max`, `p50`, `p90`, `p95`, `p99`; `counters` holds event counts; `recent_waterfalls` holds the last ten per-turn entries. `ttfab_ms` is recorded in `ttfab_text_ms` or `ttfab_image_ms` as well, so the HUD can show the two series separately.
 
-## 3. REST, WebRTC & WebSocket API Reference (`backend/main.py`)
+## 7. HTTP and WebSocket API
 
-| Method & Path | Request Body / Query | Response | Notes |
-| :--- | :--- | :--- | :--- |
-| **`GET /api/health`** | — | `{status, active_profile, available_profiles, models_dir, engine, cloud_api, active_sessions}` | `cloud_api` returns masked `api_key_set: bool`, `base_url`, `model`, `reasoning_effort`, `vision_enabled`, `tts_backend`, `tts_voice` (never raw key). |
-| **`POST /api/config/engine`** | `{"profile": "deepseek_v4" \| "simulation"}` | `{"status": "ok", "active_profile", "engine": <health>}` | Returns HTTP `400` on unknown profile name. |
-| **`POST /api/config/cloud`** | `{"api_key?": str, "base_url?": str, "model?": str, "reasoning_effort?": "none"\|"minimal"\|"low"\|"high", "vision_enabled?": bool, "tts_backend?": "kokoro"\|"piper", "tts_voice?": str, "activate": true}` | `{"status": "ok", "active_profile", "cloud_api": <masked>}` | Updates server memory + immediately reconfigures or hot-switches all live active sessions onto `deepseek_v4`; HTTP `400` on invalid `reasoning_effort`. |
-| **`POST /webrtc/offer`** | `{"sdp": str, "type": "offer", "profile?": str}` | `{"sdp": str, "type": "answer"}` | Establishes `aiortc` `RTCPeerConnection` (defaulting to `config.active_profile`) with live audio/video tracks + `av_control` `RTCDataChannel`. |
-| **`WS /ws/stream`** | `?profile=<profile_name>` (optional, defaults to `deepseek_v4`) | Bidirectional Binary + JSON stream | Full-duplex WebSocket transport with serialized `asyncio.Lock` sends and automatic session cleanup. |
-| **`GET /`** | — | Static HTML5/JS/CSS + Worklets + Avatar assets | Serves `frontend/` directly with zero build step. |
+| Method and path | Request | Response |
+| :--- | :--- | :--- |
+| `GET /api/health` | — | `{status, llm: {model, base_url, reachable}, active_sessions, prewarm}`; `prewarm.done` gates new sessions server-side |
+| `POST /webrtc/offer` | `{sdp, type}` | `{sdp, type}`; `aiortc` peer connection with audio/video tracks and an ordered control data channel |
+| `WS /ws/stream` | Binary packets and JSON text frames | Same messages as the data channel; sends are serialized and disconnects are tolerated |
+| `GET /` | — | Static `frontend/` (HTML, CSS, JS, worklets, avatar assets); no build step |
 
----
+## 8. Configuration reference
 
-## 4. Repository Module Map
+`config/default.yaml` is the source of truth. `VOICE_AGENT_CONFIG` points at an overlay that is deep-merged over it; the Compose overlay `config/docker.yaml` sets only the LLM base URL and `llm.autostart`.
 
-```text
-D:\projects\Wipro\
-├── README.md                              # Evaluator front page, rubric coverage, quickstart
-├── REPORT.md                              # Full engineering report & benchmark analysis
-├── Plan.md                                # Initial problem breakdown & rubric lock
-├── run_agent.bat                          # 1-process ~2s Windows launcher (uvicorn + auto-open browser)
-├── Dockerfile & docker-compose.yml        # Reproducible container setup (mounts ./models -> /app/models)
-├── .env.example                           # DeepSeek V4.1 env template (secrets stay in gitignored .env)
-├── config/
-│   └── default.yaml                       # Central configuration for perception, barge-in, 4-stage Alex prompt & 2 profiles
-├── backend/
-│   ├── main.py                            # FastAPI server, REST hot-switch APIs, WebRTC (/webrtc/offer), WS (/ws/stream)
-│   ├── config.py                          # Pydantic/dataclass loader + ensure_local_model_env() cache pinning
-│   ├── core/
-│   │   ├── events.py                      # Typed dataclasses + thread-safe EpochCounter
-│   │   ├── bus.py                         # Bounded AsyncEventBus + purge_stale_epoch()
-│   │   ├── session.py                     # SessionOrchestrator (256 ms pre-roll, off-loop workers, greeting, visual gating)
-│   │   ├── context.py                     # ConversationContextManager + ChunkAlignmentLedger (played_ms truncation)
-│   │   └── telemetry.py                   # StageProfiler (perf_counter_ns + P50/P95/P99 aggregation)
-│   ├── audio/
-│   │   ├── vad.py                         # Silero VAD v6 ONNX + TEN VAD / energy fallback
-│   │   ├── asr.py                         # Hybrid NVIDIA Parakeet TDT 0.6B v3 (final) + Zipformer 2023-06-26 (partials)
-│   │   ├── speaker_id.py                  # 3D-Speaker ERes2NetV2 (1.0 s enroll + 1.2 s rolling window)
-│   │   └── turn_detector.py               # Pipecat Smart Turn v3 ONNX + mouth_closed AV-EOU fusion
-│   ├── vision/
-│   │   ├── frame_filter.py                # DynamicVisualBuffer (384x384, dHash/SSIM/motion, optional MobileCLIP2)
-│   │   └── face_features.py               # Thread-affine MediaPipe FaceLandmarker (478 pts, 52 blendshapes, pose)
-│   ├── barge_in/
-│   │   └── controller.py                  # Two-stage Tri-Modal BargeInController + Strict/Balanced/Fast + Speaker-Safe
-│   └── inference/
-│       ├── __init__.py                    # create_engine() factory (deepseek_v4 / cloud_api alias / simulation)
-│       ├── base.py                        # InferenceEngine ABC, ClauseSplitter, StreamingThinkFilter, CUDA Kokoro & Piper TTS
-│       ├── cloud_api.py                   # DeepSeekV4Engine (CloudAPIEngine alias): Vision gating, TLS prewarm, Kokoro/Piper
-│       └── simulation.py                  # Deterministic offline replay engine + Piper / CUDA Kokoro TTS
-├── frontend/
-│   ├── index.html & styles.css            # Control room HUD, DeepSeek V4.1 drawer, Start Interview, Mic Meter, Speaker-Safe
-│   ├── app.js                             # WebRTC/WS client, binary framer, 60 FPS Sci-Fi HUD Face Tracker, AgentRecorderBridge
-│   ├── avatar.js                          # 60 FPS 6-state feathered-mask Male Technical Interviewer 2D Avatar (Alex)
-│   ├── recorder.js                        # Built-in Studio Composite (1280x720@30fps) & Full Tab WebM Recorder
-│   ├── assets/avatar/*.jpg                # 6 pixel-aligned 512x512 Nano Banana portraits
-│   └── worklets/
-│       ├── capture-processor.js           # 16 kHz / 32 ms unity-gain anti-aliased capture AudioWorklet
-│       └── playback-processor.js          # 24->48 kHz fractional resampler, 24 ms prebuf, 2.5 ms flush, played_ms
-├── benchmarks/
-│   ├── fixtures.py                        # Synthetic audio/video fixture generators
-│   ├── run_benchmarks.py                  # Automated multi-run Phase 1-4 + CUDA Kokoro + DeepSeek V4.1 benchmark harness
-│   └── results/                           # benchmark_summary.json & benchmark_report.md
-├── scripts/
-│   ├── check_gpu.py                       # GPU, ONNX Runtime CUDA provider & local model inventory diagnostic
-│   ├── download_models.py                 # Self-contained edge model downloader & verifier (10/10 artifacts)
-│   └── test_live_video_e2e.py             # Live real-YouTube-video E2E verification (single uvicorn + Zero-Error Gate)
-├── docs/
-│   ├── ARCHITECTURE.md                    # This technical blueprint
-│   └── DEMO_GUIDE.md                      # 3-minute submission demo video recording playbook
-└── tests/                                 # 34 pytest unit & integration tests (perception, inference, WS/WebRTC/REST)
-```
-
----
-
-## 5. `config/default.yaml` Tuning Guide
-
-| Section & Key | Default | Effect & When to Tune |
+| Key | Default | Notes |
 | :--- | :---: | :--- |
-| `active_profile` | `"deepseek_v4"` | Default live profile (`simulation` for zero-network offline CI/demo). |
-| `vad.threshold` / `neg_threshold` / `min_silence_ms` | `0.42` / `0.28` / `220` | Tuned to catch softer voices cleanly while avoiding mid-word dropouts. Raise `threshold` (`0.50`) in very noisy rooms. |
-| `speaker_id.same_speaker_threshold` / `different_speaker_threshold` | `0.55` / `0.45` | Cosine similarity thresholds for `ERes2NetV2` (`0.8555` same vs `0.2391` diff measured). |
-| `turn_detector.silence_ms_mouth_closed` / `silence_ms_mouth_open` / `silence_ms_default` | `240` / `550` / `320` | Natural conversational turn pacing: holds mid-thought pauses while mouth is visibly open (`550 ms`) and commits smoothly when mouth closes (`240 ms`, deterministic upper bound `max(1.5x, 320 ms)`). |
-| `vision.dhash_threshold` / `ssim_threshold` / `motion_threshold` / `min_keyframe_interval_ms` | `8` / `0.86` / `0.055` / `1200` | Tuned for active talking heads (`52–97%` frame drop, `88–99%` visual token savings). Lower thresholds (`6` / `0.90` / `0.035` / `500`) to capture smaller visual shifts faster. |
-| `barge_in.onset_frames_required` / `require_mouth_when_face_present` | `4` / `true` | Runtime live presets (`Strict: 5`, `Balanced: 4`, `Fast: 2`) plus **Speaker-Safe Mode** override acoustic thresholds via UI without restarting. |
-| `profiles.deepseek_v4.model` / `reasoning_effort` / `vision_enabled` | `deepseek-flash` / `none` / `true` | Keep `reasoning_effort: "none"` for fastest multimodal turns (`715–862 ms` steady); switch to `low` for deeper system-design reasoning. |
-| `profiles.deepseek_v4.tts_backend` / `tts_voice` | `kokoro` / `am_michael` | Uses RTX 5060 Ti `CUDAExecutionProvider` (`146.9 ms` P50 streaming TTFA); switch to `piper` (`en_US-ryan-medium`) on CPU-only laptops (`121.4 ms` P50). |
+| `llm.base_url` / `llm.autostart` | `http://127.0.0.1:8081/v1` / `true` | Backend starts `models/bin/llama-server.exe` and waits on `/health` |
+| `llm.ctx_size` / `parallel` / `n_gpu_layers` | `16384` / `2` / `99` | Two slots keep a cancelled request from blocking the next turn |
+| `llm.image_max_dim` | `224` | Longest edge of the single keyframe sent per visual turn |
+| `tts.voice` / `chunk_duration_ms` | `am_michael` / `20` | 24 kHz output, 20 ms binary chunks |
+| `vad.threshold` / `neg_threshold` / `min_silence_ms` | `0.42` / `0.28` / `220` | Acoustic VAD tuning |
+| `turn_detector.fast_commit_threshold` / `fast_commit_silence_ms` | `0.80` / `224` | Early commit rule used when speculation is already running |
+| `turn_detector.silence_ms_mouth_closed` / `mouth_open` / `default` | `240` / `550` / `320` | Backstops when Smart Turn stays below the fast threshold |
+| `speculation.start_silence_ms` | `64` | Start ASR + LLM + TTS during the pause; hold audio |
+| `vision.dhash_threshold` / `ssim_threshold` / `motion_threshold` | `8` / `0.86` / `0.055` | Keyframe salience |
+| `vision.max_keyframes` | `3` | Keyframe ring-buffer bound |
+| `vision.scene_change_similarity` / `vision.image_refresh_s` | `0.85` / `30.0` | Re-attach an image when its MobileCLIP cosine to the last image sent falls below 0.85, or the sent image is older than 30 s |
+| `barge_in.onset_frames_required` / `stage2_verify_delay_ms` | `4` / `350` | Balanced preset timing; presets override the onset count |
+| `context.reply_openers` | 14 phrases | Pre-synthesized at startup; the previous opener is excluded by the grammar |
+| `context.max_turns` / `max_context_chars` | `48` / `16000` | Trimmed in blocks to half to preserve prompt-prefix reuse |

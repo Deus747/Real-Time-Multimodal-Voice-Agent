@@ -1,17 +1,14 @@
 /**
- * Built-In Demo Video + Audio Recorder (Studio Composite 1280x720 + Full Tab Mode).
- * Mixes both User Microphone Audio and Agent Spoken Playback Audio via Web Audio
- * MediaStreamAudioDestinationNode, and works gracefully even during Test Avatar
- * before mic/camera connect.
+ * Optional demo recorder: captures the console as a 1280x720 composite video
+ * plus mixed microphone / agent playback audio, and downloads a WebM.
  */
 (() => {
   "use strict";
 
   const btnRecord = document.getElementById("btn-record");
-  const recModeSelect = document.getElementById("rec-mode-select");
   const recBadge = document.getElementById("rec-badge");
   const recToast = document.getElementById("rec-toast");
-  if (!btnRecord || !recModeSelect || !recBadge) return;
+  if (!btnRecord || !recBadge) return;
 
   const COMP_W = 1280;
   const COMP_H = 720;
@@ -26,7 +23,6 @@
   let compositeCanvas = null;
   let compositeCtx = null;
   let compositeStream = null;
-  let displayStream = null;
   let mixCtx = null;
   let mixDest = null;
   let connectedMicRef = null;
@@ -44,7 +40,7 @@
     if (!recToast) return;
     recToast.textContent = text;
     recToast.classList.remove("hidden");
-    if (toastTimer) clearTimeout(toastTimer);
+    clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       recToast.classList.add("hidden");
       toastTimer = null;
@@ -60,7 +56,7 @@
     if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") {
       return "";
     }
-    return candidates.find((c) => MediaRecorder.isTypeSupported(c)) || "";
+    return candidates.find((type) => MediaRecorder.isTypeSupported(type)) || "";
   }
 
   function getBridgeSnapshot() {
@@ -68,13 +64,7 @@
       return window.AgentRecorderBridge.getSnapshot();
     }
     return {
-      connected: false,
-      engine: (document.getElementById("engine-select") || {}).value || "simulation",
-      bargeInMode: (document.getElementById("barge-in-select") || {}).value || "balanced",
-      activeEpoch: 0,
       agentState: "IDLE",
-      agentRms: 0,
-      faceState: null,
       micStream: null,
       playbackMixStream: null,
     };
@@ -84,7 +74,7 @@
     if (!mixCtx) {
       mixCtx = new AudioContext();
       mixDest = mixCtx.createMediaStreamDestination();
-      // Keep audio track alive cleanly even during Test Avatar before mic/playback connects
+      // Keep a silent track alive so recording works before mic/playback exist.
       const osc = mixCtx.createOscillator();
       const silentGain = mixCtx.createGain();
       silentGain.gain.value = 0;
@@ -92,9 +82,7 @@
       silentGain.connect(mixDest);
       osc.start();
     }
-    if (mixCtx.state === "suspended") {
-      mixCtx.resume().catch(() => {});
-    }
+    if (mixCtx.state === "suspended") mixCtx.resume().catch(() => {});
     syncMixedAudioSources();
     return mixDest.stream;
   }
@@ -107,8 +95,7 @@
       const audioTracks = snap.micStream.getAudioTracks();
       if (audioTracks.length > 0) {
         try {
-          const micAudioOnly = new MediaStream(audioTracks);
-          const micNode = mixCtx.createMediaStreamSource(micAudioOnly);
+          const micNode = mixCtx.createMediaStreamSource(new MediaStream(audioTracks));
           micNode.connect(mixDest);
           connectedMicRef = snap.micStream;
         } catch (_) {}
@@ -118,11 +105,10 @@
     }
 
     if (snap.playbackMixStream && snap.playbackMixStream !== connectedPlaybackRef) {
-      const pbTracks = snap.playbackMixStream.getAudioTracks();
-      if (pbTracks.length > 0) {
+      if (snap.playbackMixStream.getAudioTracks().length > 0) {
         try {
-          const pbNode = mixCtx.createMediaStreamSource(snap.playbackMixStream);
-          pbNode.connect(mixDest);
+          const playbackNode = mixCtx.createMediaStreamSource(snap.playbackMixStream);
+          playbackNode.connect(mixDest);
           connectedPlaybackRef = snap.playbackMixStream;
         } catch (_) {}
       }
@@ -133,15 +119,13 @@
 
   function readLatestSubtitle() {
     const logEl = document.getElementById("transcript-log");
-    if (!logEl || !logEl.lastElementChild) {
-      return "Ready — click Connect or Test Avatar to demonstrate multimodal voice & vision.";
-    }
+    if (!logEl || !logEl.lastElementChild) return "Connect to start a live session.";
     const items = logEl.children;
     const recent = [];
     const start = Math.max(0, items.length - 2);
     for (let i = start; i < items.length; i++) {
-      const txt = (items[i].textContent || "").replace(/\s+/g, " ").trim();
-      if (txt) recent.push(txt);
+      const text = (items[i].textContent || "").replace(/\s+/g, " ").trim();
+      if (text) recent.push(text);
     }
     const joined = recent.join("   |   ");
     return joined.length > 138 ? `${joined.slice(0, 135)}...` : joined;
@@ -157,6 +141,40 @@
     ctx.closePath();
   }
 
+  function drawBrandMark(ctx, x, y) {
+    ctx.fillStyle = "#111114";
+    ctx.strokeStyle = "#26262c";
+    ctx.lineWidth = 1;
+    drawRoundedRect(ctx, x, y, 30, 30, 8);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#7aa2ff";
+    const bars = [
+      [9, 12, 2, 6],
+      [14, 9, 2, 12],
+      [19, 11, 2, 8],
+    ];
+    bars.forEach(([bx, by, bw, bh]) => {
+      drawRoundedRect(ctx, x + bx, y + by, bw, bh, 1);
+      ctx.fill();
+    });
+  }
+
+  function drawHeaderPill(ctx, rightX, label, color) {
+    ctx.font = "500 11px Consolas, monospace";
+    const width = ctx.measureText(label).width + 20;
+    const x = rightX - width;
+    ctx.fillStyle = "rgba(255,255,255,0.035)";
+    ctx.strokeStyle = "#26262c";
+    ctx.lineWidth = 1;
+    drawRoundedRect(ctx, x, 17, width, 26, 13);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.fillText(label, x + 10, 34);
+    return x - 8;
+  }
+
   function renderCompositeFrame() {
     if (!recording || !compositeCtx) return;
     syncMixedAudioSources();
@@ -167,65 +185,49 @@
     const faceOverlay = document.getElementById("face-overlay");
     const avatarCanvas = document.getElementById("avatar-canvas");
 
-    // 1) Background
-    const bgGrad = ctx.createLinearGradient(0, 0, COMP_W, COMP_H);
-    bgGrad.addColorStop(0, "#080c14");
-    bgGrad.addColorStop(1, "#0f172a");
-    ctx.fillStyle = bgGrad;
+    ctx.fillStyle = "#070708";
     ctx.fillRect(0, 0, COMP_W, COMP_H);
 
-    // 2) Header strip (y=0..64)
-    ctx.fillStyle = "rgba(15, 22, 36, 0.94)";
+    // Header
+    ctx.fillStyle = "#0c0c0e";
     ctx.fillRect(0, 0, COMP_W, 60);
-    ctx.strokeStyle = "#1e2d48";
+    ctx.strokeStyle = "#1b1b20";
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(0, 60);
-    ctx.lineTo(COMP_W, 60);
+    ctx.moveTo(0, 60.5);
+    ctx.lineTo(COMP_W, 60.5);
     ctx.stroke();
 
-    ctx.fillStyle = "#e6eefc";
-    ctx.font = "700 20px Inter, Segoe UI, sans-serif";
-    ctx.fillText("AURA-RT // AI Technical Interviewer", 24, 37);
+    drawBrandMark(ctx, 24, 15);
+    ctx.fillStyle = "#f0f0f3";
+    ctx.font = "600 15px Inter, Segoe UI, system-ui, sans-serif";
+    ctx.fillText("Multimodal Voice Agent", 66, 30);
+    ctx.fillStyle = "#83838d";
+    ctx.font = "11px Inter, Segoe UI, system-ui, sans-serif";
+    ctx.fillText("LFM3-VL · Parakeet · Kokoro — on-device GPU", 66, 45);
 
-    const ttfabText = (document.getElementById("val-ttfab") || {}).textContent || "-- ms";
-    const engineLabel = String(snap.engine || "simulation").toUpperCase();
-    const agentState = String(snap.agentState || "IDLE");
-    const elapsedStr = formatDuration(performance.now() - recordStartMs);
+    const ttfabText = (document.getElementById("val-ttfab") || {}).textContent || "—";
+    const agentState = String(snap.agentState || "IDLE").replace(/_/g, " ");
+    const elapsed = formatDuration(performance.now() - recordStartMs);
 
-    ctx.font = "600 13px Consolas, monospace";
-    const pills = [
-      { text: `ENGINE: ${engineLabel}`, fg: "#38bdf8", bg: "rgba(56,189,248,0.14)" },
-      { text: `TTFAB: ${ttfabText}`, fg: "#4ade80", bg: "rgba(34,197,94,0.14)" },
-      { text: `STATE: ${agentState}`, fg: "#e6eefc", bg: "rgba(129,140,248,0.18)" },
-      { text: `● REC ${elapsedStr}`, fg: "#f87171", bg: "rgba(239,68,68,0.20)" },
-    ];
     let px = COMP_W - 24;
-    for (let i = pills.length - 1; i >= 0; i--) {
-      const p = pills[i];
-      const tw = ctx.measureText(p.text).width + 20;
-      px -= tw;
-      ctx.fillStyle = p.bg;
-      drawRoundedRect(ctx, px, 16, tw, 28, 14);
-      ctx.fill();
-      ctx.fillStyle = p.fg;
-      ctx.fillText(p.text, px + 10, 35);
-      px -= 10;
-    }
+    px = drawHeaderPill(ctx, px, `REC ${elapsed}`, "#f87171");
+    px = drawHeaderPill(ctx, px, `STATE ${agentState}`, "#b7b7c0");
+    drawHeaderPill(ctx, px, `TTFAB ${ttfabText}`, "#7aa2ff");
 
-    // 3) Left panel: Webcam (mirrored) + Face Tracker overlay
+    // Camera panel
     const lx = 24;
     const ly = 78;
     const lw = 604;
     const lh = 492;
     ctx.save();
-    drawRoundedRect(ctx, lx, ly, lw, lh, 14);
+    drawRoundedRect(ctx, lx, ly, lw, lh, 12);
     ctx.clip();
-    ctx.fillStyle = "#05080e";
+    ctx.fillStyle = "#000";
     ctx.fillRect(lx, ly, lw, lh);
 
     if (webcamVideo && webcamVideo.readyState >= 2 && webcamVideo.videoWidth > 0) {
-      // Preserve aspect-ratio cover & mirror horizontally like CSS scaleX(-1)
+      // Mirror to match the on-screen preview, preserving aspect-ratio cover.
       const scale = Math.max(lw / webcamVideo.videoWidth, lh / webcamVideo.videoHeight);
       const dw = webcamVideo.videoWidth * scale;
       const dh = webcamVideo.videoHeight * scale;
@@ -237,12 +239,14 @@
       ctx.drawImage(webcamVideo, lx + lw - (dx + dw), dy, dw, dh);
       ctx.restore();
     } else {
-      ctx.fillStyle = "#151f33";
-      ctx.font = "600 16px Consolas, monospace";
-      ctx.fillText("USER CAMERA STANDBY", lx + lw / 2 - 96, ly + lh / 2 - 6);
-      ctx.fillStyle = "#8b9bb8";
-      ctx.font = "13px Inter, Segoe UI, sans-serif";
-      ctx.fillText("Connect mic/camera or record Test Avatar directly", lx + lw / 2 - 148, ly + lh / 2 + 20);
+      ctx.fillStyle = "#5c5c66";
+      ctx.font = "600 13px Consolas, monospace";
+      ctx.textAlign = "center";
+      ctx.fillText("CAMERA IDLE", lx + lw / 2, ly + lh / 2 - 6);
+      ctx.fillStyle = "#45454e";
+      ctx.font = "12px Inter, Segoe UI, system-ui, sans-serif";
+      ctx.fillText("Connect to enable vision", lx + lw / 2, ly + lh / 2 + 16);
+      ctx.textAlign = "left";
     }
 
     if (faceOverlay && faceOverlay.width > 0 && faceOverlay.height > 0) {
@@ -250,94 +254,80 @@
     }
     ctx.restore();
 
-    ctx.strokeStyle = "#1e2d48";
-    ctx.lineWidth = 1.5;
-    drawRoundedRect(ctx, lx, ly, lw, lh, 14);
+    ctx.strokeStyle = "#26262c";
+    ctx.lineWidth = 1;
+    drawRoundedRect(ctx, lx, ly, lw, lh, 12);
     ctx.stroke();
 
-    // 4) Right panel: 2D Interactive Avatar
+    // Avatar panel
     const rx = 652;
     const ry = 78;
     const rw = 604;
     const rh = 492;
     ctx.save();
-    drawRoundedRect(ctx, rx, ry, rw, rh, 14);
+    drawRoundedRect(ctx, rx, ry, rw, rh, 12);
     ctx.clip();
-    const avBg = ctx.createRadialGradient(rx + rw / 2, ry + rh / 2, 20, rx + rw / 2, ry + rh / 2, rw * 0.6);
-    avBg.addColorStop(0, "#132038");
-    avBg.addColorStop(1, "#070b12");
-    ctx.fillStyle = avBg;
+    ctx.fillStyle = "#08080a";
     ctx.fillRect(rx, ry, rw, rh);
-
     if (avatarCanvas && avatarCanvas.width > 0 && avatarCanvas.height > 0) {
       const size = Math.min(rw - 44, rh - 44);
-      const ax = rx + (rw - size) * 0.5;
-      const ay = ry + (rh - size) * 0.5;
-      ctx.drawImage(avatarCanvas, ax, ay, size, size);
+      ctx.drawImage(avatarCanvas, rx + (rw - size) * 0.5, ry + (rh - size) * 0.5, size, size);
     }
     ctx.restore();
 
-    ctx.strokeStyle = "#1e2d48";
-    ctx.lineWidth = 1.5;
-    drawRoundedRect(ctx, rx, ry, rw, rh, 14);
+    ctx.strokeStyle = "#26262c";
+    drawRoundedRect(ctx, rx, ry, rw, rh, 12);
     ctx.stroke();
 
-    // 5) Footer HUD strip + Live Rolling Subtitle (y=586..704)
+    // Footer
     const fx = 24;
     const fy = 586;
     const fw = COMP_W - 48;
-    const fh = 116;
-    ctx.fillStyle = "rgba(15, 22, 36, 0.94)";
-    drawRoundedRect(ctx, fx, fy, fw, fh, 12);
+    const fh = 110;
+    ctx.fillStyle = "#0c0c0e";
+    ctx.strokeStyle = "#1b1b20";
+    drawRoundedRect(ctx, fx, fy, fw, fh, 10);
     ctx.fill();
-    ctx.strokeStyle = "#1e2d48";
     ctx.stroke();
 
     const vadText = ((document.getElementById("vad-state-pill") || {}).textContent || "IDLE").trim();
-    const gazeText = ((document.getElementById("gaze-badge") || {}).textContent || "Gaze: --").trim();
-    const mouthText = ((document.getElementById("mouth-badge") || {}).textContent || "Mouth: --").trim();
-    const spkText = ((document.getElementById("speaker-badge") || {}).textContent || "Speaker: --").trim();
-    const supText = ((document.getElementById("kpi-suppressed") || {}).textContent || "0").trim();
-    const cutText = ((document.getElementById("kpi-last-cutoff") || {}).textContent || "-- ms").trim();
+    const gazeText = ((document.getElementById("gaze-badge") || {}).textContent || "Gaze: —").trim();
+    const mouthText = ((document.getElementById("mouth-badge") || {}).textContent || "Mouth: —").trim();
+    const speakerText = ((document.getElementById("speaker-badge") || {}).textContent || "Speaker: —").trim();
+    const suppressedText = ((document.getElementById("kpi-suppressed") || {}).textContent || "0").trim();
+    const cutoffText = ((document.getElementById("kpi-last-cutoff") || {}).textContent || "—").trim();
 
-    ctx.fillStyle = "#38bdf8";
-    ctx.font = "600 13px Consolas, monospace";
+    ctx.fillStyle = "#83838d";
+    ctx.font = "500 11px Consolas, monospace";
     ctx.fillText(
-      `VAD: ${vadText}  |  ${gazeText}  |  ${mouthText}  |  ${spkText}  |  Barge-In Cutoff: ${cutText} (Suppressed: ${supText})`,
+      `VAD ${vadText}   ·   ${gazeText}   ·   ${mouthText}   ·   ${speakerText}   ·   CUTOFF ${cutoffText}   ·   SUPPRESSED ${suppressedText}`,
       fx + 16,
-      fy + 28
+      fy + 26
     );
 
-    ctx.strokeStyle = "#1e2d48";
+    ctx.strokeStyle = "#1b1b20";
     ctx.beginPath();
-    ctx.moveTo(fx + 16, fy + 42);
-    ctx.lineTo(fx + fw - 16, fy + 42);
+    ctx.moveTo(fx + 16, fy + 38.5);
+    ctx.lineTo(fx + fw - 16, fy + 38.5);
     ctx.stroke();
 
-    ctx.fillStyle = "#e6eefc";
-    ctx.font = "600 17px Inter, Segoe UI, sans-serif";
-    ctx.fillText(readLatestSubtitle(), fx + 16, fy + 76);
+    ctx.fillStyle = "#f0f0f3";
+    ctx.font = "500 15px Inter, Segoe UI, system-ui, sans-serif";
+    ctx.fillText(readLatestSubtitle(), fx + 16, fy + 70);
 
-    ctx.fillStyle = "#8b9bb8";
-    ctx.font = "12px Consolas, monospace";
-    ctx.fillText(
-      `Epoch: ${snap.activeEpoch}  |  Barge-In Mode: ${String(snap.bargeInMode || "balanced").toUpperCase()}  |  Agent RMS: ${Number(snap.agentRms || 0).toFixed(2)}`,
-      fx + 16,
-      fy + 101
-    );
+    ctx.fillStyle = "#5c5c66";
+    ctx.font = "10px Consolas, monospace";
+    ctx.fillText("TARGET TTFAB < 500 ms   ·   LOCAL GPU PIPELINE", fx + 16, fy + 94);
 
     compositeRafId = requestAnimationFrame(renderCompositeFrame);
   }
 
   function updateRecordingUI(isRecording) {
     recording = isRecording;
-    btnRecord.textContent = isRecording ? "Stop Recording" : "Record Demo";
-    btnRecord.classList.toggle("btn-rec-active", isRecording);
-    recModeSelect.disabled = isRecording;
+    btnRecord.textContent = isRecording ? "Stop" : "Record";
+    btnRecord.classList.toggle("is-active", isRecording);
     recBadge.classList.toggle("hidden", !isRecording);
-    if (!isRecording) {
-      recBadge.textContent = "● REC 00:00";
-    }
+    if (!isRecording) recBadge.textContent = "REC 00:00";
   }
 
   function cleanupResources() {
@@ -350,12 +340,8 @@
       compositeRafId = null;
     }
     if (compositeStream) {
-      compositeStream.getTracks().forEach((t) => t.stop());
+      compositeStream.getTracks().forEach((track) => track.stop());
       compositeStream = null;
-    }
-    if (displayStream) {
-      displayStream.getTracks().forEach((t) => t.stop());
-      displayStream = null;
     }
     if (mixCtx) {
       mixCtx.close().catch(() => {});
@@ -391,45 +377,22 @@
       return;
     }
 
-    const mode = recModeSelect.value;
     recordedChunks = [];
     recordStartMs = performance.now();
     updateRecordingUI(true);
 
     try {
       const audioStream = ensureMixedAudioDestination();
-      let videoTracks = [];
 
-      if (mode === "tab") {
-        displayStream = await navigator.mediaDevices.getDisplayMedia({
-          video: { frameRate: COMP_FPS },
-          audio: true,
-        });
-        videoTracks = displayStream.getVideoTracks();
-        const tabAudio = displayStream.getAudioTracks();
-        if (tabAudio.length > 0 && mixCtx && mixDest) {
-          try {
-            const tabSrc = mixCtx.createMediaStreamSource(new MediaStream(tabAudio));
-            tabSrc.connect(mixDest);
-          } catch (_) {}
-        }
-        if (videoTracks[0]) {
-          videoTracks[0].addEventListener("ended", () => {
-            if (recording) stopRecording();
-          });
-        }
-      } else {
-        compositeCanvas = document.createElement("canvas");
-        compositeCanvas.width = COMP_W;
-        compositeCanvas.height = COMP_H;
-        compositeCtx = compositeCanvas.getContext("2d");
-        renderCompositeFrame();
-        compositeStream = compositeCanvas.captureStream(COMP_FPS);
-        videoTracks = compositeStream.getVideoTracks();
-      }
+      compositeCanvas = document.createElement("canvas");
+      compositeCanvas.width = COMP_W;
+      compositeCanvas.height = COMP_H;
+      compositeCtx = compositeCanvas.getContext("2d");
+      renderCompositeFrame();
+      compositeStream = compositeCanvas.captureStream(COMP_FPS);
 
       const finalStream = new MediaStream([
-        ...videoTracks,
+        ...compositeStream.getVideoTracks(),
         ...audioStream.getAudioTracks(),
       ]);
 
@@ -438,31 +401,26 @@
         ? new MediaRecorder(finalStream, { mimeType, videoBitsPerSecond: 3_500_000 })
         : new MediaRecorder(finalStream);
 
-      mediaRecorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) {
-          recordedChunks.push(ev.data);
-        }
+      mediaRecorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) recordedChunks.push(event.data);
       };
 
       mediaRecorder.onstop = () => {
         const durationMs = performance.now() - recordStartMs;
-        const blobType = mimeType || "video/webm";
-        const blob = new Blob(recordedChunks, { type: blobType });
+        const blob = new Blob(recordedChunks, { type: mimeType || "video/webm" });
         recordedChunks = [];
         mediaRecorder = null;
         cleanupResources();
         updateRecordingUI(false);
-        if (blob.size > 0) {
-          downloadRecording(blob, durationMs);
-        }
+        if (blob.size > 0) downloadRecording(blob, durationMs);
       };
 
       mediaRecorder.start(500);
       timerInterval = setInterval(() => {
-        recBadge.textContent = `● REC ${formatDuration(performance.now() - recordStartMs)}`;
+        recBadge.textContent = `REC ${formatDuration(performance.now() - recordStartMs)}`;
       }, 500);
     } catch (err) {
-      console.error("Demo recorder error:", err);
+      console.error("Recorder error:", err);
       cleanupResources();
       updateRecordingUI(false);
       showToast(`Recording canceled: ${err && err.message ? err.message : "unavailable"}`);

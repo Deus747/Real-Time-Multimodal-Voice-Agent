@@ -1,53 +1,38 @@
-"""Automated multi-run benchmark harness across Phases 1-4 (offline & full RTX 5060 Ti GPU modes)."""
+"""Automated multi-run benchmark harness for audio ingestion, vision, streaming inference, and barge-in."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
-import os
+import math
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+if TYPE_CHECKING:
+    from backend.inference import InferenceEngine
+    from benchmarks.fixtures import SpeakerClipSet
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import httpx
-import numpy as np
-
-from backend.inference.base import preload_cuda_onnx_dlls
-
-preload_cuda_onnx_dlls()
-
-from backend.audio.asr import StreamingASREngine
-from backend.audio.speaker_id import SpeakerContinuityTracker
-from backend.audio.turn_detector import TurnDetector
-from backend.audio.vad import VoiceActivityDetector
-from backend.barge_in.controller import BargeInController
-from backend.config import MODELS_DIR, REPO_ROOT, load_config
-from backend.core.context import INTERRUPTION_MARKER, ConversationContextManager
-from backend.core.events import EpochCounter, FaceStateEvent, VADEvent
-from backend.core.telemetry import StageProfiler
-from backend.inference import (
-    DeepSeekV4Engine,
-    InferenceEngine,
-    InferenceRequest,
-    KokoroONNXSynthesizer,
-    SimulationEngine,
-)
-from backend.vision.face_features import FaceFeatureExtractor
-from backend.vision.frame_filter import DynamicVisualBuffer
-from benchmarks.fixtures import (
-    SpeakerClipSet,
-    generate_scene_change_sequence,
-    generate_speaker_clips,
-    generate_static_webcam_frames,
-    make_sample_jpeg,
-)
+RESULTS_DIR = _REPO_ROOT / "benchmarks" / "results"
+# The YouTube interview audio is real human speech; synthetic tones are correctly rejected by
+# Smart Turn and cannot measure EOU accuracy.
+YOUTUBE_UTTERANCES = 10
+TURN_PAUSE_MS = 300.0
+TURN_OPEN_MOUTH_PAUSE_MS = 160.0
+TURN_TRUNCATION_RATIO = 0.60
+E2E_TTFAB_FILES = {
+    "audio_only": ("e2e_ttfab_audio_only.json", "Audio-only"),
+    "with_video": ("e2e_ttfab.json", "With video"),
+}
 
 
 def compute_stats(values: list[float]) -> dict[str, float]:
@@ -90,8 +75,70 @@ def query_gpu_info() -> dict[str, Any]:
         return {"available": False, "error": str(exc)}
 
 
-def benchmark_phase1(clips: SpeakerClipSet) -> dict[str, Any]:
+def load_real_speech_utterances() -> list[tuple[str, np.ndarray]]:
+    """Complete human utterances at 16 kHz from the YouTube interview fixture."""
+    utterances: list[tuple[str, np.ndarray]] = []
+    try:
+        from benchmarks.e2e_ttfab import load_youtube_audio, youtube_utterances
+
+        segments = youtube_utterances(load_youtube_audio(), YOUTUBE_UTTERANCES)
+        utterances.extend((f"youtube_{idx}", seg) for idx, seg in enumerate(segments))
+    except Exception as exc:
+        print(f"[BENCH] YouTube fixture unavailable ({exc}); skipping it for EOU")
+    return utterances
+
+
+def midword_cut_index(pcm: np.ndarray, ratio: float = TURN_TRUNCATION_RATIO) -> int:
+    """Sample index at ~`ratio` of the clip, snapped inside the nearest loud 10 ms window."""
+    win = 160
+    n_frames = len(pcm) // win
+    if n_frames == 0:
+        return max(1, int(len(pcm) * ratio))
+    frames = pcm[: n_frames * win].astype(np.float32).reshape(n_frames, win) / 32768.0
+    rms_db = 20.0 * np.log10(np.sqrt(np.mean(frames * frames, axis=1)) + 1e-9)
+    loud = np.nonzero(rms_db > -45.0)[0]
+    target = int(round(n_frames * ratio))
+    window = int(loud[np.argmin(np.abs(loud - target))]) if loud.size else target
+    return min(len(pcm) - 1, window * win + win // 2)
+
+
+def clear_kokoro_clip_cache() -> None:
+    """Drop Kokoro's deterministic per-text clip cache so timed turns measure real GPU synthesis."""
+    from backend.inference import base as inference_base
+
+    inference_base._KOKORO_CLIP_CACHE.clear()
+
+
+def load_e2e_ttfab_summary() -> dict[str, Any]:
+    """Load the stored end-to-end TTFAB benchmark results, when present."""
+    loaded: dict[str, Any] = {}
+    for key, (filename, label) in E2E_TTFAB_FILES.items():
+        path = RESULTS_DIR / filename
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"[BENCH] Failed to load {path}: {exc}")
+            continue
+        data.pop("turn_log", None)
+        data["label"] = label
+        data["file"] = filename
+        loaded[key] = data
+    return loaded
+
+
+def benchmark_phase1(
+    clips: SpeakerClipSet,
+    real_speech: list[tuple[str, np.ndarray]],
+) -> dict[str, Any]:
     """Benchmark Silero VAD, ERes2NetV2 Speaker Continuity, and Smart Turn v3 EOU."""
+    from backend.audio.speaker_id import SpeakerContinuityTracker
+    from backend.audio.turn_detector import TurnDetector
+    from backend.audio.vad import VoiceActivityDetector
+    from backend.config import load_config
+    from backend.core.events import FaceStateEvent
+
     cfg = load_config()
     vad = VoiceActivityDetector(cfg.vad, sample_rate=16000, frame_samples=512)
     vad_latencies_ms: list[float] = []
@@ -149,36 +196,66 @@ def benchmark_phase1(clips: SpeakerClipSet) -> dict[str, Any]:
             if ev.status in ("different_speaker", "uncertain"):
                 diff_hits += 1
 
-    # Smart Turn v3 EOU
+    # Smart Turn v3 EOU on real human speech. The orchestrator feeds it the speech-only
+    # utterance snapshot plus the observed end-of-speech pause, so the same snapshot is used
+    # here: complete utterance at a 300 ms pause vs. the same utterance cut mid-word at 60 %.
     turn_det = TurnDetector(cfg.turn_detector, sample_rate=16000)
     turn_latencies_ms: list[float] = []
-    closed_triggers = 0
-    open_suppressions = 0
+    utterances = real_speech or [
+        ("synthetic_fallback", np.frombuffer(clips.speaker_a_test, dtype="<i2").copy())
+    ]
+    complete_probs: list[float] = []
+    complete_commits = 0
+    incomplete_probs: list[float] = []
+    incomplete_holds = 0
+    open_holds = 0
     face_closed = FaceStateEvent(epoch=1, face_present=True, mouth_state="mouth_closed")
     face_open = FaceStateEvent(epoch=1, face_present=True, mouth_state="mouth_open")
 
-    for _ in range(10):
-        ev_c = turn_det.evaluate(
-            clips.speaker_a_test[: 16000 * 2],
-            silence_duration_ms=160.0,
-            speech_duration_ms=1200.0,
+    for _name, utterance in utterances:
+        if utterance.size < 16000 * 0.5:
+            continue
+        cut = utterance[: midword_cut_index(utterance)]
+        speech_ms = utterance.size * 1000.0 / 16000.0
+        cut_ms = cut.size * 1000.0 / 16000.0
+
+        ev_complete = turn_det.evaluate(
+            utterance,
+            silence_duration_ms=TURN_PAUSE_MS,
+            speech_duration_ms=speech_ms,
             face_state=face_closed,
             epoch=1,
         )
-        turn_latencies_ms.append(ev_c.latency_ms)
-        if ev_c.is_turn_complete:
-            closed_triggers += 1
+        turn_latencies_ms.append(ev_complete.latency_ms)
+        complete_probs.append(ev_complete.probability)
+        if ev_complete.is_turn_complete:
+            complete_commits += 1
 
-        ev_o = turn_det.evaluate(
-            clips.speaker_a_test[: 16000 * 2],
-            silence_duration_ms=160.0,
-            speech_duration_ms=1200.0,
+        ev_incomplete = turn_det.evaluate(
+            cut,
+            silence_duration_ms=TURN_PAUSE_MS,
+            speech_duration_ms=cut_ms,
+            face_state=face_closed,
+            epoch=1,
+        )
+        turn_latencies_ms.append(ev_incomplete.latency_ms)
+        incomplete_probs.append(ev_incomplete.probability)
+        if not ev_incomplete.is_turn_complete:
+            incomplete_holds += 1
+
+        ev_open = turn_det.evaluate(
+            cut,
+            silence_duration_ms=TURN_OPEN_MOUTH_PAUSE_MS,
+            speech_duration_ms=cut_ms,
             face_state=face_open,
             epoch=1,
         )
-        turn_latencies_ms.append(ev_o.latency_ms)
-        if not ev_o.is_turn_complete:
-            open_suppressions += 1
+        turn_latencies_ms.append(ev_open.latency_ms)
+        if not ev_open.is_turn_complete:
+            open_holds += 1
+
+    utterance_count = max(1, len(complete_probs))
+    real_speech_used = any(name != "synthetic_fallback" for name, _ in utterances)
 
     return {
         "clip_source": clips.source,
@@ -200,14 +277,30 @@ def benchmark_phase1(clips: SpeakerClipSet) -> dict[str, Any]:
         "turn_detector": {
             "backend": turn_det.backend,
             "latency_ms": compute_stats(turn_latencies_ms),
-            "mouth_closed_eou_rate_pct": round((closed_triggers / 10.0) * 100.0, 2),
-            "mouth_open_pause_hold_rate_pct": round((open_suppressions / 10.0) * 100.0, 2),
+            "speech": "real_speech" if real_speech_used else "synthetic_fallback",
+            "utterances": len(complete_probs),
+            "pause_ms": TURN_PAUSE_MS,
+            "truncation_pct": round(TURN_TRUNCATION_RATIO * 100.0, 1),
+            "mean_complete_probability": (
+                round(float(np.mean(complete_probs)), 3) if complete_probs else 0.0
+            ),
+            "mean_incomplete_probability": (
+                round(float(np.mean(incomplete_probs)), 3) if incomplete_probs else 0.0
+            ),
+            "mouth_closed_eou_rate_pct": round((complete_commits / utterance_count) * 100.0, 2),
+            "incomplete_hold_rate_pct": round((incomplete_holds / utterance_count) * 100.0, 2),
+            "mouth_open_hold_rate_pct": round((open_holds / utterance_count) * 100.0, 2),
         },
     }
 
 
 def benchmark_phase2() -> dict[str, Any]:
     """Benchmark DynamicVisualBuffer compression/recall and MediaPipe FaceLandmarker CPU time."""
+    from backend.config import load_config
+    from backend.vision.face_features import FaceFeatureExtractor
+    from backend.vision.frame_filter import DynamicVisualBuffer
+    from benchmarks.fixtures import generate_scene_change_sequence, generate_static_webcam_frames
+
     cfg = load_config()
     buf_static = DynamicVisualBuffer(cfg.vision)
     for frame in generate_static_webcam_frames(n_frames=30):
@@ -259,6 +352,9 @@ async def benchmark_inference_engine(
     warmup_turns: int = 1,
 ) -> dict[str, Any]:
     """Run N inference turns and compute TTFAB + total response latency statistics."""
+    from backend.inference import InferenceRequest
+    from benchmarks.fixtures import make_sample_jpeg
+
     await engine.warmup()
     jpeg = make_sample_jpeg((45, 175, 70), size=384)
     prompts = [
@@ -285,6 +381,9 @@ async def benchmark_inference_engine(
     audio_bytes_list: list[int] = []
 
     for idx in range(runs):
+        # Kokoro deterministically caches audio per text, and the openers of scripted/LLM
+        # replies repeat; drop the cache so TTFAB measures real GPU synthesis, not a dict hit.
+        clear_kokoro_clip_cache()
         req = InferenceRequest(
             epoch=200 + idx,
             user_transcript=prompts[idx % len(prompts)],
@@ -312,14 +411,52 @@ async def benchmark_inference_engine(
         "engine": engine.name,
         "include_image": include_image,
         "runs": runs,
+        "warmup_turns_excluded": warmup_turns,
+        "tts_cache_cleared_before_run": True,
         "ttfab_ms": compute_stats(ttfab_ms_list),
         "total_turn_ms": compute_stats(total_ms_list),
         "mean_audio_bytes": int(round(float(np.mean(audio_bytes_list)))) if audio_bytes_list else 0,
     }
 
 
+def benchmark_asr(clip_pcm16: bytes, clip_source: str) -> dict[str, Any]:
+    """Time Parakeet TDT `finalize()` on a real utterance after warming the matching GPU shape."""
+    from backend.audio.asr import StreamingASREngine
+
+    asr = StreamingASREngine()
+    clip_seconds = len(clip_pcm16) / 2 / 16000.0
+    asr.warmup(float(math.ceil(clip_seconds)))
+    finalize_ms: list[float] = []
+    transcript = ""
+    for _ in range(3):
+        asr.accept_pcm16(clip_pcm16)
+        t0 = time.perf_counter()
+        transcript = asr.finalize()
+        finalize_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    stats = compute_stats(finalize_ms)
+    return {
+        "backend": asr.backend,
+        "clip_source": clip_source,
+        "clip_seconds": round(clip_seconds, 3),
+        "runs": len(finalize_ms),
+        "finalize_ms": stats["p50"],
+        "finalize_stats": stats,
+        "transcript": transcript,
+    }
+
+
 async def benchmark_phase4(clips: SpeakerClipSet, runs: int) -> dict[str, Any]:
     """Benchmark Tri-Modal AV-VAD Barge-In cutoff latency, suppression, and played_ms truncation."""
+    from backend.audio.speaker_id import SpeakerContinuityTracker
+    from backend.barge_in.controller import BargeInController
+    from backend.config import load_config
+    from backend.core.context import INTERRUPTION_MARKER, ConversationContextManager
+    from backend.core.events import EpochCounter, FaceStateEvent, VADEvent
+    from backend.core.telemetry import StageProfiler
+    from backend.inference import InferenceRequest
+    from benchmarks.fixtures import ScriptedEngine
+
     cfg = load_config()
     epoch_counter = EpochCounter(1)
     spk = SpeakerContinuityTracker(cfg.speaker_id, sample_rate=16000)
@@ -350,8 +487,8 @@ async def benchmark_phase4(clips: SpeakerClipSet, runs: int) -> dict[str, Any]:
             assert ev is None
         closed_suppressed += 1
 
-    # 2. Open-mouth barge-in + real SimulationEngine task cancellation cutoff latency
-    sim = SimulationEngine(simulated_ttfa_ms=5.0, inter_chunk_delay_ms=12.0, use_kokoro_if_available=False)
+    # 2. Open-mouth barge-in + real streaming task cancellation cutoff latency
+    sim = ScriptedEngine(chunk_duration_ms=20, first_chunk_delay_ms=5.0, inter_chunk_delay_ms=12.0)
     await sim.warmup()
     cutoff_ms_list: list[float] = []
     face_open = FaceStateEvent(
@@ -416,11 +553,60 @@ async def benchmark_phase4(clips: SpeakerClipSet, runs: int) -> dict[str, Any]:
         if actual == expected:
             exact_matches += 1
 
+    await ctrl.close()
     return {
         "barge_in_cutoff_ms": compute_stats(cutoff_ms_list),
         "closed_mouth_false_barge_in_rejection_pct": round((closed_suppressed / max(1, runs)) * 100.0, 2),
         "context_truncation_exact_match_pct": round((exact_matches / max(1, runs)) * 100.0, 2),
     }
+
+
+def _render_e2e_section(e2e: dict[str, Any]) -> list[str]:
+    """Render the stored end-to-end TTFAB results as a Markdown section."""
+    rows: list[str] = []
+    for key in ("audio_only", "with_video"):
+        item = e2e.get(key)
+        if not item:
+            continue
+        tt = item.get("ttfab_ms") or {}
+        eou = item.get("eou_ms") or {}
+        asr = item.get("asr_ms") or {}
+        llm = item.get("llm_first_clause_ms") or {}
+        tts = item.get("tts_first_clause_ms") or {}
+        rows.append(
+            f"| {item.get('label', key)} | {tt.get('count', item.get('turns', 'N/A'))} | "
+            f"{item.get('answered', 0)}/{item.get('turns', 0)} | "
+            f"{tt.get('p50', 'N/A')} ms | {tt.get('p90', 'N/A')} ms | {tt.get('p95', 'N/A')} ms | "
+            f"{tt.get('max', 'N/A')} ms | {item.get('under_500ms_pct', 'N/A')}% | "
+            f"{item.get('false_endpoints', 'N/A')} | {eou.get('p50', 'N/A')} ms | "
+            f"{asr.get('p50', 'N/A')} ms | {llm.get('p50', 'N/A')} ms | {tts.get('p50', 'N/A')} ms |"
+        )
+    if not rows:
+        return []
+
+    return [
+        "## End-to-end TTFAB (user speech end -> first agent audio byte)",
+        "",
+        "| Run | n (timed turns) | Turns answered | P50 | P90 | P95 | Max | <500 ms % | False endpoints | "
+        "EOU commit P50 | ASR P50 | LLM first clause P50 | TTS first clause P50 |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        *rows,
+        "",
+        "`n` is the number of timed turns in the run. One-time model warmup runs before the timed "
+        "turns and is excluded from these statistics. "
+        "Measured by `benchmarks/e2e_ttfab.py` with real-time pacing: 16 kHz PCM16 audio in 32 ms "
+        "frames, one frame per 32 ms of wall clock (webcam frames in the with-video row), so values "
+        "include capture framing, VAD/EOU, ASR, LLM and TTS. TTFAB = last speech sample of the user's "
+        "utterance -> first agent audio byte at the server.",
+        "",
+        "Regenerate with:",
+        "",
+        "```bash",
+        ".venv\\Scripts\\python.exe -m benchmarks.e2e_ttfab --rounds 3 --no-video",
+        ".venv\\Scripts\\python.exe -m benchmarks.e2e_ttfab --rounds 3",
+        "```",
+        "",
+    ]
 
 
 def render_markdown_report(summary: dict[str, Any]) -> str:
@@ -429,12 +615,12 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         "# Benchmark Report: Real-Time Multimodal Voice Agent",
         "",
         f"- **Mode:** `{summary['mode']}`",
-        f"- **Runs per Phase-3/4 metric:** `{summary['runs']}`",
+        f"- **Runs per engine and barge-in metric:** `{summary['runs']}`",
         f"- **GPU:** `{summary['gpu'].get('name', 'N/A')}` "
         f"(VRAM free: `{summary['gpu'].get('vram_total_mib', 'N/A')} MiB` total)",
         f"- **Kokoro ONNX Provider:** `{summary.get('kokoro_provider', 'N/A')}`",
         "",
-        "## Phase 1: Audio Ingestion, VAD, Parakeet ASR, Speaker Continuity & Turn Detection",
+        "## Audio ingestion: VAD, ASR, speaker continuity, end-of-turn",
         "",
         "| Module | Backend | Key Metric | Result |",
         "| :--- | :--- | :--- | :--- |",
@@ -445,27 +631,36 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         f"{p1['vad']['latency_ms']['p50']} ms / {p1['vad']['latency_ms']['p95']} ms "
         f"(speech detect {p1['vad']['speech_detection_rate_pct']}%) |"
     )
-    if "asr" in p1:
+    asr = p1.get("asr") or {}
+    if "finalize_ms" in asr:
         lines.append(
-            f"| Local Punctuated ASR | `{p1['asr']['backend']}` | Utterance finalize latency | "
-            f"{p1['asr']['finalize_ms']} ms |"
+            f"| Local Punctuated ASR | `{asr['backend']}` | "
+            f"Utterance finalize P50 ({asr.get('runs', 0)} runs, "
+            f"{asr.get('clip_seconds', 0.0)} s clip) | "
+            f"{asr['finalize_ms']} ms |"
         )
     lines.append(
         f"| Speaker Continuity | `{p1['speaker_id']['backend']}` | Same vs Diff cosine mean | "
         f"{p1['speaker_id']['same_speaker_mean_score']} vs {p1['speaker_id']['diff_speaker_mean_score']} "
         f"(same acc {p1['speaker_id']['same_speaker_accuracy_pct']}%, diff sep {p1['speaker_id']['diff_speaker_separation_pct']}%) |"
     )
+    td = p1["turn_detector"]
     lines.append(
-        f"| End-of-Turn (EOU) | `{p1['turn_detector']['backend']}` | Latency P50 / P95 | "
-        f"{p1['turn_detector']['latency_ms']['p50']} ms / {p1['turn_detector']['latency_ms']['p95']} ms "
-        f"(closed EOU {p1['turn_detector']['mouth_closed_eou_rate_pct']}%, open hold {p1['turn_detector']['mouth_open_pause_hold_rate_pct']}%) |"
+        f"| End-of-Turn (EOU) | `{td['backend']}` | Latency P50 / P95 | "
+        f"{td['latency_ms']['p50']} ms / {td['latency_ms']['p95']} ms "
+        f"({td.get('utterances', 0)} real YouTube utterances "
+        f"at a {td.get('pause_ms', 0):.0f} ms pause: "
+        f"P(complete) {td.get('mean_complete_probability', 'N/A')}, "
+        f"complete EOU {td['mouth_closed_eou_rate_pct']}%, "
+        f"mid-word hold {td['incomplete_hold_rate_pct']}%, "
+        f"open-mouth hold {td['mouth_open_hold_rate_pct']}%) |"
     )
 
     p2 = summary["phase2"]
     lines.extend(
         [
             "",
-            "## Phase 2: Dynamic Visual Buffering & Face Feature Extraction",
+            "## Visual frame filtering and face features",
             "",
             "| Stage | Frame Drop % | Token Savings % | Scene-Change Recall | P50 / P95 Latency |",
             "| :--- | :---: | :---: | :---: | :---: |",
@@ -478,27 +673,44 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
             f"| MediaPipe FaceLandmarker | N/A | ~0 visual tokens | N/A | "
             f"{p2['face_landmarker']['latency_ms']['p50']} / {p2['face_landmarker']['latency_ms']['p95']} ms |",
             "",
-            "## Phase 3: Streaming Inference Engine Comparison (TTFAB)",
+            "## Streaming reply latency (engine level)",
             "",
-            "| Engine Profile | Modality | Mean TTFAB | P50 TTFAB | P95 TTFAB | P99 TTFAB | Mean Turn Total |",
+            "Request -> first synthesized audio byte, timed from the moment the request reaches the "
+            "engine. Microphone capture, VAD/EOU endpointing, and ASR are excluded; the end-to-end "
+            "table below covers that full path.",
+            "",
+            "| Engine | Modality | Mean first byte | P50 | P95 | P99 | Mean full turn |",
             "| :--- | :--- | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
-    for item in summary["phase3"]:
-        tt = item["ttfab_ms"]
-        tot = item["total_turn_ms"]
-        mod = "Vision + Text -> Speech" if item["include_image"] else "Audio/Text -> Speech"
-        lines.append(
-            f"| `{item['label']}` | {mod} | {tt['mean']} ms | {tt['p50']} ms | "
-            f"{tt['p95']} ms | {tt['p99']} ms | {tot['mean']} ms |"
-        )
+    engine_rows = [
+        f"| `{item['label']}` | "
+        f"{'Vision + Text -> Speech' if item['include_image'] else 'Audio/Text -> Speech'} | "
+        f"{item['ttfab_ms']['mean']} ms | {item['ttfab_ms']['p50']} ms | "
+        f"{item['ttfab_ms']['p95']} ms | {item['ttfab_ms']['p99']} ms | "
+        f"{item['total_turn_ms']['mean']} ms |"
+        for item in summary.get("phase3", [])
+        if item.get("engine") != "scripted"
+    ]
+    lines.extend(
+        engine_rows
+        or ["| _No engine-level timings recorded in this summary; rerun with `--mode full`._ | | | | | | |"]
+    )
+    lines.extend(
+        [
+            "",
+            "Warmup turns (labelled `warmup_turns_excluded` in `benchmark_summary.json`) run before "
+            "the timed turns and are excluded. Kokoro's deterministic per-text clip cache is cleared "
+            "before every timed turn, so TTFAB measures real GPU synthesis rather than a cache hit.",
+        ]
+    )
 
     p4 = summary["phase4"]
     bi = p4["barge_in_cutoff_ms"]
     lines.extend(
         [
             "",
-            "## Phase 4: Tri-Modal Barge-In & Context Reconciliation",
+            "## Barge-in cancellation and context reconciliation",
             "",
             "| Metric | Result | Target |",
             "| :--- | :---: | :---: |",
@@ -508,87 +720,83 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
             "",
         ]
     )
+    e2e = load_e2e_ttfab_summary() or summary.get("e2e_ttfab") or {}
+    lines.extend(_render_e2e_section(e2e))
     return "\n".join(lines)
 
 
+def rewrite_markdown_report() -> int:
+    """Re-render benchmark_report.md from the stored summary and e2e JSON, without loading models."""
+    summary_path = RESULTS_DIR / "benchmark_summary.json"
+    if not summary_path.is_file():
+        print(f"[BENCH] Missing {summary_path}; run the benchmarks first.", file=sys.stderr)
+        return 1
+    try:
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"[BENCH] Failed to load {summary_path}: {exc}", file=sys.stderr)
+        return 1
+    md_path = RESULTS_DIR / "benchmark_report.md"
+    md_path.write_text(render_markdown_report(summary), encoding="utf-8")
+    print(f"Wrote {md_path} (from {summary_path.name} and the e2e result files)")
+    return 0
+
+
 async def run_all(mode: str, runs: int) -> dict[str, Any]:
-    load_config()
+    from backend.config import load_config
+    from backend.inference import KokoroONNXSynthesizer, create_engine
+    from benchmarks.fixtures import ScriptedEngine, generate_speaker_clips
+
+    cfg = load_config()
     clips = generate_speaker_clips()
+    real_speech = load_real_speech_utterances()
     gpu_baseline = query_gpu_info()
-    phase1 = benchmark_phase1(clips)
+    phase1 = benchmark_phase1(clips, real_speech)
     phase2 = benchmark_phase2()
     phase4 = await benchmark_phase4(clips, runs=max(10, runs))
 
     phase3: list[dict[str, Any]] = []
-    # 1. Deterministic Simulation with Male Piper Ryan
-    sim_piper = SimulationEngine(
-        simulated_ttfa_ms=25.0,
-        inter_chunk_delay_ms=2.0,
-        tts_backend="piper",
-        use_kokoro_if_available=False,
-    )
-    phase3.append(
-        await benchmark_inference_engine(
-            sim_piper, label="simulation_piper_ryan", runs=runs, include_image=True, warmup_turns=1
-        )
-    )
-    await sim_piper.close()
-
-    # 2. GPU-accelerated Kokoro ONNX (am_michael) single-clause & streaming benchmark
-    kokoro_provider = "unloaded"
-    kokoro = KokoroONNXSynthesizer(voice="am_michael")
-    if kokoro.is_available and await asyncio.to_thread(kokoro.load):
-        kokoro_provider = kokoro.active_provider
-        sim_kokoro = SimulationEngine(
-            simulated_ttfa_ms=15.0,
-            inter_chunk_delay_ms=2.0,
-            tts_backend="kokoro",
-            tts_voice="am_michael",
-            use_kokoro_if_available=True,
-        )
+    # 1. Deterministic scripted stream: isolates harness/transport overhead from model latency
+    scripted = ScriptedEngine(chunk_duration_ms=20, first_chunk_delay_ms=5.0, inter_chunk_delay_ms=2.0)
+    try:
         phase3.append(
             await benchmark_inference_engine(
-                sim_kokoro, label="simulation_kokoro_gpu_am_michael", runs=runs, include_image=False, warmup_turns=2
+                scripted, label="scripted_20ms_chunks", runs=runs, include_image=True, warmup_turns=1
             )
         )
-        await sim_kokoro.close()
+    finally:
+        await scripted.close()
 
-    # 3. Live DeepSeek V4.1 (deepseek-flash, reasoning_effort="none", native Vision + Kokoro am_michael)
+    # 2. GPU Kokoro ONNX provider used by the LFM3-VL engine
+    kokoro_provider = "unloaded"
+    kokoro = KokoroONNXSynthesizer(voice=cfg.tts.voice)
+    if kokoro.is_available and await asyncio.to_thread(kokoro.load):
+        kokoro_provider = kokoro.active_provider
+
+    # 3. Local LFM3-VL-2B on llama-server (auto-started) with native vision + GPU Kokoro
     if mode == "full":
-        ds_engine = DeepSeekV4Engine(
-            model="deepseek-flash",
-            reasoning_effort="none",
-            vision_enabled=True,
-            tts_backend="kokoro",
-            tts_voice="am_michael",
+        lfm3_engine = create_engine(cfg)
+        try:
+            res_lfm3 = await benchmark_inference_engine(
+                lfm3_engine, label="lfm3_vl_2b_vision_kokoro", runs=runs, include_image=True, warmup_turns=2
+            )
+        finally:
+            await lfm3_engine.close()
+        print(
+            f"[BENCH] lfm3_vl_2b_vision_kokoro P50={res_lfm3['ttfab_ms']['p50']}ms "
+            f"P95={res_lfm3['ttfab_ms']['p95']}ms",
+            flush=True,
         )
-        if ds_engine.api_key_set:
-            res_ds = await benchmark_inference_engine(
-                ds_engine, label="deepseek_v4_flash_vision_kokoro", runs=runs, include_image=True, warmup_turns=2
-            )
-            print(
-                f"[BENCH] deepseek_v4_flash_vision_kokoro P50={res_ds['ttfab_ms']['p50']}ms "
-                f"P95={res_ds['ttfab_ms']['p95']}ms",
-                flush=True,
-            )
-            phase3.append(res_ds)
-        await ds_engine.close()
+        phase3.append(res_lfm3)
 
-    # Record Parakeet TDT latency on a 2s clip
-    asr = StreamingASREngine()
-    if asr.is_ready:
-        sample_pcm = (
-            clips.speaker_a_enroll[: 16000 * 2 * 2]
-            if getattr(clips, "speaker_a_enroll", b"")
-            else np.zeros(16000, dtype=np.int16).tobytes()
-        )
-        asr.accept_pcm16(sample_pcm)
-        t_asr0 = time.perf_counter()
-        _ = asr.finalize()
-        phase1["asr"] = {
-            "backend": asr.backend,
-            "finalize_ms": round((time.perf_counter() - t_asr0) * 1000.0, 2),
-        }
+    # Parakeet TDT: 3 finalize() runs on the first real utterance, with the matching shape warmed
+    if real_speech:
+        asr_clip_name, asr_samples = real_speech[0]
+        asr_pcm = asr_samples.astype("<i2", copy=False).tobytes()
+    else:
+        asr_clip_name = "kokoro_speaker_a_enroll"
+        asr_pcm = clips.speaker_a_enroll
+    phase1["asr"] = benchmark_asr(asr_pcm, asr_clip_name)
 
     summary: dict[str, Any] = {
         "mode": mode,
@@ -600,11 +808,13 @@ async def run_all(mode: str, runs: int) -> dict[str, Any]:
         "phase3": phase3,
         "phase4": phase4,
     }
+    e2e_ttfab = load_e2e_ttfab_summary()
+    if e2e_ttfab:
+        summary["e2e_ttfab"] = e2e_ttfab
 
-    results_dir = REPO_ROOT / "benchmarks" / "results"
-    results_dir.mkdir(parents=True, exist_ok=True)
-    json_path = results_dir / "benchmark_summary.json"
-    md_path = results_dir / "benchmark_report.md"
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    json_path = RESULTS_DIR / "benchmark_summary.json"
+    md_path = RESULTS_DIR / "benchmark_report.md"
     json_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     md_path.write_text(render_markdown_report(summary), encoding="utf-8")
     print(f"Wrote {json_path}")
@@ -613,10 +823,22 @@ async def run_all(mode: str, runs: int) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run multi-run benchmarks across Phases 1-4.")
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run multi-run benchmarks for audio ingestion, vision, streaming reply latency, "
+            "and barge-in cancellation."
+        )
+    )
     parser.add_argument("--mode", choices=("offline", "full"), default="offline")
     parser.add_argument("--runs", type=int, default=10)
+    parser.add_argument(
+        "--report-only",
+        action="store_true",
+        help="Re-render benchmark_report.md from the stored JSON results without loading models.",
+    )
     args = parser.parse_args(argv)
+    if args.report_only:
+        return rewrite_markdown_report()
     asyncio.run(run_all(mode=args.mode, runs=max(3, args.runs)))
     return 0
 

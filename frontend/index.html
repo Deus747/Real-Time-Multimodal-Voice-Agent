@@ -3,297 +3,313 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AURA-RT // Real-Time Multimodal Voice Agent</title>
+  <meta name="theme-color" content="#060607" />
+  <title>Multimodal Voice Agent</title>
   <link
     rel="icon"
     type="image/svg+xml"
-    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23080c14'/%3E%3Ccircle cx='32' cy='32' r='20' fill='none' stroke='%2338bdf8' stroke-width='4'/%3E%3Ccircle cx='32' cy='32' r='8' fill='%2322c55e'/%3E%3C/svg%3E"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230a0a0c'/%3E%3Cg fill='%237aa2ff'%3E%3Crect x='18' y='27' width='4' height='10' rx='2'/%3E%3Crect x='26' y='20' width='4' height='24' rx='2'/%3E%3Crect x='34' y='24' width='4' height='16' rx='2'/%3E%3Crect x='42' y='29' width='4' height='6' rx='2'/%3E%3C/g%3E%3C/svg%3E"
   />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <div class="brand-pulse" id="connection-dot"></div>
-      <div>
-        <h1>AURA-RT <span class="tag">AI TECHNICAL INTERVIEWER</span></h1>
-        <p class="subtitle">Sub-500ms Multimodal Voice &amp; Vision Interviewer · AV-VAD Telemetry HUD</p>
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+          <rect x="3" y="9" width="2" height="6" rx="1" />
+          <rect x="7.5" y="5" width="2" height="14" rx="1" />
+          <rect x="12" y="7.5" width="2" height="9" rx="1" />
+          <rect x="16.5" y="10" width="2" height="4" rx="1" />
+        </svg>
+      </div>
+      <div class="brand-copy">
+        <div class="brand-line">
+          <span class="brand-name">Multimodal Voice Agent</span>
+          <span class="brand-sub">LFM3-VL · Parakeet · Kokoro — on-device GPU</span>
+        </div>
+        <div id="boot-status" class="boot-status" data-state="checking">
+          <span class="status-dot"></span>
+          <span id="boot-status-text">Connecting to backend…</span>
+        </div>
       </div>
     </div>
 
-    <div class="controls">
-      <label class="control-group">
-        <span>Transport</span>
-        <select id="transport-select">
-          <option value="webrtc">WebRTC (aiortc)</option>
-          <option value="ws" selected>WebSocket (Full-Duplex)</option>
-        </select>
-      </label>
+    <div class="topbar-actions">
+      <span id="conn-badge" class="status-pill">OFFLINE</span>
+      <div class="action-divider" aria-hidden="true"></div>
+      <button id="btn-connect" class="btn btn-primary" type="button" disabled>Connect</button>
+      <button id="btn-mute" class="btn" type="button" disabled>Mute</button>
+      <button id="btn-record" class="btn" type="button">Record</button>
+      <span id="rec-badge" class="rec-pill hidden">REC 00:00</span>
 
-      <label class="control-group">
-        <span>Engine</span>
-        <select id="engine-select">
-          <option value="deepseek_v4" selected>DeepSeek V4.1 Multimodal (Flash)</option>
-          <option value="simulation">Offline Simulation</option>
-        </select>
-      </label>
-
-      <label class="control-group">
-        <span>Barge-In</span>
-        <select id="barge-in-select">
-          <option value="strict">Strict</option>
-          <option value="balanced" selected>Balanced</option>
-          <option value="fast">Fast</option>
-        </select>
-      </label>
-
-      <label class="control-check" title="Laptop speakers without headphones: enforce strict thresholds and suppress acoustic-only triggers">
-        <input id="speaker-safe-toggle" type="checkbox" />
-        <span>Speaker-Safe</span>
-      </label>
-
-      <button id="btn-cloud-drawer" class="btn btn-secondary" type="button">Cloud API</button>
-      <button id="btn-connect" class="btn btn-primary">Connect</button>
-      <button id="btn-start-interview" class="btn btn-primary" type="button" disabled>Start Interview</button>
-      <label class="control-check" title="Alex speaks opening greeting automatically on Connect">
-        <input id="auto-greet-toggle" type="checkbox" checked />
-        <span>Auto-Greet</span>
-      </label>
-      <button id="btn-mute" class="btn btn-secondary" disabled>Mute Mic</button>
-      <button id="btn-barge-in" class="btn btn-danger" disabled>Simulate Barge-In</button>
-      <label class="control-group">
-        <span>Rec Mode</span>
-        <select id="rec-mode-select">
-          <option value="composite" selected>Studio Composite</option>
-          <option value="tab">Full Tab</option>
-        </select>
-      </label>
-      <button id="btn-record" class="btn btn-secondary" type="button">Record Demo</button>
-      <span id="rec-badge" class="pill pill-rec hidden">● REC 00:00</span>
-      <span id="deepseek-ready-badge" class="pill pill-muted hidden">DeepSeek V4.1 Ready ✓</span>
-      <span id="conn-badge" class="pill pill-muted">DISCONNECTED</span>
+      <details id="settings" class="settings">
+        <summary class="btn settings-summary">
+          Settings
+          <svg class="chevron" viewBox="0 0 12 12" width="10" height="10" aria-hidden="true">
+            <path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </summary>
+        <div class="settings-panel">
+          <div class="settings-title">Session settings</div>
+          <label class="field">
+            <span>Transport</span>
+            <select id="transport-select">
+              <option value="ws" selected>WebSocket</option>
+              <option value="webrtc">WebRTC</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Barge-in sensitivity</span>
+            <select id="barge-in-select">
+              <option value="strict">Strict</option>
+              <option value="balanced" selected>Balanced</option>
+              <option value="fast">Fast</option>
+            </select>
+          </label>
+          <label class="switch-row">
+            <span>
+              <strong>Speaker-safe</strong>
+              <small>Suppress acoustic false barge-ins</small>
+            </span>
+            <input id="speaker-safe-toggle" type="checkbox" />
+          </label>
+          <p class="settings-note">Applied on connect · live changes update the session.</p>
+        </div>
+      </details>
     </div>
   </header>
 
-  <section id="cloud-drawer" class="cloud-drawer hidden">
-    <div class="cloud-drawer-inner">
-      <div class="cloud-drawer-header">
-        <div>
-          <strong>Cloud API Configuration (DeepSeek V4.1 / OpenAI-Compatible)</strong>
-          <span class="cloud-note">Keys stay in server memory only (never committed to git).</span>
-        </div>
-        <div class="cloud-drawer-actions">
-          <span id="cloud-key-pill" class="pill pill-muted">Not Configured</span>
-          <button id="btn-close-cloud" class="btn btn-xs" type="button">Close</button>
-        </div>
-      </div>
-      <div class="cloud-form-grid">
-        <label class="cloud-field">
-          <span>Base URL</span>
-          <input id="cloud-base-url" type="url" value="https://api.deepseek.com/v1" placeholder="https://api.deepseek.com/v1" />
-        </label>
-        <label class="cloud-field">
-          <span>Model</span>
-          <input id="cloud-model" type="text" list="cloud-model-presets" value="deepseek-flash" placeholder="deepseek-flash or deepseek-v4-pro" />
-          <datalist id="cloud-model-presets">
-            <option value="deepseek-flash"></option>
-            <option value="deepseek-v4-pro"></option>
-            <option value="deepseek-chat"></option>
-            <option value="gpt-4o-mini"></option>
-          </datalist>
-        </label>
-        <label class="cloud-field">
-          <span>Reasoning Effort</span>
-          <select id="cloud-reasoning-effort">
-            <option value="none" selected>none (Fastest &lt;500ms)</option>
-            <option value="minimal">minimal</option>
-            <option value="low">low</option>
-            <option value="high">high</option>
-          </select>
-        </label>
-        <label class="cloud-field">
-          <span>Male Voice</span>
-          <select id="cloud-voice-select">
-            <option value="kokoro:am_michael" selected>Kokoro — am_michael (Natural GPU)</option>
-            <option value="piper:en_US-ryan-medium">Piper — Ryan (CPU Fast)</option>
-          </select>
-        </label>
-        <label class="cloud-field">
-          <span>API Key</span>
-          <input id="cloud-api-key" type="password" autocomplete="off" placeholder="sk-... (optional if set via env)" />
-        </label>
-        <label class="cloud-field cloud-toggle">
-          <input id="cloud-vision-enabled" type="checkbox" checked />
-          <span>Vision Mode (smart keyframe gating on scene change)</span>
-        </label>
-        <button id="btn-save-cloud" class="btn btn-primary btn-sm" type="button">Save &amp; Use DeepSeek V4.1</button>
-      </div>
-    </div>
-  </section>
-
-  <main class="hud-grid">
-    <!-- Left Column: Webcam + Face Telemetry + Keyframe Strip -->
-    <section class="column">
+  <main class="console">
+    <!-- Camera + frame filter -->
+    <section class="col col-left">
       <article class="card">
-        <div class="card-header">
-          <h2>Webcam &amp; Face Perception</h2>
-          <span id="face-present-badge" class="pill pill-muted">NO FACE</span>
-        </div>
+        <header class="card-header">
+          <h2 class="card-title">Camera</h2>
+          <span id="face-present-badge" class="chip chip-muted">NO FACE</span>
+        </header>
         <div class="video-stage">
+          <div class="video-placeholder">
+            <span>Camera idle</span>
+            <small>Connect to enable vision</small>
+          </div>
           <video id="webcam-video" autoplay playsinline muted></video>
           <canvas id="face-overlay" width="640" height="480"></canvas>
-          <div class="overlay-badges">
-            <span id="gaze-badge" class="hud-badge">Gaze: user_away</span>
-            <span id="mouth-badge" class="hud-badge">Mouth: mouth_closed</span>
-            <span id="speaker-badge" class="hud-badge">Speaker: enrolling (0.00)</span>
+          <div class="overlay-chips">
+            <span id="gaze-badge" class="hud-chip">Gaze: —</span>
+            <span id="mouth-badge" class="hud-chip">Mouth: —</span>
+            <span id="speaker-badge" class="hud-chip">Speaker: enrolling</span>
           </div>
         </div>
-        <div class="mic-meter-row">
-          <span class="mic-meter-label">Mic Level</span>
-          <div id="mic-meter" class="mic-meter-track">
-            <div id="mic-meter-fill" class="mic-meter-fill"></div>
+        <div class="card-body camera-body">
+          <div class="mic-row">
+            <span class="metric-label">Mic level</span>
+            <div class="mic-track">
+              <div id="mic-meter-fill" class="mic-fill"></div>
+            </div>
+            <span id="mic-rms-text" class="mono-num">0.000</span>
           </div>
-          <strong id="mic-rms-text">0.000</strong>
-        </div>
-        <div class="pose-strip">
-          <div><span>Yaw</span><strong id="pose-yaw">0.0°</strong></div>
-          <div><span>Pitch</span><strong id="pose-pitch">0.0°</strong></div>
-          <div><span>Roll</span><strong id="pose-roll">0.0°</strong></div>
-          <div><span>MAR / Jaw</span><strong id="pose-mar">0.00 / 0.00</strong></div>
+          <div class="metric-grid">
+            <div class="metric">
+              <span class="metric-label">Yaw</span>
+              <strong id="pose-yaw" class="metric-value">0.0°</strong>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Pitch</span>
+              <strong id="pose-pitch" class="metric-value">0.0°</strong>
+            </div>
+            <div class="metric">
+              <span class="metric-label">Roll</span>
+              <strong id="pose-roll" class="metric-value">0.0°</strong>
+            </div>
+            <div class="metric">
+              <span class="metric-label">MAR / jaw</span>
+              <strong id="pose-mar" class="metric-value">0.00 / 0.00</strong>
+            </div>
+          </div>
         </div>
       </article>
 
       <article class="card">
-        <div class="card-header">
-          <h2>Dynamic Visual Keyframe Buffer</h2>
-          <span class="pill pill-accent" id="visual-savings-pill">Tokens Saved: 0.0%</span>
-        </div>
-        <div class="kpi-row">
-          <div class="kpi">
-            <span>Frame Drop %</span>
-            <strong id="kpi-drop-pct">0.0%</strong>
+        <header class="card-header">
+          <h2 class="card-title">Frame filter</h2>
+          <span class="chip">384 × 384</span>
+        </header>
+        <div class="card-body">
+          <div class="kpi-row">
+            <div class="kpi">
+              <span class="kpi-label">Drop %</span>
+              <strong id="kpi-drop-pct" class="kpi-value">0.0%</strong>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">Kept / recv</span>
+              <strong id="kpi-frames-ratio" class="kpi-value">0 / 0</strong>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">Tokens saved</span>
+              <strong id="kpi-token-savings" class="kpi-value">0.0%</strong>
+            </div>
           </div>
-          <div class="kpi">
-            <span>Kept / Recv</span>
-            <strong id="kpi-frames-ratio">0 / 0</strong>
+          <div id="keyframe-strip" class="keyframe-strip">
+            <div class="empty-state">No keyframes yet</div>
           </div>
-          <div class="kpi">
-            <span>Token Savings</span>
-            <strong id="kpi-token-savings">0.0%</strong>
-          </div>
-        </div>
-        <div id="keyframe-strip" class="keyframe-strip">
-          <div class="empty-state">Awaiting salient keyframes (384×384)...</div>
         </div>
       </article>
     </section>
 
-    <!-- Center Column: Interactive Avatar Stage + AV-VAD Waveform -->
-    <section class="column">
-      <article class="card avatar-card">
-        <div class="card-header">
-          <h2>AI Technical Interviewer</h2>
-          <div class="avatar-header-actions">
-            <button id="btn-test-avatar" class="btn btn-xs">Test Avatar</button>
-            <span id="agent-state-pill" class="pill pill-muted">IDLE</span>
-          </div>
-        </div>
-        <div id="avatar-stage" class="avatar-stage">
+    <!-- Agent + conversation -->
+    <section class="col col-center">
+      <article class="card">
+        <header class="card-header">
+          <h2 class="card-title">Agent</h2>
+          <span id="agent-state-pill" class="chip chip-muted">IDLE</span>
+        </header>
+        <div class="avatar-stage">
           <canvas id="avatar-canvas" width="420" height="420"></canvas>
-          <div class="avatar-meta">
-            <span id="avatar-eyes-badge">Eyes: Center</span>
-            <span id="avatar-mouth-badge">Mouth: Closed</span>
-            <span id="epoch-badge">Epoch: 0</span>
-            <span id="rms-badge">RMS: 0.00</span>
-            <span id="played-ms-badge">Played: 0 ms</span>
-          </div>
         </div>
-      </article>
-
-      <article class="card">
-        <div class="card-header">
-          <h2>AV-VAD &amp; Barge-In Monitor</h2>
-          <span id="vad-state-pill" class="pill pill-muted">IDLE</span>
-        </div>
-        <canvas id="vad-canvas" width="600" height="110"></canvas>
-        <div class="kpi-row">
-          <div class="kpi">
-            <span>VAD Prob</span>
-            <strong id="kpi-vad-prob">0.00</strong>
+        <div class="vad-strip">
+          <div class="vad-head">
+            <span class="vad-title">Turn detection</span>
+            <span id="vad-state-pill" class="chip chip-muted">IDLE</span>
+            <span class="vad-prob">VAD <strong id="kpi-vad-prob">0.00</strong></span>
           </div>
-          <div class="kpi">
-            <span>Suppressed False</span>
-            <strong id="kpi-suppressed">0</strong>
-          </div>
-          <div class="kpi">
-            <span>Last Cutoff</span>
-            <strong id="kpi-last-cutoff">-- ms</strong>
-          </div>
-        </div>
-      </article>
-    </section>
-
-    <!-- Right Column: Latency Waterfall + Conversation Transcript -->
-    <section class="column">
-      <article class="card">
-        <div class="card-header">
-          <h2>Latency Waterfall &amp; Percentiles</h2>
-          <span id="ttfab-target-pill" class="pill pill-ok">Target &lt;500 ms</span>
-        </div>
-        <div class="waterfall">
-          <div class="wf-row">
-            <span>VAD</span>
-            <div class="wf-track"><div id="wf-vad" class="wf-bar bar-vad"></div></div>
-            <strong id="val-vad">-- ms</strong>
-          </div>
-          <div class="wf-row">
-            <span>EOU</span>
-            <div class="wf-track"><div id="wf-eou" class="wf-bar bar-eou"></div></div>
-            <strong id="val-eou">-- ms</strong>
-          </div>
-          <div class="wf-row">
-            <span>VLM/Omni</span>
-            <div class="wf-track"><div id="wf-vlm" class="wf-bar bar-vlm"></div></div>
-            <strong id="val-vlm">-- ms</strong>
-          </div>
-          <div class="wf-row">
-            <span>TTS TTFA</span>
-            <div class="wf-track"><div id="wf-tts" class="wf-bar bar-tts"></div></div>
-            <strong id="val-tts">-- ms</strong>
-          </div>
-          <div class="wf-row">
-            <span>TTFAB Total</span>
-            <div class="wf-track"><div id="wf-ttfab" class="wf-bar bar-ttfab"></div></div>
-            <strong id="val-ttfab">-- ms</strong>
-          </div>
-        </div>
-        <div class="kpi-row">
-          <div class="kpi">
-            <span>TTFAB P50 / P95</span>
-            <strong id="kpi-ttfab-p">-- / -- ms</strong>
-          </div>
-          <div class="kpi">
-            <span>Barge-In P50 / P95</span>
-            <strong id="kpi-barge-p">-- / -- ms</strong>
-          </div>
+          <canvas id="vad-canvas" width="600" height="110"></canvas>
         </div>
       </article>
 
       <article class="card transcript-card">
-        <div class="card-header">
-          <h2>Live Conversation &amp; Truncation Log</h2>
-          <button id="btn-clear-log" class="btn btn-xs">Clear</button>
-        </div>
+        <header class="card-header">
+          <h2 class="card-title">Conversation</h2>
+          <button id="btn-clear-log" class="btn btn-link" type="button">Clear</button>
+        </header>
         <div id="transcript-log" class="transcript-log"></div>
         <form id="text-turn-form" class="prompt-form">
           <input
             id="text-prompt-input"
             type="text"
-            placeholder="Send a text turn to test streaming + barge-in..."
+            placeholder="Type a turn…"
             autocomplete="off"
           />
-          <button type="submit" class="btn btn-primary btn-sm">Send</button>
+          <button type="submit" class="btn btn-sm">Send</button>
         </form>
+      </article>
+    </section>
+
+    <!-- Latency + barge-in -->
+    <section class="col col-right">
+      <article class="card">
+        <header class="card-header">
+          <h2 class="card-title">Latency</h2>
+          <div class="card-header-meta">
+            <span class="chip">Last turn</span>
+            <span id="waterfall-image-tag" class="chip chip-accent hidden">image</span>
+          </div>
+        </header>
+        <div class="card-body latency-body">
+          <div class="waterfall">
+            <div class="wf-scale" aria-hidden="true">
+              <span></span>
+              <div class="scale-ticks">
+                <span>0</span>
+                <span>300</span>
+                <span>600 ms</span>
+              </div>
+              <span></span>
+            </div>
+            <div class="wf-row">
+              <span class="wf-label" title="Voice activity detection">VAD</span>
+              <div class="wf-track"><div id="wf-vad" class="wf-bar bar-vad"></div></div>
+              <strong id="val-vad" class="wf-value">—</strong>
+            </div>
+            <div class="wf-row">
+              <span class="wf-label" title="Speech end to end-of-turn commit">EOU commit</span>
+              <div class="wf-track"><div id="wf-eou" class="wf-bar bar-eou"></div></div>
+              <strong id="val-eou" class="wf-value">—</strong>
+            </div>
+            <div class="wf-row">
+              <span class="wf-label" title="LLM time to its first speakable clause">VLM 1st clause</span>
+              <div class="wf-track"><div id="wf-vlm" class="wf-bar bar-vlm"></div></div>
+              <strong id="val-vlm" class="wf-value">—</strong>
+            </div>
+            <div class="wf-row">
+              <span class="wf-label" title="GPU TTS time for the first clause">TTS 1st clause</span>
+              <div class="wf-track"><div id="wf-tts" class="wf-bar bar-tts"></div></div>
+              <strong id="val-tts" class="wf-value">—</strong>
+            </div>
+            <div class="wf-row wf-row-target">
+              <span class="wf-label" title="End of user speech to first agent audio byte">TTFAB</span>
+              <div class="wf-track">
+                <div id="wf-ttfab" class="wf-bar bar-ttfab"></div>
+                <div class="wf-target"><span>500 ms</span></div>
+              </div>
+              <strong id="val-ttfab" class="wf-value">—</strong>
+            </div>
+          </div>
+
+          <div class="stats">
+            <div class="stat-section">
+              <div class="stat-head">
+                <span class="stat-title">Session TTFAB</span>
+                <span id="stat-ttfab-n" class="stat-n">n = 0</span>
+              </div>
+              <div class="stat-cols">
+                <div class="stat">
+                  <span class="stat-label">P50</span>
+                  <strong id="stat-ttfab-p50" class="stat-value">—</strong>
+                </div>
+                <div class="stat">
+                  <span class="stat-label">P90</span>
+                  <strong id="stat-ttfab-p90" class="stat-value">—</strong>
+                </div>
+                <div class="stat">
+                  <span class="stat-label">P95</span>
+                  <strong id="stat-ttfab-p95" class="stat-value">—</strong>
+                </div>
+              </div>
+              <div class="stat-splitline">
+                <span id="stat-ttfab-text">Voice-only P50 — · n = 0</span>
+                <span id="stat-ttfab-image">With image P50 — · n = 0</span>
+              </div>
+            </div>
+
+            <div class="stat-section">
+              <div class="stat-head">
+                <span class="stat-title">Barge-in cutoff</span>
+                <span id="stat-barge-n" class="stat-n">n = 0</span>
+              </div>
+              <div class="stat-cols stat-cols-2">
+                <div class="stat">
+                  <span class="stat-label">P50</span>
+                  <strong id="stat-barge-p50" class="stat-value">—</strong>
+                </div>
+                <div class="stat">
+                  <span class="stat-label">P95</span>
+                  <strong id="stat-barge-p95" class="stat-value">—</strong>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </article>
+
+      <article class="card">
+        <header class="card-header">
+          <h2 class="card-title">Barge-in</h2>
+          <span class="chip">Client flush</span>
+        </header>
+        <div class="card-body barge-body">
+          <div class="kpi-row kpi-row-2">
+            <div class="kpi">
+              <span class="kpi-label">Last cutoff</span>
+              <strong id="kpi-last-cutoff" class="kpi-value">—</strong>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">Suppressed false</span>
+              <strong id="kpi-suppressed" class="kpi-value">0</strong>
+            </div>
+          </div>
+          <p class="note">Server VAD barge-in; buffered playback is flushed client-side on the new epoch.</p>
+        </div>
       </article>
     </section>
   </main>

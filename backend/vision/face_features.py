@@ -1,4 +1,9 @@
-"""MediaPipe Tasks Vision FaceLandmarker extraction (478 pts, 52 ARKit blendshapes, 4x4 pose)."""
+"""MediaPipe FaceLandmarker extraction: 478 landmarks, 52 blendshapes and a 4x4 head pose.
+
+MediaPipe is the one intentionally CPU model in the pipeline (its Windows LiteRT runtime is
+CPU-only); it supplies the mouth/gaze cues that gate barge-in and modulate end-of-turn. A frame
+without a detected face produces an explicit absent-face event, never a synthetic pose.
+"""
 
 from __future__ import annotations
 
@@ -21,6 +26,7 @@ import numpy as np
 
 from backend.config import VisionConfig, resolve_repo_path
 from backend.core.events import FaceStateEvent, GazeDirection, MouthState
+from backend.gpu import require_model_file
 
 
 class _SharedFaceLandmarkerRuntime:
@@ -37,13 +43,11 @@ class _SharedFaceLandmarkerRuntime:
         self._mp: Any = None
 
     def get_backend(self, model_path: Path) -> str:
-        lm, _ = self._ensure_loaded(model_path)
-        return "mediapipe_face_landmarker" if lm is not None else "unavailable"
+        self._ensure_loaded(model_path)
+        return "mediapipe_face_landmarker"
 
-    def detect(self, model_path: Path, rgb: np.ndarray) -> Any | None:
+    def detect(self, model_path: Path, rgb: np.ndarray) -> Any:
         lm, mp = self._ensure_loaded(model_path)
-        if lm is None or mp is None:
-            return None
         with self._lock:
             return self._executor.submit(self._detect_on_worker, lm, mp, rgb).result()
 
@@ -52,12 +56,10 @@ class _SharedFaceLandmarkerRuntime:
         with self._lock:
             if key in self._landmarkers:
                 return self._landmarkers[key], self._mp
-            if not model_path.is_file():
-                return None, None
+            require_model_file(model_path, "MediaPipe FaceLandmarker")
             lm, mp = self._executor.submit(self._create_on_worker, model_path).result()
-            if lm is not None:
-                self._landmarkers[key] = lm
-                self._mp = mp
+            self._landmarkers[key] = lm
+            self._mp = mp
             return lm, mp
 
     @staticmethod
@@ -86,8 +88,10 @@ class _SharedFaceLandmarkerRuntime:
             )
             lm = mp_vision.FaceLandmarker.create_from_options(options)
             return lm, mp
-        except Exception:
-            return None, None
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to initialize MediaPipe FaceLandmarker from {model_path}: {exc}"
+            ) from exc
 
     @staticmethod
     def _detect_on_worker(lm: Any, mp: Any, rgb: np.ndarray) -> Any:
@@ -99,7 +103,7 @@ _SHARED_RUNTIME = _SharedFaceLandmarkerRuntime()
 
 
 class FaceFeatureExtractor:
-    """Extracts gaze, head pose, and mouth/lip activity with graceful occlusion fallback."""
+    """Extracts gaze, head pose, mouth/lip activity and tracking geometry per video frame."""
 
     # MediaPipe FaceLandmarker inner-lip & mouth-corner indices (478-landmark topology)
     _MOUTH_LEFT = 78
@@ -127,9 +131,6 @@ class FaceFeatureExtractor:
     def close(self) -> None:
         self._lip_history.clear()
 
-    def reset(self) -> None:
-        self._lip_history.clear()
-
     def process_frame(
         self,
         frame: np.ndarray | bytes | None,
@@ -137,9 +138,9 @@ class FaceFeatureExtractor:
         epoch: int = 0,
         is_rgb: bool = False,
     ) -> FaceStateEvent:
-        """Run FaceLandmarker on a BGR/RGB frame and emit structured FaceStateEvent."""
+        """Run FaceLandmarker on a BGR/RGB frame and emit a structured FaceStateEvent."""
         t0 = time.perf_counter_ns()
-        if frame is None or self._backend == "unavailable":
+        if frame is None:
             return self._absent_face_event(epoch=epoch, start_ns=t0)
 
         rgb = self._to_rgb(frame, is_rgb=is_rgb)
@@ -149,6 +150,7 @@ class FaceFeatureExtractor:
         try:
             result = _SHARED_RUNTIME.detect(self._model_path, rgb)
         except Exception:
+            # One malformed frame must not kill the video worker; report it as a missing face.
             return self._absent_face_event(epoch=epoch, start_ns=t0)
 
         if result is None or not result.face_landmarks:
@@ -205,8 +207,10 @@ class FaceFeatureExtractor:
 
         bs = blendshapes or {}
         jaw_open = float(bs.get("jawOpen", 0.0))
-        lip_signal = max(jaw_open, mar * 0.85)
-        lip_var = self._update_lip_motion_variance(now_ns, lip_signal)
+        # Lip motion is tracked on the geometric mouth aspect ratio only: the jawOpen
+        # blendshape can sit well above zero on a closed mouth (beard, glasses, camera angle)
+        # and its frame-to-frame jitter would read as speech.
+        lip_var = self._update_lip_motion_variance(now_ns, mar)
 
         mouth_state = self.classify_mouth_state(
             jaw_open=jaw_open,
@@ -326,7 +330,10 @@ class FaceFeatureExtractor:
     ) -> MouthState:
         if lip_motion_variance >= self.config.lip_motion_var_threshold:
             return "actively_speaking"
-        if jaw_open >= self.config.jaw_open_threshold or mar >= self.config.mar_open_threshold:
+        # jawOpen alone is not trusted (see above): it counts only when the lips are visibly
+        # parted too, so a face whose resting jawOpen reads high still classifies as closed.
+        lips_parted = mar >= 0.5 * self.config.mar_open_threshold
+        if mar >= self.config.mar_open_threshold or (jaw_open >= self.config.jaw_open_threshold and lips_parted):
             return "mouth_open"
         return "mouth_closed"
 

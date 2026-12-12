@@ -10,10 +10,6 @@
   if (!canvas) return;
   const ctx = canvas.getContext("2d");
 
-  const eyesBadge = document.getElementById("avatar-eyes-badge");
-  const mouthBadge = document.getElementById("avatar-mouth-badge");
-  const testBtn = document.getElementById("btn-test-avatar");
-
   const ASSET_BASE = "/assets/avatar";
   const ASSET_KEYS = [
     "neutral",
@@ -108,8 +104,6 @@
     nextSaccadeAt: performance.now() + 4200,
     saccadeOffset: 0,
     bargeInFlashUntil: 0,
-    demoStartAt: -1,
-    demoDurationMs: 4000,
   };
 
   function triggerBlink(now) {
@@ -128,7 +122,7 @@
       const prev = state.agentState;
       state.agentState = nextState || "IDLE";
       if (state.agentState === "BARGE_IN" && prev !== "BARGE_IN") {
-        // Immediate <150ms mouth snap-closed + reactive blink + crimson aura flash
+        // Immediate <150ms mouth snap-closed + reactive blink + crimson glow flash
         state.liveRms = 0;
         state.smoothRms = 0;
         state.bargeInFlashUntil = performance.now() + 380;
@@ -159,56 +153,18 @@
     });
   }
 
-  if (testBtn) {
-    testBtn.addEventListener("click", () => {
-      state.demoStartAt = performance.now();
-      triggerBlink(state.demoStartAt + 1100);
-    });
-  }
-
-  function computeDemoOverrides(now) {
-    if (state.demoStartAt < 0) return null;
-    const elapsed = now - state.demoStartAt;
-    if (elapsed >= state.demoDurationMs) {
-      state.demoStartAt = -1;
-      return null;
-    }
-    const sec = elapsed / 1000.0;
-    let gaze = 0;
-    if (sec < 1.2) {
-      gaze = -Math.sin((sec / 1.2) * Math.PI * 0.5);
-    } else if (sec < 2.6) {
-      const t = (sec - 1.2) / 1.4;
-      gaze = -1 + 2 * t;
-    } else {
-      const t = (sec - 2.6) / 1.4;
-      gaze = 1 - t;
-    }
-    const syllable = Math.abs(Math.sin(sec * 11.5)) * 0.24 + Math.abs(Math.sin(sec * 5.2)) * 0.1;
-    const fadeTail = sec > 3.4 ? Math.max(0, (4.0 - sec) / 0.6) : 1.0;
-    if (Math.abs(sec - 3.1) < 0.02) {
-      triggerBlink(now);
-    }
-    return {
-      gaze,
-      rms: syllable * fadeTail,
-      tiltDeg: gaze * 2.2,
-      agentState: "AGENT_SPEAKING",
-    };
-  }
-
-  function renderFallbackOrb(cx, cy, radius, rms, activeState, now) {
+  function renderFallbackOrb(cx, cy, radius, rms, activeState) {
     const pulse = radius * 0.72 + rms * 28;
     const grad = ctx.createRadialGradient(cx, cy, 10, cx, cy, pulse + 30);
-    grad.addColorStop(0, activeState === "BARGE_IN" ? "rgba(239,68,68,0.85)" : "rgba(56,189,248,0.85)");
-    grad.addColorStop(0.6, "rgba(129,140,248,0.3)");
-    grad.addColorStop(1, "rgba(8,12,20,0)");
+    grad.addColorStop(0, activeState === "BARGE_IN" ? "rgba(248,113,113,0.8)" : "rgba(122,162,255,0.8)");
+    grad.addColorStop(0.6, "rgba(122,162,255,0.18)");
+    grad.addColorStop(1, "rgba(8,8,10,0)");
     ctx.fillStyle = grad;
     ctx.beginPath();
     ctx.arc(cx, cy, pulse + 30, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = "#e6eefc";
+    ctx.fillStyle = "#f0f0f3";
     const mh = 4 + rms * 24;
     ctx.beginPath();
     ctx.roundRect(cx - 24, cy + 10 - mh / 2, 48, mh, 7);
@@ -222,11 +178,10 @@
     const cy = h / 2;
     const frameRadius = Math.min(w, h) * 0.445;
 
-    const demo = computeDemoOverrides(now);
-    const activeState = demo ? demo.agentState : state.agentState;
-    const targetRms = demo ? demo.rms : state.liveRms;
-    const targetGaze = demo ? demo.gaze : state.targetGaze;
-    const targetTilt = demo ? demo.tiltDeg : state.targetTiltDeg;
+    const activeState = state.agentState;
+    const targetRms = state.liveRms;
+    const targetGaze = state.targetGaze;
+    const targetTilt = state.targetTiltDeg;
 
     // Spring-damped RMS smoothing (fast attack, natural decay, instant cutoff on barge-in)
     if (activeState === "BARGE_IN") {
@@ -237,11 +192,11 @@
     }
 
     // Idle micro-saccade when centered
-    if (!demo && now >= state.nextSaccadeAt) {
+    if (now >= state.nextSaccadeAt) {
       state.saccadeOffset = Math.abs(targetGaze) < 0.1 ? (Math.random() - 0.5) * 0.45 : 0;
       state.nextSaccadeAt = now + 3500 + Math.random() * 2500;
     }
-    const desiredGaze = Math.max(-1, Math.min(1, targetGaze + (demo ? 0 : state.saccadeOffset)));
+    const desiredGaze = Math.max(-1, Math.min(1, targetGaze + state.saccadeOffset));
     state.currentGaze += (desiredGaze - state.currentGaze) * 0.16;
     state.currentTiltDeg += (targetTilt - state.currentTiltDeg) * 0.12;
 
@@ -271,42 +226,27 @@
     // Compute mouth blend weights
     let mouthMidAlpha = 0;
     let mouthOpenAlpha = 0;
-    let mouthLabel = "Closed";
     if (effectiveRms > 0.18) {
       const t = Math.min(1, (effectiveRms - 0.18) / 0.18);
       mouthMidAlpha = Math.max(0, 1 - t);
       mouthOpenAlpha = t;
-      mouthLabel = "Open";
     } else if (effectiveRms > 0.04) {
       mouthMidAlpha = (effectiveRms - 0.04) / 0.14;
-      mouthLabel = "Mid";
     }
-
-    let eyeLabel = "Center";
-    if (blinkAlpha > 0.45) {
-      eyeLabel = "Blink";
-    } else if (state.currentGaze < -0.22) {
-      eyeLabel = "Left";
-    } else if (state.currentGaze > 0.22) {
-      eyeLabel = "Right";
-    }
-
-    if (eyesBadge) eyesBadge.textContent = `Eyes: ${eyeLabel}`;
-    if (mouthBadge) mouthBadge.textContent = `Mouth: ${mouthLabel}`;
 
     ctx.clearRect(0, 0, w, h);
 
-    // Aura glow behind portrait
+    // Glow behind portrait
     const isBargeFlash = now < state.bargeInFlashUntil || activeState === "BARGE_IN";
-    const auraColor = isBargeFlash
-      ? "rgba(239, 68, 68, 0.55)"
+    const glowColor = isBargeFlash
+      ? "rgba(248, 113, 113, 0.5)"
       : activeState === "AGENT_SPEAKING"
-      ? `rgba(34, 197, 94, ${0.28 + effectiveRms * 0.45})`
+      ? `rgba(74, 222, 128, ${0.24 + effectiveRms * 0.42})`
       : activeState === "USER_SPEAKING"
-      ? "rgba(56, 189, 248, 0.42)"
-      : "rgba(56, 189, 248, 0.16)";
+      ? "rgba(122, 162, 255, 0.38)"
+      : "rgba(122, 162, 255, 0.12)";
 
-    const auraGrad = ctx.createRadialGradient(
+    const glowGrad = ctx.createRadialGradient(
       cx,
       cy,
       frameRadius * 0.72,
@@ -314,15 +254,15 @@
       cy,
       frameRadius + 24 + effectiveRms * 12
     );
-    auraGrad.addColorStop(0, auraColor);
-    auraGrad.addColorStop(1, "rgba(8, 12, 20, 0)");
-    ctx.fillStyle = auraGrad;
+    glowGrad.addColorStop(0, glowColor);
+    glowGrad.addColorStop(1, "rgba(8, 8, 10, 0)");
+    ctx.fillStyle = glowGrad;
     ctx.beginPath();
     ctx.arc(cx, cy, frameRadius + 24 + effectiveRms * 12, 0, Math.PI * 2);
     ctx.fill();
 
     if (loadedCount < ASSET_KEYS.length || !images.neutral.complete) {
-      renderFallbackOrb(cx, cy, frameRadius, effectiveRms, activeState, now);
+      renderFallbackOrb(cx, cy, frameRadius, effectiveRms, activeState);
     } else {
       // 1) Composite base + independent eye & mouth regions onto 512x512 offscreen canvas
       compCtx.clearRect(0, 0, SRC_SIZE, SRC_SIZE);
@@ -371,8 +311,8 @@
       : activeState === "AGENT_SPEAKING"
       ? "#4ade80"
       : activeState === "USER_SPEAKING"
-      ? "#38bdf8"
-      : "#1e2d48";
+      ? "#7aa2ff"
+      : "#26262c";
     ctx.beginPath();
     ctx.arc(cx, cy, frameRadius, 0, Math.PI * 2);
     ctx.stroke();

@@ -1,4 +1,9 @@
-"""Dynamic visual buffering: 384x384 downscale, dHash + SSIM/motion gate, optional MobileCLIP2, ring buffer."""
+"""Dynamic visual keyframe gate: 384x384 downscale, dHash/SSIM/motion triage, MobileCLIP2 dedup.
+
+The cheap classical gate runs on the CPU as frames arrive and rejects the overwhelming majority
+of static webcam frames before any model work. MobileCLIP2 (CUDA) is only run for frames that
+already passed that gate, to suppress re-encodes of the same scene; its weights are optional.
+"""
 
 from __future__ import annotations
 
@@ -12,10 +17,11 @@ import numpy as np
 
 from backend.config import VisionConfig, resolve_repo_path
 from backend.core.events import KeyframeEvent
+from backend.gpu import create_gpu_session
 
 
 class DynamicVisualBuffer:
-    """Multi-stage CV gatekeeper reducing redundant visual frames/tokens by 85-95%."""
+    """Bounded ring buffer of salient keyframes, deduplicated before JPEG encoding."""
 
     def __init__(
         self,
@@ -40,26 +46,16 @@ class DynamicVisualBuffer:
             self._load_mobileclip_onnx()
 
     def _load_mobileclip_onnx(self) -> None:
+        # Optional second-stage semantic gate: without these weights the dHash/SSIM/motion gate
+        # still decides on its own, so vision keeps working on machines that skip the download.
         model_path = resolve_repo_path(self.config.mobileclip_model)
         if not model_path.is_file():
             return
-        try:
-            import onnxruntime as ort
-
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = 2
-            opts.log_severity_level = 3
-            sess = ort.InferenceSession(
-                str(model_path),
-                sess_options=opts,
-                providers=["CPUExecutionProvider"],
-            )
-            inputs = sess.get_inputs()
-            if inputs:
-                self._clip_session = sess
-                self._clip_input_name = inputs[0].name
-        except Exception:
-            self._clip_session = None
+        sess = create_gpu_session(model_path)
+        inputs = sess.get_inputs()
+        if inputs:
+            self._clip_session = sess
+            self._clip_input_name = inputs[0].name
 
     @property
     def frames_dropped(self) -> int:
@@ -157,6 +153,8 @@ class DynamicVisualBuffer:
         motion_energy = self.compute_motion_energy(gray, self._last_kept_gray)
         ssim_score = self.compute_ssim(gray, self._last_kept_gray)
 
+        # Any single cue is enough to keep a frame; they catch different changes (structure,
+        # global layout, local motion) and the later MobileCLIP check removes false positives.
         is_salient = (
             dhash_dist >= self.config.dhash_threshold
             or ssim_score < self.config.ssim_threshold
@@ -230,6 +228,7 @@ class DynamicVisualBuffer:
             ssim_score=round(float(ssim_score), 4),
             motion_energy=round(float(motion_energy), 4),
             semantic_similarity=(round(float(semantic_sim), 4) if semantic_sim is not None else None),
+            embedding=self._last_kept_embedding,
             estimated_tokens=self.config.kept_tokens_per_frame,
             drop_rate_pct=round(self.drop_rate_pct, 2),
             token_savings_pct=round(self.token_savings_pct, 2),
@@ -319,6 +318,7 @@ class DynamicVisualBuffer:
                 norm = float(np.linalg.norm(vec))
                 return vec / norm if norm > 1e-9 else None
             except Exception:
+                # Optional gate: a failed embedding must not stop keyframes from being kept
                 self._clip_session = None
                 return None
         return None

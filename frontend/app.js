@@ -1,8 +1,10 @@
 /**
- * Real-Time Multimodal Voice Agent Frontend Controller.
- * - Supports primary WebRTC (aiortc + RTCDataChannel) and Binary WebSocket fallback.
- * - Manages 16kHz capture AudioWorklet + 24kHz playback AudioWorklet (epoch guard & flush).
- * - Exposes window.AgentAvatarHooks for Wave 3 interactive 2D Avatar integration.
+ * Real-time multimodal voice agent frontend.
+ * - WebSocket (default) or WebRTC transport, selectable in Settings.
+ * - 16 kHz capture AudioWorklet, 24 kHz playback AudioWorklet with epoch-aware
+ *   barge-in flush and playback acknowledgements.
+ * - Telemetry HUD: face/gaze/mouth chips, frame filter, per-turn waterfall and
+ *   session percentiles from the backend `telemetry` summaries.
  */
 (() => {
   "use strict";
@@ -11,55 +13,65 @@
   const MSG_VIDEO_IN = 0x02;
   const MSG_AUDIO_OUT = 0x11;
 
-  // DOM Elements
-  const btnConnect = document.getElementById("btn-connect");
-  const btnStartInterview = document.getElementById("btn-start-interview");
-  const autoGreetToggle = document.getElementById("auto-greet-toggle");
-  const btnMute = document.getElementById("btn-mute");
-  const btnBargeIn = document.getElementById("btn-barge-in");
-  const btnClearLog = document.getElementById("btn-clear-log");
-  const transportSelect = document.getElementById("transport-select");
-  const engineSelect = document.getElementById("engine-select");
-  const bargeInSelect = document.getElementById("barge-in-select");
-  const speakerSafeToggle = document.getElementById("speaker-safe-toggle");
-  const deepseekReadyBadge = document.getElementById("deepseek-ready-badge");
-  const connBadge = document.getElementById("conn-badge");
-  const connDot = document.getElementById("connection-dot");
-  const micMeterFill = document.getElementById("mic-meter-fill");
-  const micRmsText = document.getElementById("mic-rms-text");
+  const DOM_THROTTLE_MS = 66; // ~15 Hz DOM writes; canvas keeps its own 60 fps loop
+  const WATERFALL_MAX_MS = 600;
+  const TTFAB_TARGET_MS = 500;
 
-  const webcamVideo = document.getElementById("webcam-video");
-  const faceOverlay = document.getElementById("face-overlay");
+  const $ = (id) => document.getElementById(id);
+
+  const btnConnect = $("btn-connect");
+  const btnMute = $("btn-mute");
+  const btnClearLog = $("btn-clear-log");
+  const transportSelect = $("transport-select");
+  const bargeInSelect = $("barge-in-select");
+  const speakerSafeToggle = $("speaker-safe-toggle");
+  const settingsDetails = $("settings");
+
+  const connBadge = $("conn-badge");
+  const bootStatus = $("boot-status");
+  const bootStatusText = $("boot-status-text");
+
+  const micMeterFill = $("mic-meter-fill");
+  const micRmsText = $("mic-rms-text");
+
+  const videoStage = document.querySelector(".video-stage");
+  const webcamVideo = $("webcam-video");
+  const faceOverlay = $("face-overlay");
   const faceCtx = faceOverlay.getContext("2d");
 
-  const vadCanvas = document.getElementById("vad-canvas");
+  const vadCanvas = $("vad-canvas");
   const vadCtx = vadCanvas.getContext("2d");
+  const vadStatePill = $("vad-state-pill");
+  const kpiVadProb = $("kpi-vad-prob");
 
-  const transcriptLog = document.getElementById("transcript-log");
-  const textTurnForm = document.getElementById("text-turn-form");
-  const textPromptInput = document.getElementById("text-prompt-input");
+  const transcriptLog = $("transcript-log");
+  const textTurnForm = $("text-turn-form");
+  const textPromptInput = $("text-prompt-input");
 
-  const cloudDrawer = document.getElementById("cloud-drawer");
-  const btnCloudDrawer = document.getElementById("btn-cloud-drawer");
-  const btnCloseCloud = document.getElementById("btn-close-cloud");
-  const btnSaveCloud = document.getElementById("btn-save-cloud");
-  const cloudKeyPill = document.getElementById("cloud-key-pill");
-  const cloudBaseUrlInput = document.getElementById("cloud-base-url");
-  const cloudModelInput = document.getElementById("cloud-model");
-  const cloudReasoningSelect = document.getElementById("cloud-reasoning-effort");
-  const cloudVoiceSelect = document.getElementById("cloud-voice-select");
-  const cloudApiKeyInput = document.getElementById("cloud-api-key");
-  const cloudVisionToggle = document.getElementById("cloud-vision-enabled");
+  const facePresentBadge = $("face-present-badge");
+  const gazeBadge = $("gaze-badge");
+  const mouthBadge = $("mouth-badge");
+  const speakerBadge = $("speaker-badge");
 
+  const waterfallImageTag = $("waterfall-image-tag");
+  const valTtfab = $("val-ttfab");
+  const statTtfabN = $("stat-ttfab-n");
+  const statTtfabText = $("stat-ttfab-text");
+  const statTtfabImage = $("stat-ttfab-image");
+  const statBargeN = $("stat-barge-n");
+  const kpiSuppressed = $("kpi-suppressed");
+  const kpiLastCutoff = $("kpi-last-cutoff");
+
+  // ---------------------------------------------------------------------------
   // State
+  // ---------------------------------------------------------------------------
+
   let connected = false;
   let connecting = false;
+  let backendReady = false;
   let muted = false;
   let activeEpoch = 0;
-  let currentPlayedMs = 0;
-  let currentAgentRms = 0;
   let currentAgentState = "IDLE";
-  let currentFaceState = null;
 
   let ws = null;
   let rtcPc = null;
@@ -71,21 +83,24 @@
   let playbackNode = null;
   let playbackMixDest = null;
   let videoTimer = null;
-  let videoSendCanvas = document.createElement("canvas");
-  let videoSendCtx = videoSendCanvas.getContext("2d");
+
+  const videoSendCanvas = document.createElement("canvas");
+  const videoSendCtx = videoSendCanvas.getContext("2d");
 
   const vadHistory = new Array(120).fill(0);
-  const transcriptNodes = new Map(); // epoch -> DOM element
-  let userSelectedEngine = false;
+  const transcriptNodes = new Map(); // "<role>:<epoch>" -> message element
+  let liveUserNode = null; // replaces the partial with the committed user turn
+
   let trackerTarget = null;
   let trackerSmooth = null;
-  let lastRmsDomAt = 0;
   let lastVadDomAt = 0;
   let lastFaceDomAt = 0;
   let lastMicDomAt = 0;
-  const DOM_THROTTLE_MS = 66; // ~15Hz DOM updates keep 60fps Canvas crisp
 
-  // Global Wave 3 Avatar Hooks
+  // ---------------------------------------------------------------------------
+  // Avatar hooks (consumed by avatar.js)
+  // ---------------------------------------------------------------------------
+
   const avatarListeners = {
     onAgentRms: [],
     onFaceState: [],
@@ -94,11 +109,9 @@
 
   window.AgentAvatarHooks = {
     onAgentRms(rms) {
-      currentAgentRms = rms;
       avatarListeners.onAgentRms.forEach((fn) => fn(rms));
     },
     onFaceState(faceState) {
-      currentFaceState = faceState;
       avatarListeners.onFaceState.forEach((fn) => fn(faceState));
     },
     onAgentState(state) {
@@ -106,38 +119,95 @@
       avatarListeners.onAgentState.forEach((fn) => fn(state));
     },
     subscribe(hookName, fn) {
-      if (avatarListeners[hookName]) {
-        avatarListeners[hookName].push(fn);
-      }
+      if (avatarListeners[hookName]) avatarListeners[hookName].push(fn);
     },
   };
 
   window.AgentRecorderBridge = {
     getSnapshot() {
       return {
-        connected,
-        engine: engineSelect ? engineSelect.value : "simulation",
-        bargeInMode: bargeInSelect ? bargeInSelect.value : "balanced",
-        activeEpoch,
         agentState: currentAgentState,
-        agentRms: currentAgentRms,
-        faceState: currentFaceState,
         micStream: mediaStream,
         playbackMixStream: playbackMixDest ? playbackMixDest.stream : null,
       };
     },
   };
 
-  function setConnectionUI(isConnected, label) {
-    connected = isConnected;
-    connBadge.textContent = label;
-    connBadge.className = `pill ${isConnected ? "pill-ok" : "pill-muted"}`;
-    connDot.classList.toggle("connected", isConnected);
-    btnConnect.textContent = isConnected ? "Disconnect" : "Connect";
-    if (btnStartInterview) btnStartInterview.disabled = !isConnected;
-    btnMute.disabled = !isConnected;
-    btnBargeIn.disabled = !isConnected;
+  // ---------------------------------------------------------------------------
+  // Connection status
+  // ---------------------------------------------------------------------------
+
+  function setBootStatus(state, text) {
+    bootStatus.dataset.state = state;
+    bootStatusText.textContent = text;
   }
+
+  function setConnBadge(label, variant) {
+    connBadge.textContent = label;
+    connBadge.className = variant ? `status-pill status-${variant}` : "status-pill";
+  }
+
+  function refreshConnectButton() {
+    btnConnect.textContent = connected ? "End session" : connecting ? "Connecting…" : "Connect";
+    btnConnect.classList.toggle("btn-end", connected);
+    btnConnect.classList.toggle("btn-primary", !connected);
+    btnConnect.disabled = connecting || (!connected && !backendReady);
+  }
+
+  function setConnectedUI(isConnected) {
+    connected = isConnected;
+    if (!isConnected) muted = false;
+    btnMute.disabled = !isConnected;
+    btnMute.textContent = muted ? "Unmute" : "Mute";
+    btnMute.classList.toggle("is-active", isConnected && muted);
+    transportSelect.disabled = isConnected;
+    refreshConnectButton();
+  }
+
+  async function checkHealth() {
+    const controller = new AbortController();
+    const abortTimer = setTimeout(() => controller.abort(), 4000);
+    try {
+      const resp = await fetch("/api/health", {
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (!resp.ok) throw new Error(`health ${resp.status}`);
+      const data = await resp.json();
+      const ready = Boolean(data && data.prewarm && data.prewarm.done);
+      if (!ready) {
+        setBootStatus("warming", "Warming up GPU models…");
+        if (!connected) setConnBadge("WARMING", "warming");
+        return false;
+      }
+      if (!backendReady) {
+        backendReady = true;
+        refreshConnectButton();
+        if (!connected) setConnBadge("READY", "ready");
+      }
+      setBootStatus("ready", "GPU models ready");
+      return true;
+    } catch (_) {
+      if (!backendReady) {
+        setBootStatus("error", "Backend offline · retrying");
+        if (!connected) setConnBadge("OFFLINE");
+      }
+      return false;
+    } finally {
+      clearTimeout(abortTimer);
+    }
+  }
+
+  (async function pollHealth() {
+    // Gate Connect until the shared GPU models report ready. Stops once warm.
+    while (!(await checkHealth())) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  })();
+
+  // ---------------------------------------------------------------------------
+  // Control-plane send helpers
+  // ---------------------------------------------------------------------------
 
   function sendJsonControl(payload) {
     const raw = JSON.stringify(payload);
@@ -151,8 +221,7 @@
   function sendBinaryFrame(typeByte, epoch, payloadBytes) {
     const buf = new Uint8Array(5 + payloadBytes.byteLength);
     buf[0] = typeByte;
-    const view = new DataView(buf.buffer);
-    view.setUint32(1, epoch, true);
+    new DataView(buf.buffer).setUint32(1, epoch, true);
     buf.set(new Uint8Array(payloadBytes), 5);
 
     if (rtcDataChannel && rtcDataChannel.readyState === "open") {
@@ -162,97 +231,161 @@
     }
   }
 
-  async function setupAudioWorklets() {
+  // ---------------------------------------------------------------------------
+  // Media + worklets
+  // ---------------------------------------------------------------------------
+
+  const AUDIO_CONSTRAINTS = {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+    sampleRate: 16000,
+  };
+
+  const VIDEO_CONSTRAINTS = {
+    width: { ideal: 640 },
+    height: { ideal: 480 },
+    frameRate: { ideal: 15 },
+  };
+
+  async function acquireMedia() {
+    let stream = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: AUDIO_CONSTRAINTS,
+        video: VIDEO_CONSTRAINTS,
+      });
+    } catch (_) {
+      // Camera and mic can fail independently; keep whichever is available.
+      const tracks = [];
+      try {
+        const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: AUDIO_CONSTRAINTS });
+        tracks.push(...audioOnly.getAudioTracks());
+      } catch (_) {}
+      try {
+        const videoOnly = await navigator.mediaDevices.getUserMedia({ video: VIDEO_CONSTRAINTS });
+        tracks.push(...videoOnly.getVideoTracks());
+      } catch (_) {}
+      if (tracks.length > 0) stream = new MediaStream(tracks);
+    }
+
+    mediaStream = stream;
+    if (!stream) return;
+
+    webcamVideo.srcObject = stream;
+    const hasVideo = stream.getVideoTracks().length > 0;
+    videoStage.classList.toggle("has-video", hasVideo);
+    if (hasVideo) webcamVideo.play().catch(() => {});
+  }
+
+  async function setupPlayback() {
     playbackCtx = new AudioContext({ latencyHint: "interactive" });
     await playbackCtx.audioWorklet.addModule("/worklets/playback-processor.js");
     playbackNode = new AudioWorkletNode(playbackCtx, "playback-processor");
     playbackNode.connect(playbackCtx.destination);
+
     if (typeof playbackCtx.createMediaStreamDestination === "function") {
       playbackMixDest = playbackCtx.createMediaStreamDestination();
       playbackNode.connect(playbackMixDest);
     }
-    playbackNode.port.postMessage({ type: "set_epoch", epoch: activeEpoch });
 
-    playbackNode.port.onmessage = (ev) => {
-      const msg = ev.data;
+    playbackNode.port.postMessage({ type: "set_epoch", epoch: activeEpoch });
+    playbackNode.port.onmessage = (event) => {
+      const msg = event.data;
       if (!msg) return;
       if (msg.type === "rms") {
-        currentPlayedMs = msg.playedMs;
         window.AgentAvatarHooks.onAgentRms(msg.rms);
-        const now = performance.now();
-        if (now - lastRmsDomAt >= DOM_THROTTLE_MS) {
-          lastRmsDomAt = now;
-          document.getElementById("rms-badge").textContent = `RMS: ${msg.rms.toFixed(2)}`;
-          document.getElementById("played-ms-badge").textContent = `Played: ${Math.round(msg.playedMs)} ms`;
-        }
       } else if (msg.type === "ack") {
-        currentPlayedMs = msg.playedMs;
         sendJsonControl({ type: "playback_ack", epoch: msg.epoch, played_ms: msg.playedMs });
-      } else if (msg.type === "flushed") {
-        currentPlayedMs = msg.playedMs;
       }
     };
 
-    if (mediaStream) {
+    if (playbackCtx.state === "suspended") await playbackCtx.resume().catch(() => {});
+  }
+
+  async function setupCapture() {
+    if (!mediaStream || mediaStream.getAudioTracks().length === 0) return;
+    const micStream = new MediaStream(mediaStream.getAudioTracks());
+
+    let source;
+    try {
+      // Ask the browser for a native 16 kHz render; it band-limits better than
+      // the worklet's decimator. Fall back to the device rate when unsupported.
+      captureCtx = new AudioContext({ sampleRate: 16000 });
+      source = captureCtx.createMediaStreamSource(micStream);
+    } catch (_) {
+      if (captureCtx) captureCtx.close().catch(() => {});
       captureCtx = new AudioContext();
-      await captureCtx.audioWorklet.addModule("/worklets/capture-processor.js");
-      const src = captureCtx.createMediaStreamSource(mediaStream);
-      captureNode = new AudioWorkletNode(captureCtx, "capture-processor");
-      src.connect(captureNode);
-      captureNode.port.onmessage = (ev) => {
-        if (ev.data && ev.data.type === "audio_frame") {
-          const buf = ev.data.pcm16;
-          const now = performance.now();
-          if (micMeterFill && now - lastMicDomAt >= 50) {
-            lastMicDomAt = now;
-            const samples = new Int16Array(buf);
-            let sumSq = 0;
-            for (let i = 0; i < samples.length; i += 2) {
-              const s = samples[i] / 32768.0;
-              sumSq += s * s;
-            }
-            const rms = samples.length > 0 ? Math.sqrt(sumSq / Math.ceil(samples.length / 2)) : 0;
-            const pct = Math.min(100, Math.round(rms * 420));
-            micMeterFill.style.width = `${pct}%`;
-            if (micRmsText) micRmsText.textContent = rms.toFixed(3);
-          }
-          sendBinaryFrame(MSG_AUDIO_IN, activeEpoch, buf);
-        }
-      };
+      source = captureCtx.createMediaStreamSource(micStream);
     }
+
+    await captureCtx.audioWorklet.addModule("/worklets/capture-processor.js");
+    captureNode = new AudioWorkletNode(captureCtx, "capture-processor");
+    source.connect(captureNode);
+
+    captureNode.port.onmessage = (event) => {
+      const msg = event.data;
+      if (!msg || msg.type !== "audio_frame") return;
+
+      const buf = msg.pcm16;
+      const now = performance.now();
+      if (now - lastMicDomAt >= 50) {
+        lastMicDomAt = now;
+        const samples = new Int16Array(buf);
+        let sumSq = 0;
+        for (let i = 0; i < samples.length; i++) {
+          const s = samples[i] / 32768;
+          sumSq += s * s;
+        }
+        const rms = samples.length > 0 ? Math.sqrt(sumSq / samples.length) : 0;
+        micMeterFill.style.width = `${Math.min(100, Math.round(rms * 420))}%`;
+        micRmsText.textContent = rms.toFixed(3);
+      }
+
+      sendBinaryFrame(MSG_AUDIO_IN, activeEpoch, buf);
+    };
+
+    if (captureCtx.state === "suspended") await captureCtx.resume().catch(() => {});
   }
 
   function startVideoFramePump() {
     videoSendCanvas.width = 384;
     videoSendCanvas.height = 384;
-    let videoEncodingBusy = false;
+    let encoding = false;
+
     videoTimer = setInterval(() => {
-      if (!connected || videoEncodingBusy || !webcamVideo.videoWidth) return;
-      videoEncodingBusy = true;
+      if (!connected || encoding || !webcamVideo.videoWidth) return;
+      encoding = true;
       videoSendCtx.drawImage(webcamVideo, 0, 0, 384, 384);
       videoSendCanvas.toBlob(
         (blob) => {
           if (!blob || !connected) {
-            videoEncodingBusy = false;
+            encoding = false;
             return;
           }
-          blob.arrayBuffer().then((arr) => {
-            sendBinaryFrame(MSG_VIDEO_IN, activeEpoch, arr);
-            videoEncodingBusy = false;
-          }).catch(() => {
-            videoEncodingBusy = false;
-          });
+          blob
+            .arrayBuffer()
+            .then((arr) => {
+              sendBinaryFrame(MSG_VIDEO_IN, activeEpoch, arr);
+              encoding = false;
+            })
+            .catch(() => {
+              encoding = false;
+            });
         },
         "image/jpeg",
         0.68
       );
-    }, 220); // ~4.5fps async JPEG pump keeps 60fps canvas & avatar stutter-free
+    }, 220); // ~4.5 fps keyframe pump
   }
+
+  // ---------------------------------------------------------------------------
+  // Transports
+  // ---------------------------------------------------------------------------
 
   async function connectWebSocket() {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const url = `${proto}//${location.host}/ws/stream?profile=${encodeURIComponent(engineSelect.value)}`;
-    ws = new WebSocket(url);
+    ws = new WebSocket(`${proto}//${location.host}/ws/stream`);
     ws.binaryType = "arraybuffer";
 
     await new Promise((resolve, reject) => {
@@ -301,7 +434,7 @@
       }
     };
 
-    const dcReady = new Promise((resolve) => {
+    const channelReady = new Promise((resolve) => {
       if (rtcDataChannel.readyState === "open") {
         resolve();
         return;
@@ -327,124 +460,128 @@
       body: JSON.stringify({
         sdp: rtcPc.localDescription.sdp,
         type: rtcPc.localDescription.type,
-        profile: engineSelect.value,
       }),
     });
     if (!resp.ok) {
-      throw new Error(`WebRTC offer failed (${resp.status}); switch to WebSocket fallback`);
+      throw new Error(`WebRTC offer failed (${resp.status}); use the WebSocket transport`);
     }
     const answer = await resp.json();
     await rtcPc.setRemoteDescription(new RTCSessionDescription(answer));
-    await dcReady;
+    await channelReady;
   }
+
+  // ---------------------------------------------------------------------------
+  // Inbound messages
+  // ---------------------------------------------------------------------------
 
   function handleServerMessage(event) {
     if (event.data instanceof ArrayBuffer) {
       const view = new DataView(event.data);
       if (view.byteLength < 13) return;
-      const msgType = view.getUint8(0);
-      if (msgType === MSG_AUDIO_OUT) {
-        const epoch = view.getUint32(1, true);
-        if (epoch !== activeEpoch) {
-          // Drop stale zombie audio packet immediately
-          return;
-        }
-        const pcmBytes = event.data.slice(13);
-        if (playbackNode) {
-          playbackNode.port.postMessage(
-            { type: "audio_chunk", epoch, pcm24k: pcmBytes },
-            [pcmBytes]
-          );
-        }
+      if (view.getUint8(0) !== MSG_AUDIO_OUT) return;
+
+      const epoch = view.getUint32(1, true);
+      if (epoch !== activeEpoch) return; // stale packet from a flushed turn
+
+      const pcmBytes = event.data.slice(13);
+      if (playbackNode) {
+        playbackNode.port.postMessage(
+          { type: "audio_chunk", epoch, pcm24k: pcmBytes },
+          [pcmBytes]
+        );
       }
       return;
     }
 
     try {
-      const data = JSON.parse(event.data);
-      routeJsonMessage(data);
+      routeJsonMessage(JSON.parse(event.data));
     } catch (_) {
-      // Ignore malformed JSON
+      // Ignore malformed control frames.
     }
   }
 
   function routeJsonMessage(data) {
     switch (data.type) {
       case "epoch_sync":
-        if (typeof data.epoch === "number" && data.epoch !== activeEpoch) {
-          activeEpoch = data.epoch;
-          document.getElementById("epoch-badge").textContent = `Epoch: ${activeEpoch}`;
-          if (playbackNode) {
-            playbackNode.port.postMessage({ type: "set_epoch", epoch: activeEpoch });
-          }
-        }
+        adoptEpoch(data.epoch);
         break;
-
       case "vad":
         updateVadHud(data);
         break;
-
       case "face_state":
         updateFaceHud(data);
         break;
-
       case "speaker_id":
-        document.getElementById("speaker-badge").textContent =
-          `Speaker: ${data.status} (${Number(data.score || 0).toFixed(2)})`;
+        speakerBadge.textContent =
+          `Speaker: ${SPEAKER_LABELS[data.status] || data.status || "enrolling"}`;
+        speakerBadge.title = `Continuity score ${Number(data.score || 0).toFixed(2)}`;
         break;
-
       case "keyframe":
         updateKeyframeStrip(data);
         break;
-
       case "transcript":
         updateTranscript(data);
         break;
-
       case "user_transcript":
-        updateTranscript({
-          role: "user",
-          epoch: data.epoch || activeEpoch,
-          text: data.text || "",
-          is_delta: false,
-          interrupted: false,
-        });
+        updateUserPartial(data);
         break;
-
       case "stream_end":
-        if (playbackNode) {
-          playbackNode.port.postMessage({ type: "stream_end", epoch: data.epoch });
-        }
+        if (playbackNode) playbackNode.port.postMessage({ type: "stream_end", epoch: data.epoch });
         break;
-
       case "barge_in":
         handleServerBargeIn(data);
         break;
-
       case "telemetry":
         updateLatencyHud(data);
         break;
-
       case "agent_state":
         setAgentStatePill(data.state || "IDLE");
+        break;
+      default:
         break;
     }
   }
 
-  function setAgentStatePill(state) {
-    const el = document.getElementById("agent-state-pill");
-    el.textContent = state;
-    const cls =
-      state === "AGENT_SPEAKING"
-        ? "pill-ok"
-        : state === "BARGE_IN"
-        ? "pill-danger"
-        : state === "USER_SPEAKING"
-        ? "pill-accent"
-        : "pill-muted";
-    el.className = `pill ${cls}`;
-    window.AgentAvatarHooks.onAgentState(state);
+  function adoptEpoch(epoch) {
+    if (typeof epoch !== "number" || epoch === activeEpoch) return;
+    activeEpoch = epoch;
+    if (playbackNode) playbackNode.port.postMessage({ type: "set_epoch", epoch });
   }
+
+  function setAgentStatePill(state) {
+    const agentStatePill = $("agent-state-pill");
+    agentStatePill.textContent = String(state || "IDLE").replace(/_/g, " ");
+    const variant =
+      state === "AGENT_SPEAKING"
+        ? "chip-ok"
+        : state === "USER_SPEAKING"
+        ? "chip-accent"
+        : state === "BARGE_IN"
+        ? "chip-danger"
+        : "chip-muted";
+    agentStatePill.className = `chip ${variant}`;
+    window.AgentAvatarHooks.onAgentState(state || "IDLE");
+  }
+
+  function handleServerBargeIn(data) {
+    // epoch_sync normally arrives just before barge_in and has already adopted
+    // the new epoch; flush explicitly so buffered playback still ramps down.
+    if (typeof data.epoch === "number") {
+      activeEpoch = data.epoch;
+      if (playbackNode) playbackNode.port.postMessage({ type: "flush", epoch: activeEpoch });
+    }
+    if (typeof data.suppressed_false_barge_in === "number") {
+      kpiSuppressed.textContent = String(data.suppressed_false_barge_in);
+    }
+    if (typeof data.cutoff_latency_ms === "number" && data.stage === 1) {
+      kpiLastCutoff.textContent = `${data.cutoff_latency_ms.toFixed(1)} ms`;
+    }
+    setAgentStatePill("BARGE_IN");
+  }
+
+  // ---------------------------------------------------------------------------
+  // HUD: VAD + face
+  // ---------------------------------------------------------------------------
 
   function updateVadHud(data) {
     const prob = Number(data.probability || 0);
@@ -455,11 +592,30 @@
     if (now - lastVadDomAt < DOM_THROTTLE_MS) return;
     lastVadDomAt = now;
 
-    document.getElementById("kpi-vad-prob").textContent = prob.toFixed(2);
-    const pill = document.getElementById("vad-state-pill");
-    pill.textContent = data.state || "IDLE";
-    pill.className = `pill ${data.is_speech ? "pill-accent" : "pill-muted"}`;
+    kpiVadProb.textContent = prob.toFixed(2);
+    vadStatePill.textContent = String(data.state || "IDLE").replace(/_/g, " ");
+    vadStatePill.className = `chip ${data.is_speech ? "chip-accent" : "chip-muted"}`;
   }
+
+  const GAZE_LABELS = {
+    looking_at_camera: "camera",
+    user_away: "away",
+    looking_left: "left",
+    looking_right: "right",
+  };
+
+  const MOUTH_LABELS = {
+    mouth_closed: "closed",
+    mouth_open: "open",
+    actively_speaking: "speaking",
+  };
+
+  const SPEAKER_LABELS = {
+    same_speaker: "same",
+    uncertain: "uncertain",
+    different_speaker: "different",
+    enrolling: "enrolling",
+  };
 
   function updateFaceHud(data) {
     trackerTarget = data;
@@ -470,22 +626,41 @@
     lastFaceDomAt = now;
 
     const present = Boolean(data.face_present);
-    const badge = document.getElementById("face-present-badge");
-    badge.textContent = present ? "FACE LOCKED" : "NO FACE";
-    badge.className = `pill ${present ? "pill-ok" : "pill-muted"}`;
+    facePresentBadge.textContent = present ? "FACE LOCKED" : "NO FACE";
+    facePresentBadge.className = `chip ${present ? "chip-ok" : "chip-muted"}`;
 
-    document.getElementById("gaze-badge").textContent = `Gaze: ${data.gaze_direction || "user_away"}`;
-    document.getElementById("mouth-badge").textContent = `Mouth: ${data.mouth_state || "mouth_closed"}`;
-    document.getElementById("pose-yaw").textContent = `${Number(data.yaw || 0).toFixed(1)}°`;
-    document.getElementById("pose-pitch").textContent = `${Number(data.pitch || 0).toFixed(1)}°`;
-    document.getElementById("pose-roll").textContent = `${Number(data.roll || 0).toFixed(1)}°`;
-    document.getElementById("pose-mar").textContent =
+    const gaze = data.gaze_direction || "user_away";
+    const mouth = data.mouth_state || "mouth_closed";
+    gazeBadge.textContent = `Gaze: ${GAZE_LABELS[gaze] || gaze}`;
+    mouthBadge.textContent = `Mouth: ${MOUTH_LABELS[mouth] || mouth}`;
+
+    $("pose-yaw").textContent = `${Number(data.yaw || 0).toFixed(1)}°`;
+    $("pose-pitch").textContent = `${Number(data.pitch || 0).toFixed(1)}°`;
+    $("pose-roll").textContent = `${Number(data.roll || 0).toFixed(1)}°`;
+    $("pose-mar").textContent =
       `${Number(data.mar || 0).toFixed(2)} / ${Number(data.jaw_open || 0).toFixed(2)}`;
   }
 
-  function lerpVal(a, b, t) {
-    return a + (b - a) * t;
+  function resetFaceHud() {
+    facePresentBadge.textContent = "NO FACE";
+    facePresentBadge.className = "chip chip-muted";
+    gazeBadge.textContent = "Gaze: —";
+    mouthBadge.textContent = "Mouth: —";
+    speakerBadge.textContent = "Speaker: enrolling";
+    speakerBadge.title = "";
+    $("pose-yaw").textContent = "0.0°";
+    $("pose-pitch").textContent = "0.0°";
+    $("pose-roll").textContent = "0.0°";
+    $("pose-mar").textContent = "0.00 / 0.00";
+    vadStatePill.textContent = "IDLE";
+    vadStatePill.className = "chip chip-muted";
+    kpiVadProb.textContent = "0.00";
+    vadHistory.fill(0);
   }
+
+  // Face overlay smoothing: exponential landmark interpolation for a stable 60 fps HUD.
+
+  const lerpVal = (a, b, t) => a + (b - a) * t;
 
   function lerpPt(a, b, t) {
     if (!a) return b ? [b[0], b[1]] : null;
@@ -496,7 +671,7 @@
   function lerpBox(a, b, t) {
     if (!a) return b ? [...b] : null;
     if (!b) return [...a];
-    return [lerpVal(a[0], b[0], t), lerpVal(a[1], b[1], t), lerpVal(a[2], b[2], t), lerpVal(a[3], b[3], t)];
+    return [0, 1, 2, 3].map((i) => lerpVal(a[i], b[i], t));
   }
 
   function lerpPts(a, b, t) {
@@ -551,7 +726,7 @@
     let u = mirrored ? 1.0 - nx : nx;
     let v = ny;
 
-    // Match CSS object-fit: cover cropping if camera native aspect differs from 4:3 canvas
+    // Match the CSS object-fit: cover crop when the camera aspect differs from 4:3.
     const vw = webcamVideo.videoWidth;
     const vh = webcamVideo.videoHeight;
     if (vw > 0 && vh > 0) {
@@ -559,11 +734,9 @@
       const canvasAspect = cw / ch;
       if (Math.abs(videoAspect - canvasAspect) > 0.02) {
         if (videoAspect > canvasAspect) {
-          const scale = videoAspect / canvasAspect;
-          u = (u - 0.5) * scale + 0.5;
+          u = (u - 0.5) * (videoAspect / canvasAspect) + 0.5;
         } else {
-          const scale = canvasAspect / videoAspect;
-          v = (v - 0.5) * scale + 0.5;
+          v = (v - 0.5) * (canvasAspect / videoAspect) + 0.5;
         }
       }
     }
@@ -576,16 +749,15 @@
     faceCtx.clearRect(0, 0, cw, ch);
     if (!data) return;
 
-    const mirrored = getComputedStyle(webcamVideo).transform !== "none";
+    const mirrored = true; // #webcam-video is always scaleX(-1)
 
     if (!data.face_present) {
-      // Rose searching reticles when face is absent
       if (mediaStream) {
         faceCtx.save();
-        faceCtx.strokeStyle = "rgba(251, 113, 133, 0.75)";
-        faceCtx.lineWidth = 2;
+        faceCtx.strokeStyle = "rgba(248, 113, 113, 0.6)";
+        faceCtx.lineWidth = 1.5;
         const pad = 42;
-        const len = 24;
+        const len = 22;
         [
           [pad, pad, 1, 1],
           [cw - pad, pad, -1, 1],
@@ -598,9 +770,9 @@
           faceCtx.lineTo(x, y + sy * len);
           faceCtx.stroke();
         });
-        faceCtx.fillStyle = "rgba(251, 113, 133, 0.9)";
-        faceCtx.font = "600 12px Consolas, monospace";
-        faceCtx.fillText("SCANNING FACE...", pad + 8, pad + 18);
+        faceCtx.fillStyle = "rgba(248, 113, 113, 0.8)";
+        faceCtx.font = "600 11px Consolas, monospace";
+        faceCtx.fillText("SEARCHING FOR FACE", pad + 8, pad + 18);
         faceCtx.restore();
       }
       return;
@@ -608,22 +780,20 @@
 
     const mouthActive = data.mouth_state === "actively_speaking" || data.mouth_state === "mouth_open";
     const lookingAtCam = data.gaze_direction === "looking_at_camera";
-    const primaryColor = mouthActive ? "#34d399" : lookingAtCam ? "#38bdf8" : "#fbbf24";
+    const primaryColor = mouthActive ? "#4ade80" : lookingAtCam ? "#7aa2ff" : "#fbbf24";
 
     faceCtx.save();
 
-    // 1) Subtle key facial landmark dots
     if (Array.isArray(data.landmarks_subset) && data.landmarks_subset.length > 0) {
-      faceCtx.fillStyle = "rgba(148, 163, 184, 0.55)";
+      faceCtx.fillStyle = "rgba(160, 160, 175, 0.45)";
       data.landmarks_subset.forEach((pt) => {
         const [x, y] = mapTrackerPoint(pt[0], pt[1], mirrored);
         faceCtx.beginPath();
-        faceCtx.arc(x, y, 1.8, 0, Math.PI * 2);
+        faceCtx.arc(x, y, 1.5, 0, Math.PI * 2);
         faceCtx.fill();
       });
     }
 
-    // 2) Corner-bracket bounding box locked to bbox
     if (Array.isArray(data.bbox) && data.bbox.length === 4) {
       const [xA, yA] = mapTrackerPoint(data.bbox[0], data.bbox[1], mirrored);
       const [xB, yB] = mapTrackerPoint(data.bbox[2], data.bbox[3], mirrored);
@@ -631,12 +801,12 @@
       const y1 = Math.min(yA, yB) - 12;
       const x2 = Math.max(xA, xB) + 10;
       const y2 = Math.max(yA, yB) + 10;
-      const bLen = Math.max(14, Math.min(28, (x2 - x1) * 0.16));
+      const bLen = Math.max(14, Math.min(26, (x2 - x1) * 0.16));
 
       faceCtx.strokeStyle = primaryColor;
       faceCtx.shadowColor = primaryColor;
-      faceCtx.shadowBlur = 8;
-      faceCtx.lineWidth = 2.5;
+      faceCtx.shadowBlur = 6;
+      faceCtx.lineWidth = 2;
       [
         [x1, y1, 1, 1],
         [x2, y1, -1, 1],
@@ -651,45 +821,42 @@
       });
       faceCtx.shadowBlur = 0;
 
-      // Mini HUD tag on top-left corner of face box
-      faceCtx.font = "600 11px Consolas, monospace";
+      faceCtx.font = "600 10px Consolas, monospace";
       const tagText = mouthActive ? "SPEAKING" : lookingAtCam ? "GAZE LOCK" : "AWAY";
-      faceCtx.fillStyle = "rgba(8, 12, 20, 0.78)";
-      faceCtx.fillRect(x1, Math.max(4, y1 - 18), 76, 15);
+      faceCtx.fillStyle = "rgba(6, 6, 7, 0.8)";
+      faceCtx.fillRect(x1, Math.max(4, y1 - 17), 76, 14);
       faceCtx.fillStyle = primaryColor;
-      faceCtx.fillText(tagText, x1 + 5, Math.max(15, y1 - 7));
+      faceCtx.fillText(tagText, x1 + 5, Math.max(15, y1 - 6));
     }
 
-    // 3) Eye & iris tracking crosshairs
     const drawEyeCrosshair = (eyePt, irisPt) => {
       if (!eyePt && !irisPt) return;
       const target = irisPt || eyePt;
       const [ix, iy] = mapTrackerPoint(target[0], target[1], mirrored);
       if (eyePt) {
         const [ex, ey] = mapTrackerPoint(eyePt[0], eyePt[1], mirrored);
-        faceCtx.strokeStyle = "rgba(56, 189, 248, 0.65)";
-        faceCtx.lineWidth = 1.25;
+        faceCtx.strokeStyle = "rgba(122, 162, 255, 0.55)";
+        faceCtx.lineWidth = 1.2;
         faceCtx.beginPath();
-        faceCtx.arc(ex, ey, 10, 0, Math.PI * 2);
+        faceCtx.arc(ex, ey, 9, 0, Math.PI * 2);
         faceCtx.stroke();
       }
-      faceCtx.strokeStyle = "#38bdf8";
-      faceCtx.lineWidth = 1.5;
+      faceCtx.strokeStyle = "#7aa2ff";
+      faceCtx.lineWidth = 1.4;
       faceCtx.beginPath();
-      faceCtx.moveTo(ix - 5, iy);
-      faceCtx.lineTo(ix + 5, iy);
-      faceCtx.moveTo(ix, iy - 5);
-      faceCtx.lineTo(ix, iy + 5);
+      faceCtx.moveTo(ix - 4, iy);
+      faceCtx.lineTo(ix + 4, iy);
+      faceCtx.moveTo(ix, iy - 4);
+      faceCtx.lineTo(ix, iy + 4);
       faceCtx.stroke();
-      faceCtx.fillStyle = "#e0f2fe";
+      faceCtx.fillStyle = "#dfe8ff";
       faceCtx.beginPath();
-      faceCtx.arc(ix, iy, 2, 0, Math.PI * 2);
+      faceCtx.arc(ix, iy, 1.8, 0, Math.PI * 2);
       faceCtx.fill();
     };
     drawEyeCrosshair(data.left_eye, data.left_iris);
     drawEyeCrosshair(data.right_eye, data.right_iris);
 
-    // 4) Live 3D head-pose / gaze direction vector arrow projecting from nose_tip
     const anchor = data.nose_tip || [0.5, 0.5];
     const [nx, ny] = mapTrackerPoint(anchor[0], anchor[1], mirrored);
     const yawSign = mirrored ? -1 : 1;
@@ -699,30 +866,31 @@
     const ty = ny + dy;
 
     faceCtx.strokeStyle = primaryColor;
-    faceCtx.lineWidth = 2.2;
+    faceCtx.lineWidth = 1.8;
     faceCtx.beginPath();
     faceCtx.moveTo(nx, ny);
     faceCtx.lineTo(tx, ty);
     faceCtx.stroke();
 
-    const ang = Math.atan2(ty - ny, tx - nx);
+    const angle = Math.atan2(ty - ny, tx - nx);
     if (Math.hypot(dx, dy) > 6) {
       faceCtx.fillStyle = primaryColor;
       faceCtx.beginPath();
       faceCtx.moveTo(tx, ty);
-      faceCtx.lineTo(tx - 8 * Math.cos(ang - 0.45), ty - 8 * Math.sin(ang - 0.45));
-      faceCtx.lineTo(tx - 8 * Math.cos(ang + 0.45), ty - 8 * Math.sin(ang + 0.45));
+      faceCtx.lineTo(tx - 8 * Math.cos(angle - 0.45), ty - 8 * Math.sin(angle - 0.45));
+      faceCtx.lineTo(tx - 8 * Math.cos(angle + 0.45), ty - 8 * Math.sin(angle + 0.45));
       faceCtx.closePath();
       faceCtx.fill();
     }
 
-    // 5) Live lip polygon + mouth bounding box + jaw-open meter bar
     const pulse = mouthActive ? 0.65 + 0.35 * Math.sin((now || 0) * 0.015) : 0.7;
-    const mouthColor = mouthActive ? `rgba(52, 211, 153, ${pulse})` : "rgba(100, 116, 139, 0.75)";
+    const mouthColor = mouthActive
+      ? `rgba(74, 222, 128, ${pulse})`
+      : "rgba(120, 120, 135, 0.75)";
 
     if (Array.isArray(data.mouth_points) && data.mouth_points.length >= 3) {
       faceCtx.strokeStyle = mouthColor;
-      faceCtx.lineWidth = mouthActive ? 2 : 1.3;
+      faceCtx.lineWidth = mouthActive ? 2 : 1.2;
       faceCtx.beginPath();
       data.mouth_points.forEach((pt, idx) => {
         const [mx, my] = mapTrackerPoint(pt[0], pt[1], mirrored);
@@ -742,270 +910,231 @@
       const mh = Math.max(10, Math.abs(myB - myA) + 8);
 
       faceCtx.strokeStyle = mouthColor;
-      faceCtx.lineWidth = 1.25;
+      faceCtx.lineWidth = 1.2;
       faceCtx.strokeRect(mx1, my1, mw, mh);
 
-      // Vertical jaw_open meter bar next to mouth box
       const barX = mx1 + mw + 5;
       const barH = Math.max(18, mh);
       const jawFill = Math.max(0, Math.min(1, Number(data.jaw_open || 0) * 1.8));
-      faceCtx.fillStyle = "rgba(15, 23, 42, 0.85)";
-      faceCtx.fillRect(barX, my1, 4, barH);
-      faceCtx.fillStyle = mouthActive ? "#34d399" : "#64748b";
-      const fillH = jawFill * barH;
-      faceCtx.fillRect(barX, my1 + barH - fillH, 4, fillH);
+      faceCtx.fillStyle = "rgba(17, 17, 20, 0.9)";
+      faceCtx.fillRect(barX, my1, 3, barH);
+      faceCtx.fillStyle = mouthActive ? "#4ade80" : "#5c5c66";
+      faceCtx.fillRect(barX, my1 + barH - jawFill * barH, 3, jawFill * barH);
     }
 
     faceCtx.restore();
   }
 
+  // ---------------------------------------------------------------------------
+  // HUD: frame filter + conversation
+  // ---------------------------------------------------------------------------
+
   function updateKeyframeStrip(data) {
-    document.getElementById("kpi-drop-pct").textContent = `${Number(data.drop_rate_pct || 0).toFixed(1)}%`;
-    document.getElementById("kpi-token-savings").textContent = `${Number(data.token_savings_pct || 0).toFixed(1)}%`;
-    document.getElementById("visual-savings-pill").textContent =
-      `Tokens Saved: ${Number(data.token_savings_pct || 0).toFixed(1)}%`;
-    document.getElementById("kpi-frames-ratio").textContent =
-      `${data.frames_kept || 0} / ${data.frames_received || 0}`;
+    $("kpi-drop-pct").textContent = `${Number(data.drop_rate_pct || 0).toFixed(1)}%`;
+    $("kpi-token-savings").textContent = `${Number(data.token_savings_pct || 0).toFixed(1)}%`;
+    $("kpi-frames-ratio").textContent = `${data.frames_kept || 0} / ${data.frames_received || 0}`;
 
-    if (data.jpeg_b64) {
-      const strip = document.getElementById("keyframe-strip");
-      const empty = strip.querySelector(".empty-state");
-      if (empty) empty.remove();
+    if (!data.jpeg_b64) return;
+    const strip = $("keyframe-strip");
+    const empty = strip.querySelector(".empty-state");
+    if (empty) empty.remove();
 
-      const item = document.createElement("div");
-      item.className = "keyframe-item";
-      const img = document.createElement("img");
-      img.src = `data:image/jpeg;base64,${data.jpeg_b64}`;
-      const cap = document.createElement("span");
-      cap.textContent = `#${data.frame_id} dH:${data.dhash_distance}`;
-      item.appendChild(img);
-      item.appendChild(cap);
-      strip.prepend(item);
-      while (strip.children.length > 5) {
-        strip.removeChild(strip.lastChild);
-      }
-    }
+    const item = document.createElement("div");
+    item.className = "keyframe-item";
+    const img = document.createElement("img");
+    img.src = `data:image/jpeg;base64,${data.jpeg_b64}`;
+    img.alt = "Keyframe";
+    const caption = document.createElement("span");
+    caption.textContent = `#${data.frame_id} · d${data.dhash_distance}`;
+    item.append(img, caption);
+    strip.prepend(item);
+    while (strip.children.length > 5) strip.removeChild(strip.lastChild);
   }
 
-  function updateTranscript(data) {
-    const key = `${data.role}:${data.epoch}`;
-    let node = transcriptNodes.get(key);
-    if (!node) {
-      node = document.createElement("div");
-      node.className = `msg ${data.role === "user" ? "msg-user" : "msg-assistant"}`;
-      const roleEl = document.createElement("div");
-      roleEl.className = "msg-role";
-      roleEl.textContent = `${data.role} · epoch ${data.epoch}`;
-      const bodyEl = document.createElement("div");
-      bodyEl.className = "msg-body";
-      node.appendChild(roleEl);
-      node.appendChild(bodyEl);
-      transcriptLog.appendChild(node);
-      transcriptNodes.set(key, node);
-    }
+  function createMessageNode(role, partial) {
+    const node = document.createElement("div");
+    node.className =
+      `msg ${role === "user" ? "msg-user" : "msg-assistant"}` + (partial ? " msg-partial" : "");
+    const roleEl = document.createElement("div");
+    roleEl.className = "msg-role";
+    roleEl.textContent = role === "user" ? "You" : "Agent";
+    const bodyEl = document.createElement("div");
+    bodyEl.className = "msg-body";
+    node.append(roleEl, bodyEl);
+    transcriptLog.appendChild(node);
+    return node;
+  }
 
-    const bodyEl = node.querySelector(".msg-body");
-    if (data.is_delta) {
-      bodyEl.textContent += data.text || "";
-    } else {
-      bodyEl.textContent = data.text || "";
-    }
+  const messageBody = (node) => node.querySelector(".msg-body");
 
-    if (data.interrupted) {
-      node.classList.add("msg-interrupted");
-    }
+  function scrollTranscript() {
     transcriptLog.scrollTop = transcriptLog.scrollHeight;
   }
 
-  function handleServerBargeIn(data) {
-    if (typeof data.epoch === "number" && data.epoch > activeEpoch) {
-      activeEpoch = data.epoch;
-      document.getElementById("epoch-badge").textContent = `Epoch: ${activeEpoch}`;
-      if (playbackNode) {
-        playbackNode.port.postMessage({ type: "flush", epoch: activeEpoch });
-      }
+  function markInterrupted(node) {
+    node.classList.add("msg-interrupted");
+    const roleEl = node.querySelector(".msg-role");
+    if (!roleEl.querySelector(".interrupted-tag")) {
+      const tag = document.createElement("span");
+      tag.className = "interrupted-tag";
+      tag.textContent = "interrupted";
+      roleEl.appendChild(tag);
     }
-    if (typeof data.suppressed_false_barge_in === "number") {
-      document.getElementById("kpi-suppressed").textContent = String(data.suppressed_false_barge_in);
+  }
+
+  function updateUserPartial(data) {
+    // Partials stream while the user is still speaking; the final user
+    // transcript is reused by the canonical `transcript` message.
+    if (!liveUserNode) liveUserNode = createMessageNode("user", true);
+    messageBody(liveUserNode).textContent = data.text || "";
+    if (data.is_final) liveUserNode.classList.remove("msg-partial");
+    scrollTranscript();
+  }
+
+  function updateTranscript(data) {
+    const isUser = data.role === "user";
+
+    if (isUser && liveUserNode) {
+      const key = `user:${data.epoch}`;
+      const node = liveUserNode;
+      liveUserNode = null;
+      node.classList.remove("msg-partial");
+      messageBody(node).textContent = data.text || "";
+      transcriptNodes.set(key, node);
+      if (data.interrupted) markInterrupted(node);
+      scrollTranscript();
+      return;
     }
-    if (typeof data.cutoff_latency_ms === "number" && data.stage === 1) {
-      document.getElementById("kpi-last-cutoff").textContent = `${data.cutoff_latency_ms.toFixed(1)} ms`;
+
+    const key = `${isUser ? "user" : "assistant"}:${data.epoch}`;
+    let node = transcriptNodes.get(key);
+    if (!node) {
+      node = createMessageNode(isUser ? "user" : "assistant", false);
+      transcriptNodes.set(key, node);
     }
-    setAgentStatePill("BARGE_IN");
+
+    const body = messageBody(node);
+    if (data.is_delta) body.textContent += data.text || "";
+    // An empty interrupted reply means the user cut in before any of it was heard
+    else body.textContent = data.text || (data.interrupted ? "…" : "");
+
+    if (data.interrupted) markInterrupted(node);
+    scrollTranscript();
+  }
+
+  // ---------------------------------------------------------------------------
+  // HUD: latency + stats
+  // ---------------------------------------------------------------------------
+
+  function setBar(barId, valueId, ms) {
+    const bar = $(barId);
+    const value = $(valueId);
+    if (typeof ms !== "number" || !Number.isFinite(ms)) {
+      bar.style.width = "0%";
+      value.textContent = "—";
+      return;
+    }
+    value.textContent = `${ms.toFixed(1)} ms`;
+    const pct = Math.max(ms > 0 ? 1.5 : 0, Math.min(100, (ms / WATERFALL_MAX_MS) * 100));
+    bar.style.width = `${pct}%`;
+  }
+
+  function statEntry(metrics, name) {
+    const metric = metrics && metrics[name];
+    if (!metric || !Number(metric.count)) return { count: 0, metric: null };
+    return { count: Number(metric.count), metric };
+  }
+
+  function setStat(id, entry, field, colorize) {
+    const el = $(id);
+    const value = entry.metric ? entry.metric[field] : null;
+    const valid = typeof value === "number" && Number.isFinite(value);
+    el.textContent = valid ? `${value.toFixed(1)} ms` : "—";
+    if (colorize) {
+      el.classList.toggle("is-ok", valid && value < TTFAB_TARGET_MS);
+      el.classList.toggle("is-warn", valid && value >= TTFAB_TARGET_MS);
+    }
+  }
+
+  function formatSplit(label, entry) {
+    const value = entry.metric ? entry.metric.p50 : null;
+    if (!entry.count || typeof value !== "number" || !Number.isFinite(value)) {
+      return `${label} P50 — · n = ${entry.count}`;
+    }
+    return `${label} P50 ${value.toFixed(1)} ms · n = ${entry.count}`;
   }
 
   function updateLatencyHud(data) {
-    const setBar = (barId, valId, ms, maxMs) => {
-      if (typeof ms !== "number") return;
-      document.getElementById(valId).textContent = `${ms.toFixed(1)} ms`;
-      const pct = Math.max(2, Math.min(100, (ms / maxMs) * 100));
-      document.getElementById(barId).style.width = `${pct}%`;
-    };
-    setBar("wf-vad", "val-vad", data.vad_ms, 50);
-    setBar("wf-eou", "val-eou", data.eou_ms, 150);
-    setBar("wf-vlm", "val-vlm", data.vlm_ttft_ms, 350);
-    setBar("wf-tts", "val-tts", data.tts_ttfa_ms, 300);
-    setBar("wf-ttfab", "val-ttfab", data.ttfab_ms, 600);
+    setBar("wf-vad", "val-vad", data.vad_ms);
+    setBar("wf-eou", "val-eou", data.eou_ms);
+    setBar("wf-vlm", "val-vlm", data.vlm_ttft_ms);
+    setBar("wf-tts", "val-tts", data.tts_ttfa_ms);
+    setBar("wf-ttfab", "val-ttfab", data.ttfab_ms);
+
+    const ttfab = data.ttfab_ms;
+    const hasTtfab = typeof ttfab === "number" && Number.isFinite(ttfab);
+    valTtfab.classList.toggle("is-ok", hasTtfab && ttfab < TTFAB_TARGET_MS);
+    valTtfab.classList.toggle("is-warn", hasTtfab && ttfab >= TTFAB_TARGET_MS);
+
+    waterfallImageTag.classList.toggle("hidden", !data.image_attached);
 
     const metrics = data.summary && data.summary.metrics;
-    if (metrics) {
-      if (metrics.ttfab_ms) {
-        document.getElementById("kpi-ttfab-p").textContent =
-          `${metrics.ttfab_ms.p50.toFixed(1)} / ${metrics.ttfab_ms.p95.toFixed(1)} ms`;
-      }
-      if (metrics.barge_in_cutoff_ms) {
-        document.getElementById("kpi-barge-p").textContent =
-          `${metrics.barge_in_cutoff_ms.p50.toFixed(1)} / ${metrics.barge_in_cutoff_ms.p95.toFixed(1)} ms`;
-      }
-    }
+    const ttfabEntry = statEntry(metrics, "ttfab_ms");
+    const bargeEntry = statEntry(metrics, "barge_in_cutoff_ms");
+    const textEntry = statEntry(metrics, "ttfab_text_ms");
+    const imageEntry = statEntry(metrics, "ttfab_image_ms");
+
+    statTtfabN.textContent = `n = ${ttfabEntry.count}`;
+    setStat("stat-ttfab-p50", ttfabEntry, "p50", true);
+    setStat("stat-ttfab-p90", ttfabEntry, "p90");
+    setStat("stat-ttfab-p95", ttfabEntry, "p95");
+    statTtfabText.textContent = formatSplit("Voice-only", textEntry);
+    statTtfabImage.textContent = formatSplit("With image", imageEntry);
+
+    statBargeN.textContent = `n = ${bargeEntry.count}`;
+    setStat("stat-barge-p50", bargeEntry, "p50");
+    setStat("stat-barge-p95", bargeEntry, "p95");
   }
 
-  function triggerClientBargeIn() {
-    const prevEpoch = activeEpoch;
-    activeEpoch += 1;
-    document.getElementById("epoch-badge").textContent = `Epoch: ${activeEpoch}`;
-    if (playbackNode) {
-      playbackNode.port.postMessage({ type: "flush", epoch: activeEpoch });
-    }
-    sendJsonControl({
-      type: "barge_in",
-      epoch: prevEpoch,
-      new_epoch: activeEpoch,
-      played_ms: currentPlayedMs,
-    });
-    setAgentStatePill("BARGE_IN");
-  }
-
-  function updateCloudUI(cloudInfo) {
-    if (!cloudInfo) return;
-    if (cloudInfo.base_url && cloudBaseUrlInput) {
-      cloudBaseUrlInput.value = cloudInfo.base_url;
-    }
-    if (cloudInfo.model && cloudModelInput) {
-      cloudModelInput.value = cloudInfo.model;
-    }
-    if (cloudInfo.reasoning_effort && cloudReasoningSelect) {
-      cloudReasoningSelect.value = cloudInfo.reasoning_effort;
-    }
-    if (typeof cloudInfo.vision_enabled === "boolean" && cloudVisionToggle) {
-      cloudVisionToggle.checked = cloudInfo.vision_enabled;
-    }
-    if (cloudVoiceSelect && cloudInfo.tts_backend) {
-      const val =
-        cloudInfo.tts_backend === "piper"
-          ? "piper:en_US-ryan-medium"
-          : `kokoro:${cloudInfo.tts_voice || "am_michael"}`;
-      const hasVoiceOpt = Array.from(cloudVoiceSelect.options).some((o) => o.value === val);
-      if (hasVoiceOpt) cloudVoiceSelect.value = val;
-    }
-    if (deepseekReadyBadge) {
-      const configured = Boolean(cloudInfo.api_key_set);
-      deepseekReadyBadge.classList.toggle("hidden", !configured);
-      deepseekReadyBadge.className = `pill ${configured ? "pill-ok" : "pill-muted hidden"}`;
-    }
-    if (cloudKeyPill) {
-      const configured = Boolean(cloudInfo.api_key_set);
-      cloudKeyPill.textContent = configured ? "Key Configured ✓" : "Not Configured";
-      cloudKeyPill.className = `pill ${configured ? "pill-ok" : "pill-muted"}`;
-    }
-  }
-
-  async function syncActiveEngineFromServer() {
-    try {
-      const resp = await fetch("/api/health");
-      if (!resp.ok) return;
-      const data = await resp.json();
-      if (data && data.cloud_api) {
-        updateCloudUI(data.cloud_api);
-      }
-      if (data && data.active_profile) {
-        const mappedProfile =
-          data.active_profile === "cloud_api" ? "deepseek_v4" : data.active_profile;
-        const hasOption = Array.from(engineSelect.options).some(
-          (opt) => opt.value === mappedProfile
-        );
-        if (hasOption) {
-          engineSelect.value = mappedProfile;
-        }
-        connBadge.title = `Active backend profile: ${mappedProfile}`;
-        if (!connected) {
-          connBadge.textContent = `READY (${mappedProfile.toUpperCase()})`;
-        }
-      }
-    } catch (_) {
-      // Ignore transient offline health probe error
-    }
-  }
+  // ---------------------------------------------------------------------------
+  // Connect / teardown
+  // ---------------------------------------------------------------------------
 
   async function connect() {
-    if (connecting || connected) return;
+    if (connected || connecting || !backendReady) return;
     connecting = true;
-    setConnectionUI(false, "CONNECTING...");
-    if (!userSelectedEngine) {
-      await syncActiveEngineFromServer();
-    }
-    try {
-      try {
-        mediaStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-            sampleRate: 16000,
-          },
-          video: {
-            width: { ideal: 640 },
-            height: { ideal: 480 },
-            frameRate: { ideal: 15 },
-          },
-        });
-        webcamVideo.srcObject = mediaStream;
-      } catch (_) {
-        // Allow headless / no-camera text-turn testing gracefully
-        mediaStream = null;
-      }
+    refreshConnectButton();
+    setConnBadge("CONNECTING", "connecting");
 
-      await setupAudioWorklets();
-      if (transportSelect.value === "webrtc") {
-        await connectWebRTC();
-      } else {
-        await connectWebSocket();
-      }
-      setConnectionUI(true, `LIVE (${transportSelect.value.toUpperCase()})`);
-      if (bargeInSelect) {
-        sendJsonControl({ type: "set_barge_in_sensitivity", mode: bargeInSelect.value });
-      }
-      if (speakerSafeToggle && speakerSafeToggle.checked) {
-        sendJsonControl({ type: "set_speaker_safe", enabled: true });
-      }
-      if (mediaStream) {
-        startVideoFramePump();
-      }
-      if (autoGreetToggle && autoGreetToggle.checked) {
-        sendJsonControl({ type: "start_interview" });
-      }
+    try {
+      await acquireMedia();
+      await setupPlayback();
+      await setupCapture();
+
+      if (transportSelect.value === "webrtc") await connectWebRTC();
+      else await connectWebSocket();
+
+      setConnectedUI(true);
+      setConnBadge(`LIVE · ${transportSelect.value === "webrtc" ? "WEBRTC" : "WS"}`, "live");
+
+      sendJsonControl({ type: "set_barge_in_sensitivity", mode: bargeInSelect.value });
+      sendJsonControl({ type: "set_speaker_safe", enabled: Boolean(speakerSafeToggle.checked) });
+      startVideoFramePump();
+      sendJsonControl({ type: "start_interview" }); // agent greets automatically
+      if (settingsDetails.open) settingsDetails.open = false;
     } catch (err) {
-      console.error(err);
-      await disconnect();
-      connBadge.textContent = "ERROR";
-      connBadge.className = "pill pill-danger";
+      console.error("Connection failed:", err);
+      await teardown();
+      setConnectedUI(false);
+      setAgentStatePill("IDLE");
+      setConnBadge("ERROR", "error");
     } finally {
       connecting = false;
+      refreshConnectButton();
     }
   }
 
-  async function disconnect() {
-    connected = false;
-    muted = false;
-    btnMute.textContent = "Mute Mic";
-    trackerTarget = null;
-    trackerSmooth = null;
-    lastRmsDomAt = 0;
-    lastVadDomAt = 0;
-    lastFaceDomAt = 0;
-    lastMicDomAt = 0;
-    if (micMeterFill) micMeterFill.style.width = "0%";
-    if (micRmsText) micRmsText.textContent = "0.000";
+  async function teardown() {
     if (videoTimer) {
       clearInterval(videoTimer);
       videoTimer = null;
@@ -1033,7 +1162,7 @@
       captureNode = null;
     }
     if (captureCtx) {
-      await captureCtx.close();
+      await captureCtx.close().catch(() => {});
       captureCtx = null;
     }
     if (playbackNode) {
@@ -1043,170 +1172,119 @@
     }
     playbackMixDest = null;
     if (playbackCtx) {
-      await playbackCtx.close();
+      await playbackCtx.close().catch(() => {});
       playbackCtx = null;
     }
     if (mediaStream) {
-      mediaStream.getTracks().forEach((t) => t.stop());
+      mediaStream.getTracks().forEach((track) => track.stop());
       mediaStream = null;
     }
     webcamVideo.srcObject = null;
-    setConnectionUI(false, "DISCONNECTED");
-    setAgentStatePill("IDLE");
+    videoStage.classList.remove("has-video");
+    faceCtx.clearRect(0, 0, faceOverlay.width, faceOverlay.height);
+
+    trackerTarget = null;
+    trackerSmooth = null;
+    lastMicDomAt = 0;
+    lastVadDomAt = 0;
+    lastFaceDomAt = 0;
+    micMeterFill.style.width = "0%";
+    micRmsText.textContent = "0.000";
+
+    window.AgentAvatarHooks.onAgentRms(0);
+    window.AgentAvatarHooks.onFaceState(null);
+    resetFaceHud();
   }
 
-  // Render Loop for VAD Waveform & Smooth 60fps Face Tracker (Avatar rendering is driven by avatar.js)
+  async function disconnect() {
+    await teardown();
+    setConnectedUI(false);
+    setAgentStatePill("IDLE");
+    setConnBadge(backendReady ? "READY" : "OFFLINE", backendReady ? "ready" : "");
+  }
+
+  // ---------------------------------------------------------------------------
+  // Visualizers (face overlay + VAD sparkline)
+  // ---------------------------------------------------------------------------
+
   function renderVisualizers(now) {
     stepFaceTrackerSmoothing();
-    if (trackerSmooth) {
-      drawFaceOverlay(trackerSmooth, now || performance.now());
-    }
+    if (trackerSmooth) drawFaceOverlay(trackerSmooth, now);
 
-    // VAD Waveform
     const vw = vadCanvas.width;
     const vh = vadCanvas.height;
     vadCtx.clearRect(0, 0, vw, vh);
-    vadCtx.strokeStyle = "#1e2d48";
+
+    vadCtx.strokeStyle = "#1b1b20";
+    vadCtx.lineWidth = 1;
     vadCtx.beginPath();
-    vadCtx.moveTo(0, vh * 0.5);
-    vadCtx.lineTo(vw, vh * 0.5);
+    vadCtx.moveTo(0, vh * 0.5 + 0.5);
+    vadCtx.lineTo(vw, vh * 0.5 + 0.5);
     vadCtx.stroke();
 
     const barW = vw / vadHistory.length;
-    vadHistory.forEach((p, idx) => {
-      const barH = Math.max(2, p * (vh - 14));
-      vadCtx.fillStyle = p >= 0.5 ? "#38bdf8" : "#475569";
-      vadCtx.fillRect(idx * barW, vh - barH - 4, Math.max(2, barW - 1), barH);
-    });
+    for (let i = 0; i < vadHistory.length; i++) {
+      const prob = vadHistory[i];
+      const barH = Math.max(1, prob * (vh - 10));
+      vadCtx.fillStyle = prob >= 0.5 ? "#7aa2ff" : "#34343c";
+      vadCtx.fillRect(i * barW, vh - barH - 2, Math.max(1, barW - 1), barH);
+    }
 
     requestAnimationFrame(renderVisualizers);
   }
   requestAnimationFrame(renderVisualizers);
 
-  // Event Listeners
+  // ---------------------------------------------------------------------------
+  // Events
+  // ---------------------------------------------------------------------------
+
   btnConnect.addEventListener("click", () => {
     if (connected) disconnect();
     else connect();
   });
 
   btnMute.addEventListener("click", () => {
+    if (!connected) return;
     muted = !muted;
-    btnMute.textContent = muted ? "Unmute Mic" : "Mute Mic";
-    if (captureNode) {
-      captureNode.port.postMessage({ type: "set_muted", muted });
-    }
+    btnMute.textContent = muted ? "Unmute" : "Mute";
+    btnMute.classList.toggle("is-active", muted);
+    if (captureNode) captureNode.port.postMessage({ type: "set_muted", muted });
   });
-
-  btnBargeIn.addEventListener("click", triggerClientBargeIn);
 
   btnClearLog.addEventListener("click", () => {
-    transcriptLog.innerHTML = "";
+    transcriptLog.replaceChildren();
     transcriptNodes.clear();
+    liveUserNode = null;
   });
 
-  engineSelect.addEventListener("change", async () => {
-    userSelectedEngine = true;
-    const profile = engineSelect.value;
-    if ((profile === "deepseek_v4" || profile === "cloud_api") && cloudDrawer) {
-      cloudDrawer.classList.remove("hidden");
-    }
+  bargeInSelect.addEventListener("change", () => {
+    if (connected) sendJsonControl({ type: "set_barge_in_sensitivity", mode: bargeInSelect.value });
+  });
+
+  speakerSafeToggle.addEventListener("change", () => {
     if (connected) {
-      sendJsonControl({ type: "set_engine", profile });
-    } else {
-      await fetch("/api/config/engine", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ profile }),
-      }).catch(() => {});
-      connBadge.textContent = `READY (${profile.toUpperCase()})`;
+      sendJsonControl({
+        type: "set_speaker_safe",
+        enabled: Boolean(speakerSafeToggle.checked),
+      });
     }
   });
 
-  if (btnStartInterview) {
-    btnStartInterview.addEventListener("click", () => {
-      if (connected) {
-        sendJsonControl({ type: "start_interview" });
-      }
-    });
-  }
-
-  if (bargeInSelect) {
-    bargeInSelect.addEventListener("change", () => {
-      if (connected) {
-        sendJsonControl({ type: "set_barge_in_sensitivity", mode: bargeInSelect.value });
-      }
-    });
-  }
-
-  if (speakerSafeToggle) {
-    speakerSafeToggle.addEventListener("change", () => {
-      if (connected) {
-        sendJsonControl({ type: "set_speaker_safe", enabled: Boolean(speakerSafeToggle.checked) });
-      }
-    });
-  }
-
-  if (btnCloudDrawer && cloudDrawer) {
-    btnCloudDrawer.addEventListener("click", () => {
-      cloudDrawer.classList.toggle("hidden");
-    });
-  }
-
-  if (btnCloseCloud && cloudDrawer) {
-    btnCloseCloud.addEventListener("click", () => {
-      cloudDrawer.classList.add("hidden");
-    });
-  }
-
-  if (btnSaveCloud) {
-    btnSaveCloud.addEventListener("click", async () => {
-      const voiceParts = cloudVoiceSelect
-        ? cloudVoiceSelect.value.split(":")
-        : ["kokoro", "am_michael"];
-      const payload = {
-        base_url: cloudBaseUrlInput ? cloudBaseUrlInput.value.trim() : undefined,
-        model: cloudModelInput ? cloudModelInput.value.trim() : undefined,
-        reasoning_effort: cloudReasoningSelect ? cloudReasoningSelect.value : "none",
-        vision_enabled: cloudVisionToggle ? Boolean(cloudVisionToggle.checked) : true,
-        tts_backend: voiceParts[0] || "kokoro",
-        tts_voice: voiceParts[1] || "am_michael",
-        activate: true,
-      };
-      const rawKey = cloudApiKeyInput ? cloudApiKeyInput.value.trim() : "";
-      if (rawKey) {
-        payload.api_key = rawKey;
-      }
-      try {
-        const resp = await fetch("/api/config/cloud", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        if (resp.ok) {
-          const data = await resp.json();
-          updateCloudUI(data.cloud_api);
-          userSelectedEngine = true;
-          const activeProf =
-            data.active_profile === "cloud_api" ? "deepseek_v4" : data.active_profile || "deepseek_v4";
-          engineSelect.value = activeProf;
-          if (cloudApiKeyInput) cloudApiKeyInput.value = "";
-          if (!connected) {
-            connBadge.textContent = `READY (${activeProf.toUpperCase()})`;
-          }
-        }
-      } catch (_) {
-        // Ignore network error
-      }
-    });
-  }
-
-  syncActiveEngineFromServer();
-
-  textTurnForm.addEventListener("submit", (e) => {
-    e.preventDefault();
+  textTurnForm.addEventListener("submit", (event) => {
+    event.preventDefault();
     const text = textPromptInput.value.trim();
     if (!text || !connected) return;
     textPromptInput.value = "";
     sendJsonControl({ type: "text_turn", text, epoch: activeEpoch });
+  });
+
+  document.addEventListener("click", (event) => {
+    if (settingsDetails.open && !settingsDetails.contains(event.target)) {
+      settingsDetails.open = false;
+    }
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && settingsDetails.open) settingsDetails.open = false;
   });
 })();

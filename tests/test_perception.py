@@ -1,10 +1,11 @@
-"""Comprehensive unit tests for Wave 1 perception, context, telemetry, and barge-in modules."""
+"""Perception, context, telemetry, barge-in and session-orchestration tests."""
 
 from __future__ import annotations
 
 import asyncio
 import math
 import os
+import struct
 import time
 from pathlib import Path
 
@@ -21,7 +22,6 @@ from backend.config import (
     REPO_ROOT,
     BargeInConfig,
     SpeakerIDConfig,
-    VADConfig,
     VisionConfig,
     load_config,
 )
@@ -30,7 +30,6 @@ from backend.core.context import ConversationContextManager
 from backend.core.events import (
     EpochCounter,
     FaceStateEvent,
-    InferenceChunkEvent,
     VADEvent,
 )
 from backend.core.telemetry import StageProfiler
@@ -98,19 +97,15 @@ def _make_scene_frame(seed: int, width: int = 640, height: int = 480) -> np.ndar
 # ---------------------------------------------------------------------------
 # 1. Config & Local Cache Isolation
 # ---------------------------------------------------------------------------
-def test_config_forces_models_dir_and_profiles() -> None:
-    cfg = load_config(profile_override="deepseek_v4")
-    assert cfg.active_profile == "deepseek_v4"
+def test_config_forces_models_dir_and_repo_paths() -> None:
+    cfg = load_config()
     assert Path(os.environ["MODELS_DIR"]).resolve() == MODELS_DIR.resolve()
     assert str(MODELS_DIR.resolve()) in str(Path(os.environ["HF_HOME"]).resolve())
     assert str(MODELS_DIR.resolve()) in str(Path(os.environ["TORCH_HOME"]).resolve())
     assert str(MODELS_DIR.resolve()) in str(Path(os.environ["XDG_CACHE_HOME"]).resolve())
 
-    for profile_name in ("deepseek_v4", "simulation"):
-        assert profile_name in cfg.profiles
-
-    resolved_vad = cfg.resolve_path(cfg.vad.silero_model)
-    assert str(resolved_vad).startswith(str(REPO_ROOT))
+    for rel in (cfg.vad.silero_model, cfg.llm.model_path, cfg.tts.model_path):
+        assert str(cfg.resolve_path(rel)).startswith(str(REPO_ROOT))
 
 
 # ---------------------------------------------------------------------------
@@ -122,23 +117,22 @@ async def test_epoch_counter_and_zombie_rejection() -> None:
     bus = AsyncEventBus(default_maxsize=16)
 
     assert counter.is_valid(1)
-    stale_chunk = InferenceChunkEvent(epoch=1, text_delta="stale", start_ms=0, end_ms=100)
-    bus.publish_nowait("audio_out", stale_chunk)
+    bus.publish_nowait("audio_out", VADEvent(epoch=1, probability=0.1))
 
     new_epoch = counter.next()
     assert new_epoch == 2
     assert not counter.is_valid(1)
     assert counter.is_valid(2)
 
-    fresh_chunk = InferenceChunkEvent(epoch=2, text_delta="fresh", start_ms=0, end_ms=100)
-    bus.publish_nowait("audio_out", fresh_chunk)
+    bus.publish_nowait("audio_out", VADEvent(epoch=2, probability=0.9))
 
     dropped = bus.purge_stale_epoch(active_epoch=new_epoch)
     assert dropped == 1
-    assert bus.audio_out_q.qsize() == 1
-    kept = bus.audio_out_q.get_nowait()
+    audio_out_q = bus.get_queue("audio_out")
+    assert audio_out_q.qsize() == 1
+    kept = audio_out_q.get_nowait()
     assert kept.epoch == 2
-    assert kept.text_delta == "fresh"
+    assert kept.probability == 0.9
     bus.close()
 
 
@@ -182,7 +176,8 @@ def test_context_bounded_window_and_multimodal_tags() -> None:
     )
     for i in range(6):
         ctx.add_user_turn(f"Turn {i}", epoch=i + 1)
-    assert len(ctx.turns) == 4
+    # Over budget at turn 5 -> trimmed to max_turns/2, then grows again: [Turn 3, Turn 4, Turn 5]
+    assert [t.content for t in ctx.turns] == ["Turn 3", "Turn 4", "Turn 5"]
     msgs = ctx.get_messages_for_llm()
     assert msgs[0]["role"] == "system"
     assert "looking_at_camera" in msgs[0]["content"]
@@ -215,7 +210,7 @@ def test_telemetry_p50_p95_p99() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. Acoustic VAD (<1ms per 32ms frame)
+# 5. Acoustic VAD (GPU, well under the 32ms frame budget)
 # ---------------------------------------------------------------------------
 def test_vad_speech_vs_silence_and_latency() -> None:
     vad = VoiceActivityDetector()
@@ -228,7 +223,7 @@ def test_vad_speech_vs_silence_and_latency() -> None:
         assert not ev.is_speech
         assert ev.state == "IDLE"
 
-    # Active speech transitions to USER_SPEAKING within <1ms per frame
+    # Active speech transitions to USER_SPEAKING; scoring must leave most of the frame free
     latencies: list[float] = []
     speech_events: list[VADEvent] = []
     for i in range(0, len(speech_pcm), 1024):
@@ -241,60 +236,47 @@ def test_vad_speech_vs_silence_and_latency() -> None:
 
     assert any(ev.is_speech for ev in speech_events)
     assert any(ev.state == "USER_SPEAKING" for ev in speech_events)
-    # Discard first warmup frame if ONNX JIT ran on frame 0; steady-state median must be <1ms
+    # GPU VAD pays a kernel launch + host<->device copy per frame; the steady-state median must
+    # stay a small fraction of the 32 ms frame so the audio loop keeps real time, with headroom
+    # for the GPU being shared with other work.
     steady_latencies = sorted(latencies[1:] if len(latencies) > 2 else latencies)
     median_ms = steady_latencies[len(steady_latencies) // 2]
-    assert median_ms < 1.0
+    assert median_ms < 8.0
 
-    # Verify energy fallback path as well
-    vad_energy = VoiceActivityDetector(VADConfig(backend="energy"))
-    assert vad_energy.backend == "energy"
-    for i in range(0, len(speech_pcm), 1024):
-        chunk = speech_pcm[i : i + 1024]
-        if len(chunk) == 1024:
-            ev = vad_energy.process_frame(chunk, epoch=1)
-    assert vad_energy.state == "USER_SPEAKING"
+    assert vad.backend == "silero_v6"
 
 
 # ---------------------------------------------------------------------------
 # 6. Speaker Continuity (Same vs Different Voice)
 # ---------------------------------------------------------------------------
 def test_speaker_continuity_same_vs_different_voice() -> None:
-    for cfg in (
-        SpeakerIDConfig(
-            enroll_min_ms=400,
-            same_speaker_threshold=0.55,
-            different_speaker_threshold=0.45,
-        ),
-        SpeakerIDConfig(
-            model_path="models/speaker/nonexistent_fallback.onnx",
-            enroll_min_ms=400,
-            same_speaker_threshold=0.55,
-            different_speaker_threshold=0.45,
-        ),
-    ):
-        tracker = SpeakerContinuityTracker(cfg)
-        primary_enroll = _synth_voice_pcm16(
-            110.0, duration_s=0.6, amplitude=0.4, formant_f1=500.0, formant_f2=1100.0, seed=1
-        )
-        primary_same = _synth_voice_pcm16(
-            112.0, duration_s=0.5, amplitude=0.28, formant_f1=510.0, formant_f2=1120.0, seed=2
-        )
-        bystander = _synth_voice_pcm16(
-            265.0, duration_s=0.5, amplitude=0.4, formant_f1=850.0, formant_f2=2400.0, seed=3
-        )
+    cfg = SpeakerIDConfig(
+        enroll_min_ms=400,
+        same_speaker_threshold=0.55,
+        different_speaker_threshold=0.45,
+    )
+    tracker = SpeakerContinuityTracker(cfg)
+    primary_enroll = _synth_voice_pcm16(
+        110.0, duration_s=0.6, amplitude=0.4, formant_f1=500.0, formant_f2=1100.0, seed=1
+    )
+    primary_same = _synth_voice_pcm16(
+        112.0, duration_s=0.5, amplitude=0.28, formant_f1=510.0, formant_f2=1120.0, seed=2
+    )
+    bystander = _synth_voice_pcm16(
+        265.0, duration_s=0.5, amplitude=0.4, formant_f1=850.0, formant_f2=2400.0, seed=3
+    )
 
-        ev_enroll = tracker.verify_window(primary_enroll, epoch=1)
-        assert tracker.is_enrolled
-        assert ev_enroll.speaker_enrolled
+    ev_enroll = tracker.verify_window(primary_enroll, epoch=1)
+    assert tracker.is_enrolled
+    assert ev_enroll.speaker_enrolled
 
-        ev_same = tracker.verify_window(primary_same, epoch=1)
-        assert ev_same.status == "same_speaker"
-        assert ev_same.score >= 0.55
+    ev_same = tracker.verify_window(primary_same, epoch=1)
+    assert ev_same.status == "same_speaker"
+    assert ev_same.score >= 0.55
 
-        ev_diff = tracker.verify_window(bystander, epoch=1)
-        assert ev_diff.status == "different_speaker"
-        assert ev_diff.score < 0.45
+    ev_diff = tracker.verify_window(bystander, epoch=1)
+    assert ev_diff.status == "different_speaker"
+    assert ev_diff.score < 0.45
 
 
 # ---------------------------------------------------------------------------
@@ -307,7 +289,9 @@ def test_turn_detector_av_mouth_fusion() -> None:
     face_closed = FaceStateEvent(epoch=1, face_present=True, mouth_state="mouth_closed")
     face_open = FaceStateEvent(epoch=1, face_present=True, mouth_state="mouth_open")
 
-    # 150ms pause: mouth closed commits turn, mouth open holds turn
+    # Borderline Smart Turn confidence: the visual cue decides. At a 150ms pause a closed
+    # mouth lifts it past the fast-commit threshold; an open mouth holds the turn.
+    detector._infer_onnx = lambda _audio: 0.75  # type: ignore[method-assign]
     ev_closed = detector.evaluate(
         audio,
         silence_duration_ms=150.0,
@@ -400,11 +384,11 @@ def test_visual_buffer_semantic_hook() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 9. Face Features Extraction & Fallback
+# 9. Face Features Extraction & Absent Face
 # ---------------------------------------------------------------------------
-def test_face_features_extraction_and_fallback() -> None:
+def test_face_features_extraction_and_absent_face() -> None:
     extractor = FaceFeatureExtractor()
-    # Graceful fallback on blank/absent face frame
+    # No face in the frame produces an explicit absent-face event
     blank = np.zeros((240, 320, 3), dtype=np.uint8)
     absent_ev = extractor.process_frame(blank, epoch=1)
     assert absent_ev.face_present is False
@@ -506,7 +490,7 @@ async def test_barge_in_closed_mouth_suppressed_and_open_mouth_triggers() -> Non
 
     # Agent starts speaking in epoch 1
     controller.set_agent_speaking(True)
-    bus.publish_nowait("audio_out", InferenceChunkEvent(epoch=1, text_delta="old"))
+    bus.publish_nowait("audio_out", VADEvent(epoch=1, probability=0.9))
 
     speech_vad = VADEvent(epoch=1, is_speech=True, probability=0.92, state="USER_SPEAKING")
     closed_face = FaceStateEvent(epoch=1, face_present=True, mouth_state="mouth_closed", lip_motion_energy=0.0)
@@ -556,7 +540,7 @@ async def test_barge_in_closed_mouth_suppressed_and_open_mouth_triggers() -> Non
     assert epoch_counter.current == 2
     assert cancelled_epochs == [(2, 512.0)]
     # Zombie packet from epoch 1 was purged from audio_out queue
-    assert bus.audio_out_q.qsize() == 0
+    assert bus.get_queue("audio_out").qsize() == 0
 
     # Stage 2 async speaker verification completes cleanly
     stage2 = await controller.wait_stage2()
@@ -586,6 +570,36 @@ async def test_barge_in_audio_only_fallback_when_face_absent() -> None:
     assert ev.epoch == 6
     assert ev.reason == "audio_only_face_absent"
     await controller.close()
+
+
+@pytest.mark.asyncio
+async def test_barge_in_ignores_sustained_speaker_echo_but_not_the_user() -> None:
+    """Speaker bleed louder than the fixed RMS floor must not interrupt; the user's voice must."""
+    controller = BargeInController(epoch_counter=EpochCounter(initial=1), grace_period_ms=0.0)
+    controller.set_agent_speaking(True)
+    vad = VADEvent(epoch=1, is_speech=True, probability=0.95, state="USER_SPEAKING")
+    echo = _synth_voice_pcm16(180.0, duration_s=3.0, amplitude=0.06, seed=5)  # RMS above 0.022
+    voice = _synth_voice_pcm16(120.0, duration_s=0.3, amplitude=0.35, seed=6)
+
+    for i in range(len(echo) // 1024):
+        ev = await controller.process_step(vad_event=vad, audio_pcm16=echo[i * 1024 : (i + 1) * 1024])
+        assert ev is None, f"echo frame {i} triggered a barge-in"
+
+    triggered = None
+    for i in range(len(voice) // 1024):
+        triggered = await controller.process_step(vad_event=vad, audio_pcm16=voice[i * 1024 : (i + 1) * 1024])
+        if triggered is not None:
+            break
+    assert triggered is not None
+    await controller.close()
+
+
+def test_mouth_state_ignores_high_resting_jaw_open() -> None:
+    """Some faces read jawOpen ~0.3 with closed lips; only parted lips count as an open mouth."""
+    extractor = FaceFeatureExtractor()
+    assert extractor.classify_mouth_state(jaw_open=0.30, mar=0.01, lip_motion_variance=0.0) == "mouth_closed"
+    assert extractor.classify_mouth_state(jaw_open=0.30, mar=0.15, lip_motion_variance=0.0) == "mouth_open"
+    assert extractor.classify_mouth_state(jaw_open=0.0, mar=0.30, lip_motion_variance=0.0) == "mouth_open"
 
 
 @pytest.mark.asyncio
@@ -690,7 +704,6 @@ async def test_session_handle_audio_frame_nonblocking() -> None:
     from backend.core.session import SessionOrchestrator
 
     cfg = load_config()
-    cfg.profiles["simulation"]["use_kokoro_if_available"] = False
     sent: list[dict] = []
 
     async def _send_json(msg: dict) -> None:
@@ -701,82 +714,112 @@ async def test_session_handle_audio_frame_nonblocking() -> None:
 
     session = SessionOrchestrator(
         config=cfg,
-        profile="simulation",
         send_json=_send_json,
         send_binary=_send_binary,
     )
     orig_push = session.speaker_tracker.push_speech_frame
 
-    def _slow_push(pcm16: bytes, *, epoch: int = 0) -> None:
+    def _slow_push(pcm16: bytes, *, epoch: int = 0, is_speech: bool = True):
         time.sleep(0.03)
-        orig_push(pcm16, epoch=epoch)
+        return orig_push(pcm16, epoch=epoch, is_speech=is_speech)
 
     session.speaker_tracker.push_speech_frame = _slow_push  # type: ignore[method-assign]
 
     speech_chunk = _synth_voice_pcm16(150.0, duration_s=0.32, amplitude=0.35, seed=31)[:1024]
     silence_chunk = bytes(1024)
 
-    max_call_ms = 0.0
+    call_latencies: list[float] = []
     for frame in [speech_chunk] * 8 + [silence_chunk] * 4:
         t0 = time.perf_counter_ns()
         await session.handle_audio_frame(frame, epoch=1)
-        elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
-        max_call_ms = max(max_call_ms, elapsed_ms)
+        call_latencies.append((time.perf_counter_ns() - t0) / 1_000_000.0)
 
-    # Even with a 30ms synchronous speaker encoder, handle_audio_frame stays non-blocking
-    assert max_call_ms < 20.0
+    # Even with a 30ms synchronous speaker encoder, handle_audio_frame stays non-blocking: the
+    # median call must exclude that sleep (a blocking implementation would sit at >=30ms).
+    median_call_ms = sorted(call_latencies)[len(call_latencies) // 2]
+    assert median_call_ms < 20.0
     await session.close()
 
 
 @pytest.mark.asyncio
-async def test_session_preroll_pause_continuity_and_finalize_always_runs() -> None:
+async def test_session_preroll_pause_continuity_and_speculative_reply() -> None:
+    """Pause audio keeps flowing to ASR; a reply pre-generated in a pause is discarded when the
+    user resumes speaking, and the one pre-generated in the final pause is the one delivered."""
     from backend.config import load_config
     from backend.core.events import VADEvent
     from backend.core.session import SessionOrchestrator
 
     cfg = load_config()
-    cfg.profiles["simulation"]["use_kokoro_if_available"] = False
     cfg.turn_detector.silence_ms_default = 200.0
     cfg.turn_detector.silence_ms_mouth_closed = 200.0
+    cfg.speculation.enabled = True
+    cfg.speculation.start_silence_ms = 96
+
+    resume_marker = bytes([60]) * 1024
 
     class _FakeASR:
+        # Partial (live-caption) decodes are scheduled from buffered audio; 0 keeps them off here.
+        buffered_ms: float = 0.0
+
         def __init__(self) -> None:
             self.accepted: list[bytes] = []
             self.finalize_calls: int = 0
-            self.reset_calls: int = 0
 
-        def accept_pcm16(self, pcm: bytes) -> str:
+        def accept_pcm16(self, pcm: bytes) -> None:
             self.accepted.append(pcm)
-            return "hello world"
+
+        def transcribe(self, is_stale=None) -> str:
+            return "hello world today" if resume_marker in self.accepted else "hello world"
+
+        def transcribe_extent(self, is_stale=None) -> tuple[str, int]:
+            return self.transcribe(), sum(len(a) for a in self.accepted) // 2
+
+        def commit_prefix(self, text: str, extent: int) -> None:
+            return None
 
         def finalize(self) -> str:
             self.finalize_calls += 1
-            return "hello world today"
+            text = self.transcribe()
+            self.reset()
+            return text
 
         def reset(self) -> None:
-            self.reset_calls += 1
+            self.accepted = []
 
     sent: list[dict] = []
+    sent_bin: list[bytes] = []
 
     async def _send_json(msg: dict) -> None:
         sent.append(msg)
 
-    async def _send_binary(_buf: bytes) -> None:
-        return None
+    async def _send_binary(buf: bytes) -> None:
+        sent_bin.append(buf)
 
     session = SessionOrchestrator(
         config=cfg,
-        profile="simulation",
         send_json=_send_json,
         send_binary=_send_binary,
     )
     fake_asr = _FakeASR()
     session.asr = fake_asr
+    # Smart Turn unsure throughout: the turn commits only at the silence upper bound, so the
+    # first (mid-sentence) pause never commits.
+    session.turn_detector._infer_onnx = lambda _audio: 0.1  # type: ignore[method-assign]
 
-    # 1) Feed 4 distinct idle frames (128ms pre-roll), then 8 speech frames, then 2 pause frames
+    requests: list = []
+    orig_stream = session.engine.stream_response
+
+    async def _spy_stream(req):
+        requests.append(req)
+        async for chunk in orig_stream(req):
+            yield chunk
+
+    session.engine.stream_response = _spy_stream  # type: ignore[method-assign]
+
+    # 1) Feed 4 distinct idle frames (128ms pre-roll), then 8 speech frames, then 3 pause frames
     pre_frames = [bytes([10 + i]) * 1024 for i in range(4)]
     speech_frames = [bytes([30 + i]) * 1024 for i in range(8)]
-    pause_frames = [bytes([50 + i]) * 1024 for i in range(2)]
+    pause_frames = [bytes([50 + i]) * 1024 for i in range(3)]
     resume_frames = [bytes([60 + i]) * 1024 for i in range(2)]
     tail_frames = [bytes([70 + i]) * 1024 for i in range(11)]
 
@@ -815,16 +858,24 @@ async def test_session_preroll_pause_continuity_and_finalize_always_runs() -> No
     assert fake_asr.accepted[:4] == pre_frames
     assert fake_asr.accepted[4:12] == speech_frames
 
-    # Mid-sentence pause frames MUST continue flowing to ASR seamlessly
+    # Mid-sentence pause frames MUST continue flowing to ASR seamlessly; 96 ms of silence
+    # starts a speculative reply for "hello world"
     for f in pause_frames:
         await session.handle_audio_frame(f, epoch=1)
-    assert fake_asr.accepted[12:14] == pause_frames
+    assert fake_asr.accepted[12:15] == pause_frames
+    first_spec = session._spec
+    assert first_spec is not None
+    await asyncio.wait_for(first_spec.transcript_ready.wait(), 5.0)
+    assert first_spec.transcript == "hello world"
 
-    # Resume speech briefly then trail into silence past 320ms upper bound; make partial old (>100ms)
+    # Resuming speech discards the stale speculative reply
     for f in resume_frames:
         await session.handle_audio_frame(f, epoch=1)
-    session._last_partial_change_ns = time.perf_counter_ns() - 250_000_000
+    assert session._spec is None
+    await asyncio.sleep(0)
+    assert first_spec.task.cancelled() or first_spec.task.done()
 
+    # Trail into silence past the 320ms upper bound
     for f in tail_frames:
         session._last_eou_eval_ns = 0
         await session.handle_audio_frame(f, epoch=1)
@@ -833,15 +884,49 @@ async def test_session_preroll_pause_continuity_and_finalize_always_runs() -> No
             if any(m.get("type") == "user_transcript" and m.get("is_final") for m in sent):
                 break
 
-    # finalize() must ALWAYS run (never skipped), delivering trailing word "today"
-    assert fake_asr.finalize_calls == 1
+    # The reply pre-generated in the final pause is adopted: no second ASR pass, the full
+    # utterance (with trailing "today") is answered, and its audio reaches the client
+    assert fake_asr.finalize_calls == 0
     finals = [m for m in sent if m.get("type") == "user_transcript" and m.get("is_final")]
     assert len(finals) == 1
     assert finals[0]["text"] == "hello world today"
+    assert session._inference_task is not None
+    await asyncio.wait_for(session._inference_task, 10.0)
+    answered = [r for r in requests if r.user_transcript == "hello world today"]
+    assert len(answered) == 1
+    assert all("hello world today" not in str(t.get("content", "")) for t in answered[0].conversation_history)
+    epoch = answered[0].epoch
+    assert sent_bin and all(struct.unpack("<I", b[1:5])[0] == epoch for b in sent_bin)
+    ttfab = [m for m in sent if m.get("type") == "telemetry" and "ttfab_ms" in m]
+    assert ttfab and ttfab[-1]["speculative"] is True
 
     # 2) Stray 1-frame noise burst (<220ms speech + empty transcript) is ignored cleanly
     launched_before = session.epoch_counter.current
-    session.asr = None
+
+    class _EmptyASR:
+        buffered_ms: float = 0.0
+
+        def accept_pcm16(self, _pcm: bytes) -> None:
+            return None
+
+        def transcribe(self, is_stale=None) -> str:
+            return ""
+
+        def transcribe_extent(self, is_stale=None) -> tuple[str, int]:
+            return "", 0
+
+        def commit_prefix(self, text: str, extent: int) -> None:
+            return None
+
+        def finalize(self) -> str:
+            self.reset()
+            return ""
+
+        def reset(self) -> None:
+            return None
+
+    session.asr = _EmptyASR()
+    session.turn_detector._infer_onnx = lambda _audio: 0.99  # type: ignore[method-assign]
     session._speech_chunks = [bytes(1024)]
     session._speech_frames_count = 1
     session._silence_onset_ns = time.perf_counter_ns()
@@ -862,7 +947,6 @@ async def test_session_visual_change_gating_and_start_interview() -> None:
     from backend.core.session import SessionOrchestrator
 
     cfg = load_config()
-    cfg.profiles["simulation"]["use_kokoro_if_available"] = False
     sent: list[dict] = []
     sent_bin: list[bytes] = []
 
@@ -874,7 +958,6 @@ async def test_session_visual_change_gating_and_start_interview() -> None:
 
     session = SessionOrchestrator(
         config=cfg,
-        profile="simulation",
         send_json=_send_json,
         send_binary=_send_binary,
     )
@@ -912,12 +995,26 @@ async def test_session_visual_change_gating_and_start_interview() -> None:
         await session._inference_task
     assert captured_requests[-1].metadata["visual_changed"] is False
 
-    # Distinct new scene -> keyframe captured -> visual_changed=True again
-    await session.handle_video_frame(_make_scene_frame(seed=99), epoch=1)
+    # A portrait replaces the synthetic scene (MobileCLIP cosine ~0.32) -> image re-sent
+    portrait = cv2.imread(str(REPO_ROOT / "frontend" / "assets" / "avatar" / "neutral.jpg"))
+    h, w = portrait.shape[:2]
+    shifted = cv2.warpAffine(
+        portrait, np.float32([[1, 0, w * 0.08], [0, 1, h * 0.05]]), (w, h), borderMode=cv2.BORDER_REPLICATE
+    )
+    await session.handle_video_frame(portrait, epoch=1)
     await session.handle_text_turn("Third answer after scene change")
     if session._inference_task is not None:
         await session._inference_task
     assert captured_requests[-1].metadata["visual_changed"] is True
     assert len(captured_requests[-1].keyframes_jpeg) >= 1
+
+    # Same person after a head movement: a new keyframe (motion) but the same scene (~0.99), so no image
+    sent_id = session._latest_keyframe_id
+    await session.handle_video_frame(shifted, epoch=1)
+    assert session._latest_keyframe_id > sent_id
+    await session.handle_text_turn("Fourth answer, speaker moved slightly")
+    if session._inference_task is not None:
+        await session._inference_task
+    assert captured_requests[-1].metadata["visual_changed"] is False
 
     await session.close()

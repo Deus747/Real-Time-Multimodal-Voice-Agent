@@ -1,9 +1,10 @@
-"""GPU, runtime provider, and self-contained local model cache diagnostic script."""
+"""GPU, runtime provider, llama-server, and self-contained local model cache diagnostic script."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -11,7 +12,12 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 MODELS_DIR = REPO_ROOT / "models"
+
+PARAKEET_DIR = MODELS_DIR / "asr" / "parakeet-tdt-0.6b-v3-onnx"
+MIN_LLAMA_BUILD = 13171
 
 
 def _enforce_local_env() -> dict[str, str]:
@@ -77,7 +83,7 @@ def check_runtime_packages() -> dict[str, Any]:
     except Exception as exc:
         info["onnxruntime"] = {"error": str(exc)}
 
-    for pkg in ("mediapipe", "sherpa_onnx", "kokoro_onnx", "aiortc", "fastapi", "httpx", "soundfile"):
+    for pkg in ("mediapipe", "onnx_asr", "kokoro_onnx", "aiortc", "fastapi", "httpx", "av"):
         try:
             mod = __import__(pkg)
             info[pkg] = getattr(mod, "__version__", "installed")
@@ -87,17 +93,23 @@ def check_runtime_packages() -> dict[str, Any]:
 
 
 def check_models_inventory() -> dict[str, Any]:
-    """Summarize files currently provisioned inside D:\\projects\\Wipro\\models\\."""
+    """Summarize files currently provisioned inside <repo_root>/models/."""
     expected = {
-        "vad": MODELS_DIR / "vad" / "silero_vad.onnx",
+        "silero_vad": MODELS_DIR / "vad" / "silero_vad.onnx",
         "face_landmarker": MODELS_DIR / "vision" / "face_landmarker.task",
+        "mobileclip2_s0": MODELS_DIR / "vision" / "mobileclip2_s0.onnx",
         "speaker_eres2netv2": MODELS_DIR / "speaker" / "3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx",
-        "smart_turn_v3": MODELS_DIR / "turn" / "smart_turn_v3.onnx",
+        "smart_turn_v3_gpu": MODELS_DIR / "turn" / "smart_turn_v3_gpu.onnx",
         "kokoro_onnx": MODELS_DIR / "tts" / "kokoro-v1.0.onnx",
         "kokoro_voices": MODELS_DIR / "tts" / "voices-v1.0.bin",
-        "piper_ryan": MODELS_DIR / "tts" / "piper" / "vits-piper-en_US-ryan-medium-int8" / "en_US-ryan-medium.onnx",
-        "parakeet_tdt": MODELS_DIR / "asr" / "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8" / "encoder.int8.onnx",
-        "zipformer_partials": MODELS_DIR / "asr" / "sherpa-onnx-streaming-zipformer-en-2023-06-26" / "tokens.txt",
+        "parakeet_config": PARAKEET_DIR / "config.json",
+        "parakeet_vocab": PARAKEET_DIR / "vocab.txt",
+        "parakeet_nemo128": PARAKEET_DIR / "nemo128.onnx",
+        "parakeet_decoder_joint": PARAKEET_DIR / "decoder_joint-model.onnx",
+        "parakeet_encoder": PARAKEET_DIR / "encoder-model.onnx",
+        "parakeet_encoder_data": PARAKEET_DIR / "encoder-model.onnx.data",
+        "lfm3_gguf_q8_0": MODELS_DIR / "lfm3" / "LFM3-VL-2B-Q8_0.gguf",
+        "lfm3_mmproj_f16": MODELS_DIR / "lfm3" / "mmproj-LFM3-VL-2B-F16.gguf",
     }
     inventory: dict[str, Any] = {}
     for key, path in expected.items():
@@ -109,6 +121,50 @@ def check_models_inventory() -> dict[str, Any]:
     return inventory
 
 
+def check_llama_server() -> dict[str, Any]:
+    """Resolve config.llm.llama_server_bin (or LLAMA_SERVER_BIN) and report its build."""
+    info: dict[str, Any] = {
+        "configured": None,
+        "env_LLAMA_SERVER_BIN": os.environ.get("LLAMA_SERVER_BIN", "").strip() or None,
+        "on_path": shutil.which("llama-server"),
+        "resolved": None,
+        "exists": False,
+        "build": None,
+        "min_build": MIN_LLAMA_BUILD,
+        "ok": False,
+    }
+    try:
+        from backend.config import get_config
+        from backend.inference.llama_server import resolve_llama_server_bin
+
+        config = get_config()
+        configured = str(config.llm.llama_server_bin or "")
+        info["configured"] = configured or None
+
+        resolved = resolve_llama_server_bin(configured)
+        if resolved is None:
+            return info
+        info["resolved"] = str(resolved)
+        info["exists"] = resolved.is_file()
+        if not info["exists"]:
+            return info
+
+        proc = subprocess.run(
+            [str(resolved), "--version"], capture_output=True, text=True, timeout=30, check=False
+        )
+        output = f"{proc.stdout}\n{proc.stderr}".strip()
+        info["version_output"] = output
+        match = re.search(r"build\s+(\d+)", output)
+        if match:
+            info["build"] = int(match.group(1))
+        info["ok"] = (
+            proc.returncode == 0 and info["build"] is not None and info["build"] >= MIN_LLAMA_BUILD
+        )
+    except Exception as exc:
+        info["error"] = str(exc)
+    return info
+
+
 def main() -> int:
     env_map = _enforce_local_env()
     report = {
@@ -116,6 +172,7 @@ def main() -> int:
         "local_env": env_map,
         "gpu": check_nvidia_smi(),
         "packages": check_runtime_packages(),
+        "llama_server": check_llama_server(),
         "models": check_models_inventory(),
     }
     print(json.dumps(report, indent=2))

@@ -1,0 +1,5 @@
+# Overlay merged over config/default.yaml when VOICE_AGENT_CONFIG points here (docker-compose).
+# The llama-lfm3 compose service hosts LFM3-VL-2B, so the backend connects instead of spawning it.
+llm:
+  base_url: "http://llama-lfm3:8081/v1"
+  autostart: false

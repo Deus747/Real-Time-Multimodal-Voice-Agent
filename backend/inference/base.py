@@ -1,16 +1,14 @@
-"""Abstract pluggable inference engine protocol and shared streaming helpers."""
+"""Inference engine interface, Kokoro GPU TTS, and streaming text/audio helpers."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
-import io
-import json
-import os
+import logging
 import re
 import threading
-import wave
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,23 +16,10 @@ from typing import Any
 
 import numpy as np
 
-from backend.config import MODELS_DIR, ensure_local_model_env, resolve_repo_path
+from backend.config import ensure_local_model_env, resolve_repo_path
+from backend.gpu import create_gpu_session
 
 ensure_local_model_env()
-
-
-def preload_cuda_onnx_dlls() -> None:
-    """Preload site-packages CUDA/cuDNN DLLs before any ORT InferenceSession initializes."""
-    try:
-        import onnxruntime as _ort
-
-        if hasattr(_ort, "preload_dlls"):
-            _ort.preload_dlls()
-    except Exception:
-        pass
-
-
-preload_cuda_onnx_dlls()
 
 OUTPUT_SAMPLE_RATE = 24000
 INPUT_SAMPLE_RATE = 16000
@@ -131,15 +116,6 @@ def resample_pcm16_hq(
     return np.clip(np.round(resampled), -32768, 32767).astype("<i2").tobytes()
 
 
-def resample_linear_pcm16(
-    pcm_bytes: bytes,
-    src_rate: int,
-    dst_rate: int = OUTPUT_SAMPLE_RATE,
-) -> bytes:
-    """Resample mono Int16 PCM bytes to dst_rate using windowed-sinc resampling."""
-    return resample_pcm16_hq(pcm_bytes, src_rate, dst_rate)
-
-
 def prepare_utterance_pcm24k(
     pcm24k_bytes: bytes,
     *,
@@ -165,35 +141,22 @@ def prepare_utterance_pcm24k(
     return float32_to_pcm16_bytes(samples)
 
 
-def pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = INPUT_SAMPLE_RATE) -> bytes:
-    """Wrap raw mono Int16 PCM bytes in a standard RIFF/WAV header."""
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(BYTES_PER_SAMPLE_INT16)
-        wf.setframerate(int(sample_rate))
-        wf.writeframes(pcm_bytes)
-    return buf.getvalue()
-
-
 def build_multimodal_messages(
     request: InferenceRequest,
     *,
     scene_note: str = "",
     include_images: bool = True,
 ) -> list[dict[str, Any]]:
-    """Build OpenAI-compatible multimodal chat messages from an InferenceRequest."""
-    system_parts = [request.system_prompt.strip()] if request.system_prompt else []
-    if request.face_state_summary:
-        system_parts.append(f"Live face/gaze state: {request.face_state_summary}")
-    if request.speaker_state_summary:
-        system_parts.append(f"Speaker continuity: {request.speaker_state_summary}")
-    if scene_note:
-        system_parts.append(f"[SCENE] {scene_note}")
+    """Build OpenAI-compatible multimodal chat messages from an InferenceRequest.
 
+    The system prompt and history stay byte-identical across turns so llama-server's prefix
+    cache (`cache_prompt`) hits. Per-turn live perception is appended after the transcript in
+    the final user message only, so the next turn's history (which stores the exact text sent
+    this turn) shares the prefix up to that point.
+    """
     messages: list[dict[str, Any]] = []
-    if system_parts:
-        messages.append({"role": "system", "content": "\n".join(system_parts)})
+    if request.system_prompt:
+        messages.append({"role": "system", "content": request.system_prompt.strip()})
 
     for turn in request.conversation_history:
         role = str(turn.get("role", "user"))
@@ -204,6 +167,15 @@ def build_multimodal_messages(
     user_text = request.user_transcript.strip()
     if not user_text:
         user_text = "Respond naturally to the user's spoken turn and live camera view."
+    live_parts: list[str] = []
+    if request.face_state_summary:
+        live_parts.append(f"face/gaze: {request.face_state_summary}")
+    if request.speaker_state_summary:
+        live_parts.append(f"speaker: {request.speaker_state_summary}")
+    if scene_note:
+        live_parts.append(f"scene: {scene_note}")
+    if live_parts:
+        user_text = f"{user_text}\n[Live context | {' | '.join(live_parts)}]"
 
     if include_images and request.keyframes_jpeg:
         parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
@@ -284,84 +256,43 @@ def slice_pcm_into_chunks(
     return chunks
 
 
-_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
-_THINK_UNCLOSED_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
+class StreamingBracketFilter:
+    """Drops short [bracketed meta text] from the token stream so it is never spoken.
 
+    Small models sometimes echo context markers such as "[interrupted by user]" or the
+    ~150-character "[Live context | ...]" tag. A bracket left open for more than `max_span`
+    characters is not a marker, so its text is released unchanged.
+    """
 
-def strip_thinking_tags(text: str) -> str:
-    """Remove any <think>...</think> blocks or unclosed <think> traces."""
-    if "<think" not in text.lower():
-        return text
-    cleaned = _THINK_BLOCK_RE.sub("", text)
-    cleaned = _THINK_UNCLOSED_RE.sub("", cleaned)
-    return cleaned.strip()
-
-
-class StreamingThinkFilter:
-    """Incremental token-stream filter that strips <think>...</think> tags with zero lag."""
-
-    _OPEN = "<think>"
-    _CLOSE = "</think>"
-
-    def __init__(self) -> None:
-        self._buf: str = ""
-        self._in_think: bool = False
+    def __init__(self, max_span: int = 240) -> None:
+        self.max_span = int(max_span)
+        self._held: list[str] = []
+        self._open = False
 
     def push(self, delta: str) -> str:
-        if not delta:
-            return ""
-        self._buf += delta
         out: list[str] = []
-
-        while self._buf:
-            lower = self._buf.lower()
-            if self._in_think:
-                idx = lower.find(self._CLOSE)
-                if idx != -1:
-                    self._buf = self._buf[idx + len(self._CLOSE) :]
-                    self._in_think = False
-                    continue
-                # Retain trailing partial </think> prefix only
-                keep = self._partial_suffix_len(lower, self._CLOSE)
-                self._buf = self._buf[-keep:] if keep else ""
-                break
-
-            idx = lower.find(self._OPEN)
-            if idx != -1:
-                if idx > 0:
-                    out.append(self._buf[:idx])
-                self._buf = self._buf[idx + len(self._OPEN) :]
-                self._in_think = True
-                continue
-
-            keep = self._partial_suffix_len(lower, self._OPEN)
-            if keep:
-                if len(self._buf) > keep:
-                    out.append(self._buf[:-keep])
-                    self._buf = self._buf[-keep:]
-                break
-
-            out.append(self._buf)
-            self._buf = ""
-            break
-
+        for ch in delta:
+            if self._open:
+                self._held.append(ch)
+                if ch == "]":
+                    self._held.clear()
+                    self._open = False
+                elif len(self._held) > self.max_span:
+                    out.extend(self._held)
+                    self._held.clear()
+                    self._open = False
+            elif ch == "[":
+                self._open = True
+                self._held.append(ch)
+            else:
+                out.append(ch)
         return "".join(out)
 
     def flush(self) -> str:
-        if self._in_think:
-            self._buf = ""
-            return ""
-        rem = self._buf
-        self._buf = ""
+        rem = "".join(self._held)
+        self._held.clear()
+        self._open = False
         return rem
-
-    @staticmethod
-    def _partial_suffix_len(text: str, tag: str) -> int:
-        max_k = min(len(text), len(tag) - 1)
-        for k in range(max_k, 0, -1):
-            if text.endswith(tag[:k]):
-                return k
-        return 0
 
 
 class ClauseSplitter:
@@ -426,127 +357,6 @@ class ClauseSplitter:
         return rem or None
 
 
-class PiperONNXSynthesizer:
-    """Fast local CPU Piper VITS INT8 ONNX synthesizer (~85-120ms per short clause)."""
-
-    _FALLBACK_DIR = "models/tts/piper/vits-piper-en_US-lessac-medium-int8"
-
-    def __init__(
-        self,
-        model_dir: str | Path = "models/tts/piper/vits-piper-en_US-ryan-medium-int8",
-        *,
-        num_threads: int = 4,
-        speed: float = 1.02,
-    ) -> None:
-        resolved = resolve_repo_path(model_dir)
-        if not self._find_model_pair(resolved)[0]:
-            fallback = resolve_repo_path(self._FALLBACK_DIR)
-            if self._find_model_pair(fallback)[0]:
-                resolved = fallback
-        self.model_dir: Path = resolved
-        onnx_file, meta_file = self._find_model_pair(self.model_dir)
-        self.onnx_path: Path = onnx_file if onnx_file else (self.model_dir / "en_US-ryan-medium.onnx")
-        self.meta_path: Path = meta_file if meta_file else (self.model_dir / "en_US-ryan-medium.onnx.json")
-        self.num_threads = int(num_threads)
-        self.speed = float(speed)
-
-        self._session: Any = None
-        self._phoneme_map: dict[str, list[int]] = {}
-        self._sample_rate: int = 22050
-        self._espeak: Any = None
-        self._has_sid: bool = False
-
-    @staticmethod
-    def _find_model_pair(directory: Path) -> tuple[Path | None, Path | None]:
-        if not directory.is_dir():
-            return None, None
-        for onnx_p in sorted(directory.glob("*.onnx")):
-            meta_p = Path(f"{onnx_p}.json")
-            if meta_p.is_file():
-                return onnx_p, meta_p
-        return None, None
-
-    @property
-    def is_available(self) -> bool:
-        return self.onnx_path.is_file() and self.meta_path.is_file()
-
-    @property
-    def is_loaded(self) -> bool:
-        return self._session is not None and self._espeak is not None
-
-    def load(self) -> bool:
-        if self.is_loaded:
-            return True
-        if not self.is_available:
-            return False
-        try:
-            import espeakng_loader
-            import onnxruntime as ort
-            from phonemizer.backend import EspeakBackend
-            from phonemizer.backend.espeak.wrapper import EspeakWrapper
-
-            EspeakWrapper.set_library(espeakng_loader.get_library_path())
-            EspeakWrapper.set_data_path(espeakng_loader.get_data_path())
-            self._espeak = EspeakBackend("en-us", preserve_punctuation=True, with_stress=True)
-
-            meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
-            self._phoneme_map = dict(meta.get("phoneme_id_map", {}))
-            self._sample_rate = int((meta.get("audio") or {}).get("sample_rate", 22050))
-
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = self.num_threads
-            opts.inter_op_num_threads = 1
-            opts.log_severity_level = 3
-            self._session = ort.InferenceSession(
-                str(self.onnx_path),
-                sess_options=opts,
-                providers=["CPUExecutionProvider"],
-            )
-            self._has_sid = any(inp.name == "sid" for inp in self._session.get_inputs())
-            self.synthesize_pcm24k("Ready.")
-            return True
-        except Exception:
-            self._session = None
-            self._espeak = None
-            return False
-
-    def synthesize_pcm24k(self, text: str) -> bytes:
-        if not self.is_loaded or not text.strip():
-            return b""
-        phonemized = self._espeak.phonemize([text], strip=True)
-        phonemes = phonemized[0] if phonemized else ""
-        if not phonemes:
-            return b""
-        pmap = self._phoneme_map
-        ids: list[int] = list(pmap.get("^", [1]))
-        pad = pmap.get("_", [0])
-        for ch in phonemes:
-            mapped = pmap.get(ch)
-            if mapped:
-                ids.extend(mapped)
-                ids.extend(pad)
-        ids.extend(pmap.get("$", [2]))
-        if len(ids) <= 2:
-            return b""
-
-        x = np.array([ids], dtype=np.int64)
-        xl = np.array([len(ids)], dtype=np.int64)
-        length_scale = 1.0 / max(0.5, min(2.0, self.speed))
-        scales = np.array([0.667, length_scale, 0.8], dtype=np.float32)
-        feeds: dict[str, Any] = {"input": x, "input_lengths": xl, "scales": scales}
-        if self._has_sid:
-            feeds["sid"] = np.array([0], dtype=np.int64)
-
-        raw_out = self._session.run(None, feeds)[0]
-        audio = np.atleast_1d(np.asarray(raw_out, dtype=np.float32).squeeze()).reshape(-1)
-        if audio.size == 0:
-            return b""
-        pcm = float32_to_pcm16_bytes(audio)
-        if self._sample_rate != OUTPUT_SAMPLE_RATE:
-            pcm = resample_pcm16_hq(pcm, self._sample_rate, OUTPUT_SAMPLE_RATE)
-        return prepare_utterance_pcm24k(pcm, peak_limit=0.88, fade_ms=3.0, sample_rate=OUTPUT_SAMPLE_RATE)
-
-
 def is_explicit_visual_query(text: str) -> bool:
     """Return True when the user explicitly asks to inspect the live camera frame."""
     if not text:
@@ -590,8 +400,24 @@ def downscale_keyframe_jpeg(jpeg_bytes: bytes, *, max_dim: int = 320, quality: i
     return jpeg_bytes
 
 
+_KOKORO_SHARED_LOCK = threading.Lock()
+# The shared Kokoro object owns one tokenizer and one ONNX session process-wide; serialize
+# synthesis so concurrent sessions cannot race the front end or interleave GPU work.
+_KOKORO_INFER_LOCK = threading.Lock()
+_KOKORO_SHARED: dict[tuple[str, str], tuple[Any, str]] = {}
+_KOKORO_WARMED: dict[tuple[str, str], set[int]] = {}
+# Kokoro is deterministic for (model, voice, speed, text): replies open with recurring clauses
+# ("Got it.", "That makes sense."), whose audio is reused instead of re-synthesized.
+_KOKORO_CLIP_CACHE: OrderedDict[tuple[str, str, float, str], bytes] = OrderedDict()
+_KOKORO_CLIP_CACHE_MAX = 512
+
+
 class KokoroONNXSynthesizer:
-    """Self-contained GPU-accelerated Kokoro v1.0 ONNX TTS synthesizer (am_michael default)."""
+    """Self-contained GPU-accelerated Kokoro v1.0 ONNX TTS synthesizer (am_michael default).
+
+    The ONNX session is shared process-wide, so per-session engines reuse one GPU copy and
+    one set of warmed cuDNN shapes.
+    """
 
     def __init__(
         self,
@@ -619,76 +445,95 @@ class KokoroONNXSynthesizer:
     def is_loaded(self) -> bool:
         return self._kokoro is not None
 
+    @property
+    def _shared_key(self) -> tuple[str, str]:
+        return (str(self.model_path), str(self.voices_path))
+
     def load(self) -> bool:
         with self._lock:
             if self.is_loaded:
                 return True
             if not self.is_available:
                 return False
-            try:
-                import onnxruntime as ort
-                from kokoro_onnx import Kokoro
+            with _KOKORO_SHARED_LOCK:
+                cached = _KOKORO_SHARED.get(self._shared_key)
+                if cached is not None:
+                    self._kokoro, self.active_provider = cached
+                    return True
+                loaded = self._load_session()
+                if loaded:
+                    _KOKORO_SHARED[self._shared_key] = (self._kokoro, self.active_provider)
+                    _KOKORO_WARMED.setdefault(self._shared_key, set())
+                return loaded
 
-                if hasattr(ort, "preload_dlls"):
-                    try:
-                        ort.preload_dlls()
-                    except Exception:
-                        pass
+    def warmup_token_lengths(self, max_tokens: int = 64) -> int:
+        """Run the model once per phoneme-token length 1..max_tokens (once per process).
 
-                avail = ort.get_available_providers()
-                candidate_chains: list[list[Any]] = []
-                if "CUDAExecutionProvider" in avail:
-                    candidate_chains.append(
-                        [
-                            (
-                                "CUDAExecutionProvider",
-                                {
-                                    "cudnn_conv_algo_search": "HEURISTIC",
-                                    "do_copy_in_default_stream": True,
-                                },
-                            ),
-                            "CPUExecutionProvider",
-                        ]
-                    )
-                if "DmlExecutionProvider" in avail:
-                    candidate_chains.append(["DmlExecutionProvider", "CPUExecutionProvider"])
-                candidate_chains.append(["CPUExecutionProvider"])
+        cuDNN builds convolution plans per input shape, so the first synthesis at a new shape
+        costs an extra ~100 ms on the GPU. Short opening clauses fall inside this range.
+        Returns the number of lengths warmed by this call.
+        """
+        if not self.is_loaded:
+            return 0
+        voice_style = self._kokoro.get_voice_style(self.voice)
+        warmed = 0
+        for length in range(1, int(max_tokens) + 1):
+            with _KOKORO_SHARED_LOCK:
+                done = length in _KOKORO_WARMED[self._shared_key]
+            if done:
+                continue
+            with _KOKORO_INFER_LOCK:
+                self._kokoro._infer(
+                    [50] * length, self._kokoro._style_for(voice_style, length), self.speed
+                )
+            with _KOKORO_SHARED_LOCK:
+                _KOKORO_WARMED[self._shared_key].add(length)
+            warmed += 1
+        return warmed
 
-                opts = ort.SessionOptions()
-                opts.log_severity_level = 3
+    def _load_session(self) -> bool:
+        """Load Kokoro on CUDA only (NHWC convolutions: ~30% faster on this decoder)."""
+        try:
+            from kokoro_onnx import Kokoro
 
-                for providers in candidate_chains:
-                    try:
-                        sess = ort.InferenceSession(
-                            str(self.model_path),
-                            sess_options=opts,
-                            providers=providers,
-                        )
-                        kokoro = Kokoro.from_session(sess, str(self.voices_path))
-                        # Smoke-test 1 clause to verify selected execution provider executes cleanly
-                        kokoro.create("Ready.", voice=self.voice, speed=self.speed, lang=self.lang)
-                        self._kokoro = kokoro
-                        loaded_providers = sess.get_providers()
-                        self.active_provider = str(loaded_providers[0]) if loaded_providers else "CPUExecutionProvider"
-                        return True
-                    except Exception:
-                        self._kokoro = None
-                        continue
-            except Exception:
-                self._kokoro = None
-                self.active_provider = "unavailable"
+            sess = create_gpu_session(self.model_path, prefer_nhwc="1")
+            kokoro = Kokoro.from_session(sess, str(self.voices_path))
+            kokoro.create("Ready.", voice=self.voice, speed=self.speed, lang=self.lang)
+        except Exception as exc:
+            logging.getLogger(__name__).error("Kokoro GPU load failed: %s", exc)
+            self._kokoro = None
+            self.active_provider = "unavailable"
             return False
+        self._kokoro = kokoro
+        self.active_provider = "CUDAExecutionProvider"
+        return True
 
     def synthesize_pcm24k(self, text: str, *, voice: str | None = None) -> bytes:
         if not self.is_loaded or not text.strip():
             return b""
         chosen_voice = (voice or self.voice or "am_michael").strip()
-        samples, sr = self._kokoro.create(
-            text,
-            voice=chosen_voice,
-            speed=self.speed,
-            lang=self.lang,
-        )
+        key = (str(self.model_path), chosen_voice, self.speed, " ".join(text.split()))
+        with _KOKORO_SHARED_LOCK:
+            hit = _KOKORO_CLIP_CACHE.get(key)
+            if hit is not None:
+                _KOKORO_CLIP_CACHE.move_to_end(key)
+                return hit
+        pcm = self._synthesize_uncached(text, chosen_voice)
+        if pcm:
+            with _KOKORO_SHARED_LOCK:
+                _KOKORO_CLIP_CACHE[key] = pcm
+                while len(_KOKORO_CLIP_CACHE) > _KOKORO_CLIP_CACHE_MAX:
+                    _KOKORO_CLIP_CACHE.popitem(last=False)
+        return pcm
+
+    def _synthesize_uncached(self, text: str, chosen_voice: str) -> bytes:
+        with _KOKORO_INFER_LOCK:
+            samples, sr = self._kokoro.create(
+                text,
+                voice=chosen_voice,
+                speed=self.speed,
+                lang=self.lang,
+            )
         arr = np.atleast_1d(np.asarray(samples, dtype=np.float32).squeeze()).reshape(-1)
         if arr.size == 0:
             return b""
@@ -704,14 +549,17 @@ class InferenceEngine(ABC):
     name: str = "base"
 
     def __init__(self) -> None:
-        ensure_local_model_env()
         self._cancelled_epochs: set[int] = set()
         self._cancel_events: dict[int, asyncio.Event] = {}
         self._active_abort_callbacks: dict[int, list[Any]] = {}
 
     def _ensure_epoch_state(self, epoch: int) -> asyncio.Event:
-        self._cancelled_epochs.discard(epoch)
         ev = asyncio.Event()
+        # `cancel(epoch)` may land before the engine task/generator first runs; start that
+        # stream already cancelled instead of dropping the cancellation on the floor.
+        if epoch in self._cancelled_epochs:
+            ev.set()
+            self._cancelled_epochs.discard(epoch)
         self._cancel_events[epoch] = ev
         self._active_abort_callbacks.setdefault(epoch, [])
         return ev
@@ -730,6 +578,10 @@ class InferenceEngine(ABC):
     @abstractmethod
     async def warmup(self) -> None:
         """Preload weights or probe local inference server before first turn."""
+
+    @abstractmethod
+    def synthesize_greeting(self, text: str, epoch: int = 0) -> AsyncIterator[AudioOutputChunk]:
+        """Stream a fixed text (the opening greeting) as audio chunks for the given epoch."""
 
     @abstractmethod
     def stream_response(self, request: InferenceRequest) -> AsyncIterator[AudioOutputChunk]:
@@ -758,13 +610,7 @@ class InferenceEngine(ABC):
         """Return engine readiness, active endpoint, and local cache info."""
 
     async def close(self) -> None:
-        """Release underlying HTTP/WebSocket clients."""
-        for epoch in list(self._active_abort_callbacks.keys()):
+        """Cancel every in-flight epoch; subclasses also release their HTTP clients."""
+        # Greeting streams have no abort callback, so include every live epoch event too.
+        for epoch in set(self._cancel_events) | set(self._active_abort_callbacks):
             await self.cancel(epoch)
-
-    @staticmethod
-    def local_env_summary() -> dict[str, str]:
-        return {
-            "MODELS_DIR": os.environ.get("MODELS_DIR", str(MODELS_DIR)),
-            "HF_HOME": os.environ.get("HF_HOME", str(MODELS_DIR / "hf_cache")),
-        }

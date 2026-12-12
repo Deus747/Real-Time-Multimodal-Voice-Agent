@@ -1,4 +1,8 @@
-"""FastAPI application exposing WebRTC (/webrtc/offer), WebSocket (/ws/stream), REST APIs, and HUD."""
+"""FastAPI app: WebRTC (/webrtc/offer) and WebSocket (/ws/stream) transports, health API, HUD.
+
+Each client connection gets its own `SessionOrchestrator`. GPU models are shared process-wide
+and warmed once at startup; sessions wait for that warmup so no user turn runs cold.
+"""
 
 from __future__ import annotations
 
@@ -7,138 +11,82 @@ import json
 import logging
 import os
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any
 
 import numpy as np
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from backend.config import MODELS_DIR, REPO_ROOT, ensure_local_model_env, load_config
+from backend.config import REPO_ROOT, ensure_local_model_env, load_config
 from backend.core.session import SessionOrchestrator
-from backend.inference import create_engine
+from backend.inference import warm_pipeline
+from backend.inference.llama_server import llama_server_healthy
 
 ensure_local_model_env()
 
 logger = logging.getLogger(__name__)
+# uvicorn configures only its own loggers; give the backend's per-turn [TURN] timing lines a handler
+if not logging.getLogger("backend").handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logging.getLogger("backend").addHandler(_handler)
+    logging.getLogger("backend").setLevel(logging.INFO)
 FRONTEND_DIR = REPO_ROOT / "frontend"
 
-_initial_cfg = load_config()
-_initial_cloud_prof = (
-    _initial_cfg.profiles.get("deepseek_v4")
-    or _initial_cfg.profiles.get("cloud_api")
-    or {}
-)
 app_state: dict[str, Any] = {
-    "config": _initial_cfg,
+    "config": load_config(),
     "peer_connections": set(),
     "sessions": set(),
-    "cloud_config": {
-        "api_key": os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("CLOUD_API_KEY") or "",
-        "base_url": str(
-            os.environ.get("CLOUD_API_BASE_URL")
-            or _initial_cloud_prof.get("base_url", "https://api.deepseek.com/v1")
-        ),
-        "model": str(
-            os.environ.get("CLOUD_API_MODEL")
-            or _initial_cloud_prof.get("model", "deepseek-flash")
-        ),
-        "reasoning_effort": str(
-            os.environ.get("CLOUD_API_REASONING_EFFORT")
-            or _initial_cloud_prof.get("reasoning_effort", "none")
-        ),
-        "vision_enabled": bool(_initial_cloud_prof.get("vision_enabled", True)),
-        "tts_backend": str(_initial_cloud_prof.get("tts_backend", "kokoro")),
-        "tts_voice": str(_initial_cloud_prof.get("tts_voice", "am_michael")),
-    },
+    # Startup warmup progress, exposed through /api/health
+    "prewarm": {"done": False},
 }
-
-
-class EngineSwitchRequest(BaseModel):
-    profile: str
-
-
-class CloudConfigRequest(BaseModel):
-    api_key: str | None = None
-    base_url: str | None = None
-    model: str | None = None
-    reasoning_effort: str | None = None
-    vision_enabled: bool | None = None
-    tts_backend: str | None = None
-    tts_voice: str | None = None
-    activate: bool = True
+# Set once GPU warmup has finished (or is disabled); new sessions wait on it
+_prewarm_done = asyncio.Event()
 
 
 class WebRTCOfferRequest(BaseModel):
     sdp: str
     type: str
-    profile: str | None = None
 
 
-def _masked_cloud_status() -> dict[str, Any]:
-    cloud = app_state["cloud_config"]
-    key_set = bool(str(cloud.get("api_key", "")).strip())
-    if not key_set:
-        try:
-            from backend.inference.cloud_api import CloudAPIEngine
-
-            key_set = any(
-                bool(CloudAPIEngine._resolve_setting(k))
-                for k in ("DEEPSEEK_API_KEY", "CLOUD_API_KEY")
-            )
-        except Exception:
-            pass
-    return {
-        "api_key_set": key_set,
-        "base_url": str(cloud.get("base_url", "https://api.deepseek.com/v1")),
-        "model": str(cloud.get("model", "deepseek-flash")),
-        "reasoning_effort": str(cloud.get("reasoning_effort", "none")),
-        "vision_enabled": bool(cloud.get("vision_enabled", True)),
-        "tts_backend": str(cloud.get("tts_backend", "kokoro")),
-        "tts_voice": str(cloud.get("tts_voice", "am_michael")),
-    }
+async def _prewarm_pipeline() -> None:
+    """Run the shared GPU warmup once, then release the sessions waiting on `_prewarm_done`."""
+    status = app_state["prewarm"]
+    t0 = asyncio.get_running_loop().time()
+    try:
+        status.update(await warm_pipeline(app_state["config"]))
+    finally:
+        status["done"] = True
+        status["seconds"] = round(asyncio.get_running_loop().time() - t0, 1)
+        _prewarm_done.set()
+        logger.info("Pipeline prewarm finished: %s", status)
 
 
-def _apply_cloud_to_engine(engine: Any) -> None:
-    cloud = app_state["cloud_config"]
-    if hasattr(engine, "configure"):
-        try:
-            kwargs: dict[str, Any] = {
-                "base_url": cloud.get("base_url"),
-                "model": cloud.get("model"),
-                "vision_enabled": cloud.get("vision_enabled"),
-                "reasoning_effort": cloud.get("reasoning_effort"),
-                "tts_backend": cloud.get("tts_backend"),
-                "tts_voice": cloud.get("tts_voice"),
-            }
-            if str(cloud.get("api_key", "")).strip():
-                kwargs["api_key"] = cloud.get("api_key")
-            for _ in range(4):
-                try:
-                    engine.configure(**kwargs)
-                    break
-                except TypeError as exc:
-                    removed = False
-                    for opt in ("tts_backend", "tts_voice", "reasoning_effort"):
-                        if opt in str(exc) and opt in kwargs:
-                            kwargs.pop(opt, None)
-                            removed = True
-                    if not removed:
-                        kwargs.pop("tts_backend", None)
-                        kwargs.pop("tts_voice", None)
-                        kwargs.pop("reasoning_effort", None)
-                        engine.configure(**kwargs)
-                        break
-        except Exception as exc:
-            logger.warning("Cloud engine configure failed: %s", exc)
+async def _create_session(**kwargs: Any) -> SessionOrchestrator:
+    """Wait for the startup warmup, then build and register a session."""
+    await _prewarm_done.wait()
+    session = SessionOrchestrator(config=app_state["config"], **kwargs)
+    app_state["sessions"].add(session)
+    return session
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     ensure_local_model_env()
+    prewarm_task: asyncio.Task[None] | None = None
+    if os.environ.get("VOICE_AGENT_PREWARM", "1") != "0":
+        prewarm_task = asyncio.create_task(_prewarm_pipeline())
+        prewarm_task.add_done_callback(
+            lambda t: logger.warning("Pipeline prewarm failed: %s", t.exception())
+            if not t.cancelled() and t.exception() is not None
+            else None
+        )
+    else:
+        app_state["prewarm"]["done"] = True
+        _prewarm_done.set()
     loop = asyncio.get_running_loop()
     prev_handler = loop.get_exception_handler()
 
@@ -146,13 +94,12 @@ async def lifespan(_app: FastAPI):
         ev_loop: asyncio.AbstractEventLoop,
         context: dict[str, Any],
     ) -> None:
+        # Windows proactor loops log a ConnectionResetError (WinError 10054) whenever a browser
+        # drops a socket; those are normal disconnects, not errors.
         exc = context.get("exception")
-        msg = str(context.get("message", ""))
         if isinstance(exc, ConnectionResetError) or (
             isinstance(exc, OSError) and getattr(exc, "winerror", None) == 10054
         ):
-            if "_ProactorBasePipeTransport" in msg or "connection_lost" in msg or not msg:
-                return
             return
         if prev_handler is not None:
             prev_handler(ev_loop, context)
@@ -163,6 +110,8 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        if prewarm_task is not None and not prewarm_task.done():
+            prewarm_task.cancel()
         if prev_handler is not None:
             loop.set_exception_handler(prev_handler)
         for pc in list(app_state["peer_connections"]):
@@ -180,7 +129,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="AURA-RT Multimodal Voice Agent",
+    title="Real-Time Multimodal Voice Agent",
     version="1.0.0",
     lifespan=lifespan,
 )
@@ -202,102 +151,49 @@ async def favicon() -> Response:
 
 @app.get("/api/health")
 async def api_health() -> dict[str, Any]:
-    config = app_state["config"]
-    engine = create_engine(config.active_profile, config)
-    _apply_cloud_to_engine(engine)
-    try:
-        engine_health = await engine.health()
-    finally:
-        await engine.close()
-
+    llm = app_state["config"].llm
     return {
         "status": "ok",
-        "active_profile": config.active_profile,
-        "available_profiles": list(config.profiles.keys()),
-        "models_dir": str(MODELS_DIR),
-        "engine": engine_health,
-        "cloud_api": _masked_cloud_status(),
+        "llm": {
+            "model": llm.model,
+            "base_url": llm.base_url,
+            "reachable": await llama_server_healthy(llm.base_url, timeout_s=0.5),
+        },
         "active_sessions": len(app_state["sessions"]),
-    }
-
-
-@app.post("/api/config/engine")
-async def api_switch_engine(body: EngineSwitchRequest) -> dict[str, Any]:
-    config = app_state["config"]
-    if body.profile not in config.profiles:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unknown profile '{body.profile}'. Available: {list(config.profiles.keys())}",
-        )
-    config.active_profile = body.profile
-    engine = create_engine(body.profile, config)
-    _apply_cloud_to_engine(engine)
-    try:
-        health = await engine.health()
-    finally:
-        await engine.close()
-    return {"status": "ok", "active_profile": body.profile, "engine": health}
-
-
-@app.post("/api/config/cloud")
-async def api_configure_cloud(body: CloudConfigRequest) -> dict[str, Any]:
-    config = app_state["config"]
-    cloud = app_state["cloud_config"]
-
-    if body.api_key is not None:
-        cloud["api_key"] = body.api_key.strip()
-    if body.base_url is not None and body.base_url.strip():
-        cloud["base_url"] = body.base_url.strip().rstrip("/")
-    if body.model is not None and body.model.strip():
-        cloud["model"] = body.model.strip()
-    if body.reasoning_effort is not None and body.reasoning_effort.strip():
-        effort = body.reasoning_effort.strip().lower()
-        if effort not in ("none", "minimal", "low", "high"):
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid reasoning_effort. Must be one of: none, minimal, low, high",
-            )
-        cloud["reasoning_effort"] = effort
-    if body.vision_enabled is not None:
-        cloud["vision_enabled"] = bool(body.vision_enabled)
-    if body.tts_backend is not None and body.tts_backend.strip():
-        backend_val = body.tts_backend.strip().lower()
-        if backend_val in ("kokoro", "piper"):
-            cloud["tts_backend"] = backend_val
-    if body.tts_voice is not None and body.tts_voice.strip():
-        cloud["tts_voice"] = body.tts_voice.strip()
-
-    target_profile = "deepseek_v4" if "deepseek_v4" in config.profiles else "cloud_api"
-    for prof_name in ("deepseek_v4", "cloud_api"):
-        if prof_name in config.profiles or prof_name == target_profile:
-            prof = config.profiles.setdefault(prof_name, {"engine": "cloud_api"})
-            prof["base_url"] = cloud["base_url"]
-            prof["model"] = cloud["model"]
-            prof["reasoning_effort"] = cloud["reasoning_effort"]
-            prof["vision_enabled"] = cloud["vision_enabled"]
-            prof["tts_backend"] = cloud["tts_backend"]
-            prof["tts_voice"] = cloud["tts_voice"]
-
-    if body.activate:
-        config.active_profile = target_profile
-
-    for sess in list(app_state["sessions"]):
-        if body.activate and sess.active_profile not in ("deepseek_v4", "cloud_api"):
-            try:
-                await sess.switch_engine(target_profile)
-            except Exception as exc:
-                logger.warning("Live session hot-switch to %s failed: %s", target_profile, exc)
-        sess.configure_cloud(cloud)
-
-    return {
-        "status": "ok",
-        "active_profile": config.active_profile,
-        "cloud_api": _masked_cloud_status(),
+        "prewarm": app_state["prewarm"],
     }
 
 
 @app.post("/webrtc/offer")
 async def webrtc_offer(offer: WebRTCOfferRequest) -> JSONResponse:
+    """Wrap setup so a failed offer closes/removes the half-created session and peer connection."""
+    setup: dict[str, Any] = {}
+    try:
+        return await _webrtc_offer_impl(offer, setup)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        session = setup.get("session")
+        if session is not None:
+            app_state["sessions"].discard(session)
+            try:
+                await session.close()
+            except Exception:
+                pass
+        pc = setup.get("pc")
+        if pc is not None:
+            app_state["peer_connections"].discard(pc)
+            try:
+                await pc.close()
+            except Exception:
+                pass
+        logger.warning("WebRTC offer setup failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"WebRTC setup failed: {exc}") from exc
+
+
+async def _webrtc_offer_impl(
+    offer: WebRTCOfferRequest, setup: dict[str, Any]
+) -> JSONResponse:
     try:
         from aiortc import RTCPeerConnection, RTCSessionDescription
         from av.audio.resampler import AudioResampler
@@ -305,16 +201,11 @@ async def webrtc_offer(offer: WebRTCOfferRequest) -> JSONResponse:
         raise HTTPException(status_code=501, detail=f"aiortc/av unavailable: {exc}") from exc
 
     config = app_state["config"]
-    profile = offer.profile or config.active_profile
+    session = await _create_session()
+    setup["session"] = session
     pc = RTCPeerConnection()
+    setup["pc"] = pc
     app_state["peer_connections"].add(pc)
-
-    session = SessionOrchestrator(
-        config=config,
-        profile=profile,
-        cloud_config=app_state["cloud_config"],
-    )
-    app_state["sessions"].add(session)
     dc_ref: dict[str, Any] = {"channel": None}
     bg_tasks: set[asyncio.Task[Any]] = set()
     cleaned_up = False
@@ -392,7 +283,8 @@ async def webrtc_offer(offer: WebRTCOfferRequest) -> JSONResponse:
             elif isinstance(message, str):
                 try:
                     parsed = json.loads(message)
-                    _spawn(session.handle_json_message(parsed))
+                    if isinstance(parsed, dict):
+                        _spawn(session.handle_json_message(parsed))
                 except json.JSONDecodeError:
                     pass
 
@@ -447,13 +339,8 @@ async def webrtc_offer(offer: WebRTCOfferRequest) -> JSONResponse:
 
 
 @app.websocket("/ws/stream")
-async def websocket_stream(
-    websocket: WebSocket,
-    profile: str | None = Query(default=None),
-) -> None:
+async def websocket_stream(websocket: WebSocket) -> None:
     await websocket.accept()
-    config = app_state["config"]
-    selected_profile = profile if (profile and profile in config.profiles) else config.active_profile
     send_lock = asyncio.Lock()
     ws_closed = False
 
@@ -477,15 +364,7 @@ async def websocket_stream(
         except (WebSocketDisconnect, ConnectionResetError, RuntimeError):
             pass
 
-    session = SessionOrchestrator(
-        config=config,
-        profile=selected_profile,
-        cloud_config=app_state["cloud_config"],
-        send_json=send_json,
-        send_binary=send_binary,
-    )
-    app_state["sessions"].add(session)
-
+    session = await _create_session(send_json=send_json, send_binary=send_binary)
     try:
         await session.start()
         while True:

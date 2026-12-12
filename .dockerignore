@@ -1,0 +1,9 @@
+.git/
+.venv/
+.scratch/
+.pytest_cache/
+models/
+benchmarks/results/
+**/__pycache__/
+*.pyc
+.env

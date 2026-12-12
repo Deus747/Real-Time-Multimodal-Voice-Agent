@@ -1,10 +1,15 @@
-"""Typed real-time event schemas and monotonic epoch counter."""
+"""Typed real-time events and the monotonic epoch counter used to reject stale work.
+
+Every payload carries the epoch of the turn that produced it. Barge-in advances the epoch, so
+packets and tasks from the cancelled reply can be recognized and dropped instead of being mixed
+into the next turn.
+"""
 
 from __future__ import annotations
 
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 VADState = Literal["IDLE", "USER_SPEAKING", "PAUSE_EVAL", "AGENT_SPEAKING", "INTERRUPTED"]
@@ -52,26 +57,6 @@ class BaseEvent:
     epoch: int
     timestamp_ns: int = field(default_factory=time.perf_counter_ns)
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass(slots=True)
-class AudioChunkEvent(BaseEvent):
-    pcm16_bytes: bytes = b""
-    sample_rate: int = 16000
-    num_samples: int = 0
-    sequence_id: int = 0
-
-
-@dataclass(slots=True)
-class VideoFrameEvent(BaseEvent):
-    frame_data: Any = None  # numpy ndarray (H, W, 3) BGR/RGB or raw encoded bytes
-    width: int = 0
-    height: int = 0
-    pixel_format: str = "bgr24"
-    sequence_id: int = 0
-
 
 @dataclass(slots=True)
 class VADEvent(BaseEvent):
@@ -81,7 +66,7 @@ class VADEvent(BaseEvent):
     speech_start_ms: float = 0.0
     speech_duration_ms: float = 0.0
     silence_duration_ms: float = 0.0
-    backend: str = "energy"
+    backend: str = "silero_v6"
     latency_ms: float = 0.0
 
 
@@ -90,7 +75,7 @@ class SpeakerIDEvent(BaseEvent):
     status: SpeakerStatus = "enrolling"
     score: float = 0.0
     speaker_enrolled: bool = False
-    backend: str = "mfcc_fallback"
+    backend: str = "eres2netv2_cuda"
     latency_ms: float = 0.0
 
 
@@ -121,7 +106,7 @@ class FaceStateEvent(BaseEvent):
     brow_furrowed: bool = False
     context_tag: str = "[User: user_away, mouth_closed]"
     latency_ms: float = 0.0
-    # Normalized [0..1] tracking geometry for HUD overlay
+    # Normalized [0..1] tracking geometry for the HUD overlay
     bbox: list[float] | None = None
     left_eye: list[float] | None = None
     right_eye: list[float] | None = None
@@ -144,19 +129,11 @@ class KeyframeEvent(BaseEvent):
     ssim_score: float = 1.0
     motion_energy: float = 0.0
     semantic_similarity: float | None = None
+    # Unit MobileCLIP embedding of this keyframe (None without the MobileCLIP weights)
+    embedding: Any = None
     estimated_tokens: int = 256
     drop_rate_pct: float = 0.0
     token_savings_pct: float = 0.0
-
-
-@dataclass(slots=True)
-class InferenceChunkEvent(BaseEvent):
-    pcm24k_bytes: bytes = b""
-    text_delta: str = ""
-    start_ms: float = 0.0
-    end_ms: float = 0.0
-    is_final: bool = False
-    engine_name: str = ""
 
 
 @dataclass(slots=True)
@@ -171,11 +148,3 @@ class BargeInEvent(BaseEvent):
     speaker_status: SpeakerStatus = "enrolling"
     speaker_score: float = 0.0
     cutoff_latency_ms: float = 0.0
-
-
-@dataclass(slots=True)
-class TelemetryEvent(BaseEvent):
-    metric_name: str = ""
-    value_ms: float = 0.0
-    stage: str = ""
-    metadata: dict[str, Any] = field(default_factory=dict)

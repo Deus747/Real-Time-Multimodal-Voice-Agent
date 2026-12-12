@@ -1,39 +1,57 @@
 # Benchmark Report: Real-Time Multimodal Voice Agent
 
 - **Mode:** `full`
-- **Runs per Phase-3/4 metric:** `5`
+- **Runs per engine and barge-in metric:** `10`
 - **GPU:** `NVIDIA GeForce RTX 5060 Ti` (VRAM free: `16311 MiB` total)
 - **Kokoro ONNX Provider:** `CUDAExecutionProvider`
 
-## Phase 1: Audio Ingestion, VAD, Parakeet ASR, Speaker Continuity & Turn Detection
+## Audio ingestion: VAD, ASR, speaker continuity, end-of-turn
 
 | Module | Backend | Key Metric | Result |
 | :--- | :--- | :--- | :--- |
-| Acoustic VAD | `silero_v6` | Per-32ms frame P50 / P95 | 0.165 ms / 0.468 ms (speech detect 88.19%) |
-| Local Punctuated ASR | `parakeet_tdt_0.6b_v3+zipformer_partials` | Utterance finalize latency | 1960.32 ms |
-| Speaker Continuity | `sherpa_eres2netv2` | Same vs Diff cosine mean | 0.8555 vs 0.2391 (same acc 100.0%, diff sep 100.0%) |
-| End-of-Turn (EOU) | `smart_turn_v3` | Latency P50 / P95 | 91.282 ms / 123.592 ms (closed EOU 100.0%, open hold 100.0%) |
+| Acoustic VAD | `silero_v6` | Per-32ms frame P50 / P95 | 1.301 ms / 3.9 ms (speech detect 88.19%) |
+| Local Punctuated ASR | `parakeet_tdt_0.6b_v3_cuda` | Utterance finalize P50 (3 runs, 2.12 s clip) | 64.205 ms |
+| Speaker Continuity | `eres2netv2_cuda` | Same vs Diff cosine mean | 0.8479 vs 0.2565 (same acc 100.0%, diff sep 100.0%) |
+| End-of-Turn (EOU) | `smart_turn_v3` | Latency P50 / P95 | 9.768 ms / 14.486 ms (7 real YouTube utterances at a 300 ms pause: P(complete) 0.876, complete EOU 85.71%, mid-word hold 71.43%, open-mouth hold 100.0%) |
 
-## Phase 2: Dynamic Visual Buffering & Face Feature Extraction
+## Visual frame filtering and face features
 
 | Stage | Frame Drop % | Token Savings % | Scene-Change Recall | P50 / P95 Latency |
 | :--- | :---: | :---: | :---: | :---: |
 | Static Webcam (30f) | 96.67% | 99.17% | N/A | <2 ms |
-| Dynamic Scenes (40f, 4 scenes) | 90.0% | 97.5% | 100.0% | 6.037 / 7.367 ms |
-| MediaPipe FaceLandmarker | N/A | ~0 visual tokens | N/A | 3.363 / 5.711 ms |
+| Dynamic Scenes (40f, 4 scenes) | 90.0% | 97.5% | 100.0% | 6.261 / 16.991 ms |
+| MediaPipe FaceLandmarker | N/A | ~0 visual tokens | N/A | 3.387 / 4.926 ms |
 
-## Phase 3: Streaming Inference Engine Comparison (TTFAB)
+## Streaming reply latency (engine level)
 
-| Engine Profile | Modality | Mean TTFAB | P50 TTFAB | P95 TTFAB | P99 TTFAB | Mean Turn Total |
+Request -> first synthesized audio byte, timed from the moment the request reaches the engine. Microphone capture, VAD/EOU endpointing, and ASR are excluded; the end-to-end table below covers that full path.
+
+| Engine | Modality | Mean first byte | P50 | P95 | P99 | Mean full turn |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `simulation_piper_ryan` | Vision + Text -> Speech | 126.839 ms | 121.436 ms | 148.279 ms | 148.941 ms | 1768.876 ms |
-| `simulation_kokoro_gpu_am_michael` | Audio/Text -> Speech | 144.641 ms | 146.905 ms | 170.486 ms | 174.137 ms | 1489.834 ms |
-| `deepseek_v4_flash_vision_kokoro` | Vision + Text -> Speech | 838.401 ms | 826.751 ms | 969.043 ms | 993.862 ms | 1189.094 ms |
+| `lfm3_vl_2b_vision_kokoro` | Vision + Text -> Speech | 263.787 ms | 231.33 ms | 387.313 ms | 419.617 ms | 570.839 ms |
 
-## Phase 4: Tri-Modal Barge-In & Context Reconciliation
+Warmup turns (labelled `warmup_turns_excluded` in `benchmark_summary.json`) run before the timed turns and are excluded. Kokoro's deterministic per-text clip cache is cleared before every timed turn, so TTFAB measures real GPU synthesis rather than a cache hit.
+
+## Barge-in cancellation and context reconciliation
 
 | Metric | Result | Target |
 | :--- | :---: | :---: |
-| Barge-In Cutoff P50 / P95 / Max | 0.613 ms / 0.794 ms / 0.824 ms | < 150 ms |
+| Barge-In Cutoff P50 / P95 / Max | 0.218 ms / 0.412 ms / 0.493 ms | < 150 ms |
 | Closed-Mouth False Barge-In Rejection | 100.0% | 100% |
 | `played_ms` Context Truncation Accuracy | 100.0% | 100% |
+
+## End-to-end TTFAB (user speech end -> first agent audio byte)
+
+| Run | n (timed turns) | Turns answered | P50 | P90 | P95 | Max | <500 ms % | False endpoints | EOU commit P50 | ASR P50 | LLM first clause P50 | TTS first clause P50 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Audio-only | 40 | 40/40 | 336.0 ms | 535.7 ms | 564.7 ms | 605.9 ms | 80.0% | 0 | 246.2 ms | 0.6 ms | 132.1 ms | 0.4 ms |
+| With video | 40 | 40/40 | 359.4 ms | 674.0 ms | 789.3 ms | 881.8 ms | 70.0% | 0 | 249.1 ms | 0.5 ms | 142.3 ms | 0.4 ms |
+
+`n` is the number of timed turns in the run. One-time model warmup runs before the timed turns and is excluded from these statistics. Measured by `benchmarks/e2e_ttfab.py` with real-time pacing: 16 kHz PCM16 audio in 32 ms frames, one frame per 32 ms of wall clock (webcam frames in the with-video row), so values include capture framing, VAD/EOU, ASR, LLM and TTS. TTFAB = last speech sample of the user's utterance -> first agent audio byte at the server.
+
+Regenerate with:
+
+```bash
+.venv\Scripts\python.exe -m benchmarks.e2e_ttfab --rounds 3 --no-video
+.venv\Scripts\python.exe -m benchmarks.e2e_ttfab --rounds 3
+```

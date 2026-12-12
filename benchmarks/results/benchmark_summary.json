@@ -1,11 +1,11 @@
 {
   "mode": "full",
-  "runs": 5,
+  "runs": 10,
   "kokoro_provider": "CUDAExecutionProvider",
   "gpu": {
     "available": true,
     "name": "NVIDIA GeForce RTX 5060 Ti",
-    "vram_used_mib": 537,
+    "vram_used_mib": 3556,
     "vram_total_mib": 16311,
     "driver_version": "616.64"
   },
@@ -17,40 +17,60 @@
       "speech_detection_rate_pct": 88.19,
       "latency_ms": {
         "count": 144,
-        "mean": 0.221,
-        "p50": 0.165,
-        "p95": 0.468,
-        "p99": 0.629,
-        "min": 0.149,
-        "max": 0.789
+        "mean": 1.901,
+        "p50": 1.301,
+        "p95": 3.9,
+        "p99": 4.235,
+        "min": 0.951,
+        "max": 4.718
       }
     },
     "speaker_id": {
-      "backend": "sherpa_eres2netv2",
+      "backend": "eres2netv2_cuda",
       "same_speaker_windows": 9,
-      "same_speaker_mean_score": 0.8555,
+      "same_speaker_mean_score": 0.8479,
       "same_speaker_accuracy_pct": 100.0,
       "diff_speaker_windows": 9,
-      "diff_speaker_mean_score": 0.2391,
+      "diff_speaker_mean_score": 0.2565,
       "diff_speaker_separation_pct": 100.0
     },
     "turn_detector": {
       "backend": "smart_turn_v3",
       "latency_ms": {
-        "count": 20,
-        "mean": 94.025,
-        "p50": 91.282,
-        "p95": 123.592,
-        "p99": 127.574,
-        "min": 71.199,
-        "max": 128.57
+        "count": 21,
+        "mean": 11.057,
+        "p50": 9.768,
+        "p95": 14.486,
+        "p99": 14.917,
+        "min": 8.657,
+        "max": 15.024
       },
-      "mouth_closed_eou_rate_pct": 100.0,
-      "mouth_open_pause_hold_rate_pct": 100.0
+      "speech": "real_speech",
+      "utterances": 7,
+      "pause_ms": 300.0,
+      "truncation_pct": 60.0,
+      "mean_complete_probability": 0.876,
+      "mean_incomplete_probability": 0.32,
+      "mouth_closed_eou_rate_pct": 85.71,
+      "incomplete_hold_rate_pct": 71.43,
+      "mouth_open_hold_rate_pct": 100.0
     },
     "asr": {
-      "backend": "parakeet_tdt_0.6b_v3+zipformer_partials",
-      "finalize_ms": 1960.32
+      "backend": "parakeet_tdt_0.6b_v3_cuda",
+      "clip_source": "youtube_0",
+      "clip_seconds": 2.12,
+      "runs": 3,
+      "finalize_ms": 64.205,
+      "finalize_stats": {
+        "count": 3,
+        "mean": 62.862,
+        "p50": 64.205,
+        "p95": 71.326,
+        "p99": 71.959,
+        "min": 52.266,
+        "max": 72.117
+      },
+      "transcript": "Asked multiple times throughout the interview process."
     }
   },
   "phase2": {
@@ -82,115 +102,211 @@
       "scene_change_recall_pct": 100.0,
       "latency_ms": {
         "count": 40,
-        "mean": 5.935,
-        "p50": 6.037,
-        "p95": 7.367,
-        "p99": 8.063,
-        "min": 1.801,
-        "max": 8.415
+        "mean": 9.912,
+        "p50": 6.261,
+        "p95": 16.991,
+        "p99": 77.531,
+        "min": 5.3,
+        "max": 116.003
       }
     },
     "face_landmarker": {
       "backend": "mediapipe_face_landmarker",
       "latency_ms": {
         "count": 20,
-        "mean": 3.698,
-        "p50": 3.363,
-        "p95": 5.711,
-        "p99": 6.141,
-        "min": 2.674,
-        "max": 6.248
+        "mean": 3.719,
+        "p50": 3.387,
+        "p95": 4.926,
+        "p99": 6.236,
+        "min": 3.047,
+        "max": 6.564
       }
     }
   },
   "phase3": [
     {
-      "label": "simulation_piper_ryan",
-      "engine": "simulation",
+      "label": "scripted_20ms_chunks",
+      "engine": "scripted",
       "include_image": true,
-      "runs": 5,
+      "runs": 10,
+      "warmup_turns_excluded": 1,
+      "tts_cache_cleared_before_run": true,
       "ttfab_ms": {
-        "count": 5,
-        "mean": 126.839,
-        "p50": 121.436,
-        "p95": 148.279,
-        "p99": 148.941,
-        "min": 108.287,
-        "max": 149.107
+        "count": 10,
+        "mean": 0.726,
+        "p50": 0.704,
+        "p95": 0.851,
+        "p99": 0.863,
+        "min": 0.671,
+        "max": 0.866
       },
       "total_turn_ms": {
-        "count": 5,
-        "mean": 1768.876,
-        "p50": 1766.322,
-        "p95": 1891.718,
-        "p99": 1910.079,
-        "min": 1643.975,
-        "max": 1914.669
+        "count": 10,
+        "mean": 9.942,
+        "p50": 9.95,
+        "p95": 10.384,
+        "p99": 10.392,
+        "min": 9.421,
+        "max": 10.394
       },
-      "mean_audio_bytes": 526518
+      "mean_audio_bytes": 288000
     },
     {
-      "label": "simulation_kokoro_gpu_am_michael",
-      "engine": "simulation",
-      "include_image": false,
-      "runs": 5,
-      "ttfab_ms": {
-        "count": 5,
-        "mean": 144.641,
-        "p50": 146.905,
-        "p95": 170.486,
-        "p99": 174.137,
-        "min": 117.637,
-        "max": 175.05
-      },
-      "total_turn_ms": {
-        "count": 5,
-        "mean": 1489.834,
-        "p50": 1512.229,
-        "p95": 1597.968,
-        "p99": 1601.657,
-        "min": 1349.922,
-        "max": 1602.58
-      },
-      "mean_audio_bytes": 619819
-    },
-    {
-      "label": "deepseek_v4_flash_vision_kokoro",
-      "engine": "deepseek_v4",
+      "label": "lfm3_vl_2b_vision_kokoro",
+      "engine": "lfm3_vl",
       "include_image": true,
-      "runs": 5,
+      "runs": 10,
+      "warmup_turns_excluded": 2,
+      "tts_cache_cleared_before_run": true,
       "ttfab_ms": {
-        "count": 5,
-        "mean": 838.401,
-        "p50": 826.751,
-        "p95": 969.043,
-        "p99": 993.862,
-        "min": 745.58,
-        "max": 1000.067
+        "count": 10,
+        "mean": 263.787,
+        "p50": 231.33,
+        "p95": 387.313,
+        "p99": 419.617,
+        "min": 205.18,
+        "max": 427.693
       },
       "total_turn_ms": {
-        "count": 5,
-        "mean": 1189.094,
-        "p50": 1273.423,
-        "p95": 1321.7,
-        "p99": 1322.557,
-        "min": 982.501,
-        "max": 1322.772
+        "count": 10,
+        "mean": 570.839,
+        "p50": 494.952,
+        "p95": 941.252,
+        "p99": 1044.172,
+        "min": 340.575,
+        "max": 1069.902
       },
-      "mean_audio_bytes": 153158
+      "mean_audio_bytes": 156389
     }
   ],
   "phase4": {
     "barge_in_cutoff_ms": {
       "count": 10,
-      "mean": 0.568,
-      "p50": 0.613,
-      "p95": 0.794,
-      "p99": 0.818,
-      "min": 0.315,
-      "max": 0.824
+      "mean": 0.254,
+      "p50": 0.218,
+      "p95": 0.412,
+      "p99": 0.477,
+      "min": 0.16,
+      "max": 0.493
     },
     "closed_mouth_false_barge_in_rejection_pct": 100.0,
     "context_truncation_exact_match_pct": 100.0
+  },
+  "e2e_ttfab": {
+    "audio_only": {
+      "model": "lfm3-vl-2b",
+      "rounds": 5,
+      "video": false,
+      "warmup": "one-time model warmup before timed turns; excluded from statistics",
+      "turns": 40,
+      "answered": 40,
+      "ttfab_ms": {
+        "count": 40,
+        "mean": 497.9,
+        "p50": 479.1,
+        "p90": 786.8,
+        "p95": 822.8,
+        "min": 265.2,
+        "max": 918.9
+      },
+      "under_500ms_pct": 60.0,
+      "false_endpoints": 0,
+      "eou_ms": {
+        "count": 40,
+        "mean": 288.6,
+        "p50": 256.4,
+        "p90": 466.8,
+        "p95": 504.5,
+        "min": 230.9,
+        "max": 541.2
+      },
+      "asr_ms": {
+        "count": 40,
+        "mean": 9.4,
+        "p50": 0.1,
+        "p90": 30.8,
+        "p95": 83.9,
+        "min": 0.1,
+        "max": 100.3
+      },
+      "llm_first_clause_ms": {
+        "count": 40,
+        "mean": 199.7,
+        "p50": 158.3,
+        "p90": 338.2,
+        "p95": 378.0,
+        "min": 96.5,
+        "max": 588.2
+      },
+      "tts_first_clause_ms": {
+        "count": 40,
+        "mean": 0.8,
+        "p50": 0.7,
+        "p90": 0.9,
+        "p95": 1.1,
+        "min": 0.3,
+        "max": 3.3
+      },
+      "speculative_pct": 100.0,
+      "label": "Audio-only",
+      "file": "e2e_ttfab_audio_only.json"
+    },
+    "with_video": {
+      "profile": "lfm3_vl",
+      "rounds": 3,
+      "video": true,
+      "turns": 24,
+      "answered": 24,
+      "ttfab_ms": {
+        "count": 24,
+        "mean": 438.6,
+        "p50": 375.8,
+        "p90": 656.6,
+        "p95": 719.4,
+        "min": 265.5,
+        "max": 870.8
+      },
+      "under_500ms_pct": 66.7,
+      "false_endpoints": 0,
+      "eou_ms": {
+        "count": 24,
+        "mean": 298.6,
+        "p50": 245.1,
+        "p90": 413.3,
+        "p95": 664.1,
+        "min": 221.1,
+        "max": 826.5
+      },
+      "asr_ms": {
+        "count": 24,
+        "mean": 0.1,
+        "p50": 0.1,
+        "p90": 0.1,
+        "p95": 0.2,
+        "min": 0.0,
+        "max": 0.4
+      },
+      "llm_first_clause_ms": {
+        "count": 24,
+        "mean": 201.2,
+        "p50": 178.7,
+        "p90": 292.1,
+        "p95": 335.4,
+        "min": 125.9,
+        "max": 449.5
+      },
+      "tts_first_clause_ms": {
+        "count": 24,
+        "mean": 0.5,
+        "p50": 0.3,
+        "p90": 0.6,
+        "p95": 0.6,
+        "min": 0.2,
+        "max": 4.2
+      },
+      "speculative_pct": 100.0,
+      "label": "With video",
+      "file": "e2e_ttfab.json"
+    }
   }
 }
