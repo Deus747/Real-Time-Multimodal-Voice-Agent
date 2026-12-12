@@ -4,6 +4,10 @@ A local, GPU-only voice agent that watches the webcam and answers out loud, with
 
 **Repository:** [github.com/Deus747/Real-Time-Multimodal-Voice-Agent](https://github.com/Deus747/Real-Time-Multimodal-Voice-Agent)
 
+![HUD during a live session with a real webcam and microphone](docs/images/hud_live_camera.png)
+
+*Live session, real webcam and microphone, 18 turns: TTFAB 424 ms P50 / 603 ms P90 / 696 ms P95 (voice-only 392 ms P50, n = 7; with image 477 ms P50, n = 11); barge-in cutoff 70 ms P50 / 116 ms P95 (n = 7); camera lag 48 ms; frame filter dropped 98.2% of 1,738 frames.*
+
 ## Headline latency
 
 End-to-end TTFAB = last speech sample of the user's utterance → first agent audio byte leaving the server. Measured with the real session pipeline, audio paced in real time at 32 ms per frame, over 40 timed turns per run (five rounds of eight utterances), on a laptop Intel Core i7-1365U (2P + 8E) + NVIDIA RTX 5060 Ti 16 GB eGPU, Windows 11, CUDA 13.5, with normal desktop load. All turns are warm: a session waits for the one-time GPU prewarm before it accepts audio, and the benchmark runs the same warmup before the timed turns.

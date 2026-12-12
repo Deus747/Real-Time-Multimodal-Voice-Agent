@@ -96,7 +96,24 @@ The audio-only P90 and P95 (492 ms and 526 ms) come from utterances whose last w
 
 The with-video scripted tail is dominated by image turns: their P90 is 799 ms versus 463 ms for no-image turns. Two effects compound. First, the image path costs an encode plus image-token prefill. Second, the benchmark video shows a talking face that is not the live speaker, so the mouth-open backstop can lengthen the commit; the video run's EOU maximum is 992.7 ms. With a real webcam the user's mouth closes when they stop speaking, so the image row is a conservative estimate of visual-turn latency.
 
-### 3.5 TTFAB counts the opener; the model's first clause is separate
+### 3.5 Live webcam session
+
+![HUD during a live session with a real webcam and microphone](docs/images/hud_live_camera.png)
+
+A live session in the browser, with a real person on the webcam and microphone, gives the same picture with a smaller sample:
+
+| Metric (HUD, one session) | Value | n |
+| :--- | :---: | :---: |
+| TTFAB, all turns | **424.1 ms P50** / 602.9 ms P90 / 695.6 ms P95 | 18 |
+| TTFAB, voice-only turns | 392.3 ms P50 | 7 |
+| TTFAB, image attached | 477.4 ms P50 | 11 |
+| Barge-in cutoff (first qualifying speech frame → reply cancelled) | **69.8 ms P50** / 115.8 ms P95 | 7 |
+| Camera lag (capture → face state) | 48 ms | last frame |
+| Frame filter | 98.2% of 1,738 frames dropped, 99.5% visual tokens saved | session |
+
+The live median sits above the scripted and replay medians mainly because 11 of the 18 turns attached an image: the conversation included visual questions ("How many fingers can you see?"), and image turns are the slower series in every run. The voice-only turns of the same session ran at 392 ms P50. The live barge-in figure includes onset qualification, so it is the end-to-end interruption time the 150 ms target refers to.
+
+### 3.6 TTFAB counts the opener; the model's first clause is separate
 
 This distinction is central to reading the numbers. `ttfab_ms` is the time to the first **audio byte**, and that byte is the cached opener. `vlm_ttft_ms` (shown as "VLM first clause" in the HUD and "LLM first clause" in the result JSON) is the model's first generated clause, and `opener_ms` is the cost of fetching the opener audio. On the scripted audio-only run: TTFAB 292 ms, model first clause 183 ms, opener 1.3 ms. Reporting only TTFAB would hide that the model's first clause arrives later; reporting only the model clause would understate the audio the user actually hears. Both are reported, per turn, in the `[TURN]` log line.
 
@@ -232,7 +249,7 @@ Session capture is opt-in: `VOICE_AGENT_CAPTURE_DIR=<dir>` records every inbound
 6. **The local model is 2B parameters.** It is fast and fully local, but less capable on complex reasoning than a larger model. The pipeline is built to hide model latency, not to compensate for model quality.
 7. **TTFAB is server-side.** The measurement stops at the first byte leaving the server. Network transit and the client's playback pre-buffer add to the user-perceived delay and are not included.
 8. **Replay is recorded speech, not a live person.** The polite mode pauses the source while the agent speaks and resumes 300 ms later, which models a cooperative user. Overlapping speech is supported but not part of the reported replay numbers.
-9. **The barge-in metric has a defined start point.** The 0.2 ms cutoff excludes the 128 ms onset qualification. The ~131 ms full budget is an arithmetic decomposition, and the 150 ms target is met under that definition, not by the 0.2 ms number alone. The speaker-echo results are from the offline benchmark; a soft-spoken user with loud speakers (−6 dB) is detected later (P90 534–780 ms).
+9. **The barge-in metric has a defined start point.** The 0.2 ms component cutoff excludes the onset qualification; the live HUD figure (69.8 ms P50 / 115.8 ms P95) includes it but comes from 7 interruptions in one session. The speaker-echo results are from the offline benchmark; a soft-spoken user with loud speakers (−6 dB) is detected later (P90 534–780 ms).
 10. **Background load adds variance.** A browser and Steam were running during measurement. That is realistic for a laptop, but a clean machine would likely show lower tails.
 11. **Presence is rule-based.** Leave/return decisions come from debounced face presence, not from identity tracking; a second person entering the frame is not modelled.
 

@@ -9,6 +9,7 @@ Usage:
 
 from __future__ import annotations
 
+import base64
 import json
 import shutil
 import subprocess
@@ -22,10 +23,21 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.patches import Patch
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "reports" / "build"
 OUT_PDF = ROOT / "REPORT.pdf"
+HUD_LIVE = ROOT / "docs" / "images" / "hud_live_camera.png"
+# The capture is a full 1920-px browser page; the PDF shows only the three HUD columns.
+HUD_LIVE_CROP = (305, 50, 1610, 917)
+# Values shown in the HUD of that capture (one live session with a real webcam and microphone).
+LIVE = {
+    "n": 18, "p50": 424.1, "p90": 602.9, "p95": 695.6,
+    "text_p50": 392.3, "text_n": 7, "image_p50": 477.4, "image_n": 11,
+    "barge_p50": 69.8, "barge_p95": 115.8, "barge_n": 7, "cam_lag": 48,
+    "frames": 1738, "drop_pct": 98.2, "tokens_saved_pct": 99.5,
+}
 
 ACCENT = "#1F4FD8"
 DEEP = "#0B2E8F"
@@ -1043,6 +1055,38 @@ and `opener_ms` is logged per turn so neither number is confused with the other.
         )
     )
 
+    # live webcam session --------------------------------------------------
+    hud_png = BytesIO()
+    Image.open(HUD_LIVE).convert("RGB").crop(HUD_LIVE_CROP).save(hud_png, format="PNG")
+    hud_b64 = base64.b64encode(hud_png.getvalue()).decode("ascii")
+    pages.append(
+        page(
+            "Live session",
+            f"""
+<div class="eyebrow">02 · End-to-end latency</div>
+<h1>A live session with a real webcam</h1>
+<p class="lede">The same build in the browser, with a person on the webcam and microphone. The HUD
+keeps rolling percentiles over every warm turn of the session.</p>
+<div class="figure"><img src="data:image/png;base64,{hud_b64}" alt="HUD during a live session"/>
+<div class="caption">Figure 3 — HUD at the end of the session: last-turn waterfall, session TTFAB
+percentiles, barge-in cutoff, camera with face state and capture lag, and the frame filter.</div></div>
+{table(["Metric (HUD, one session)", "Value", "n"], [
+  ["TTFAB, all turns", f"<b>{LIVE['p50']:.1f} ms P50</b> · {LIVE['p90']:.1f} P90 · {LIVE['p95']:.1f} P95", str(LIVE["n"])],
+  ["TTFAB, voice-only turns", f"{LIVE['text_p50']:.1f} ms P50", str(LIVE["text_n"])],
+  ["TTFAB, image attached", f"{LIVE['image_p50']:.1f} ms P50", str(LIVE["image_n"])],
+  ["Barge-in cutoff, first qualifying frame → reply cancelled", f"<b>{LIVE['barge_p50']:.1f} ms P50</b> · {LIVE['barge_p95']:.1f} P95", str(LIVE["barge_n"])],
+  ["Camera lag, capture → face state", f"{LIVE['cam_lag']} ms", "last frame"],
+  ["Frame filter", f"{LIVE['drop_pct']:.1f}% of {LIVE['frames']:,} frames dropped · {LIVE['tokens_saved_pct']:.1f}% tokens saved", "session"],
+], num_cols=(2,))}
+<p class="small">{LIVE['image_n']} of the {LIVE['n']} turns attached an image because the conversation
+included visual questions ("How many fingers can you see?"); image turns are the slower series in every
+run, and the voice-only turns of the session ran at {LIVE['text_p50']:.0f} ms P50. The live barge-in
+figure includes onset qualification, so it is the end-to-end interruption time the 150 ms target
+refers to.</p>
+""",
+        )
+    )
+
     # 6 — latency budget ---------------------------------------------------
     pages.append(
         page(
@@ -1055,7 +1099,7 @@ the speculative chain reaches the model's first generated clause at about
 {SPEC_START['audio'] + SPEC_ASR['audio'] + STAGE['audio']['llm']:.0f} ms, after the
 {STAGE['audio']['eou']:.0f} ms end-of-turn commit. The first audio byte does not wait for it: the cached
 opener is ready at the commit, and TTFAB is {A['p50']:.0f} ms.</p>
-{figure(charts['waterfall'], "Figure 3 — Audio-only P50 decomposition. The speculative chain and the release path overlap; they are not additive. TTFAB counts the cached opener byte, while the model's first generated clause finishes later in the same reply.")}
+{figure(charts['waterfall'], "Figure 4 — Audio-only P50 decomposition. The speculative chain and the release path overlap; they are not additive. TTFAB counts the cached opener byte, while the model's first generated clause finishes later in the same reply.")}
 <div class="callout"><span class="k">The composition.</span> {SPEC_START['audio']:.1f} ms silence wait
 + {SPEC_ASR['audio']:.1f} ms speculative ASR + {STAGE['audio']['llm']:.1f} ms to the first generated clause
 ≈ {SPEC_START['audio'] + SPEC_ASR['audio'] + STAGE['audio']['llm']:.0f} ms of model preparation,
@@ -1099,7 +1143,7 @@ cuts an image turn's prefill to its new text (39–49 tokens) and moves the firs
 <p class="lede">The audio-only run answers {A['under500']:.0f}% of turns under 500 ms. The with-video run
 answers {V['under500']:.0f}% because it mixes text-only turns with the slower image series;
 the two runs have different shapes, not just different medians.</p>
-{figure(charts['ecdf_runs'], "Figure 4 — Empirical CDF of TTFAB per run, from the turn logs of the two end-to-end JSON files. The dashed line marks 500 ms; dots mark the medians.")}
+{figure(charts['ecdf_runs'], "Figure 5 — Empirical CDF of TTFAB per run, from the turn logs of the two end-to-end JSON files. The dashed line marks 500 ms; dots mark the medians.")}
 <h2>Tails</h2>
 <p><b>Audio only.</b> The P90/P95 ({A['p90']:.0f} ms / {A['p95']:.0f} ms) come from utterances whose
 last words sound unfinished. Smart Turn correctly holds the turn rather than cutting the user
@@ -1142,7 +1186,7 @@ costs an encode and extra image tokens, which moves the first clause from {STAGE
 to {STAGE['image']['llm']:.0f} ms and the median from {T['p50']:.0f} to {I['p50']:.0f} ms — a
 {I['p50'] - T['p50']:.0f} ms increase, with 50% of image turns still under 500 ms.</p>
 {table(["Series", "n", "P50", "P90", "P95", "&lt; 500 ms", "LLM first clause P50"], image_rows, num_cols=(1,2,3,4,5,6), highlight_rows=(0,))}
-{figure(charts['ecdf_image'], "Figure 5 — TTFAB for with-video turns split by whether an image was attached. The 500 ms line separates the common text-only turns from most image turns.")}
+{figure(charts['ecdf_image'], "Figure 6 — TTFAB for with-video turns split by whether an image was attached. The 500 ms line separates the common text-only turns from most image turns.")}
 <h2>What triggers an image</h2>
 <p>One 224 px JPEG is attached on the first turn, when the latest keyframe's MobileCLIP cosine to
 the last image sent falls below 0.85, when that image is older than 30 s, or when the user asks an
@@ -1188,7 +1232,7 @@ only.</p>
 <p class="lede">Stages overlap because speculation runs during the silence wait, so these medians
 are a decomposition of the path, not a sum. The commit binds text turns; the first generated clause
 binds image turns, whose speculative chain needs about 419 ms against a 378 ms commit.</p>
-{figure(charts['stage'], "Figure 6 — Median stage times from the turn logs. Left: stages that dominate the release path. Right: the cached TTS opener and the post-commit ASR cost, both near zero.")}
+{figure(charts['stage'], "Figure 7 — Median stage times from the turn logs. Left: stages that dominate the release path. Right: the cached TTS opener and the post-commit ASR cost, both near zero.")}
 {table(["Stage (ms)", f"Audio only (n = {A['n']})", f"Video, no image (n = {T['n']})", f"Video, image (n = {I['n']})"], stage_rows, num_cols=(1,2,3), highlight_rows=(6,))}
 <p class="small">ASR after commit is near zero because the speculative transcript is adopted; TTS
 first clause is {STAGE['audio']['tts']:.1f} ms because the first clause is a pre-synthesized reply
@@ -1261,7 +1305,7 @@ split, and the turn itself commits by force after 32 s of buffered speech so a m
 <p class="lede">The engine benchmark isolates the reply stack; the camera benchmark isolates the
 browser-to-face-state path. Both were measured with real models and a real Chromium client.</p>
 <h2>Engine-level reply latency</h2>
-{figure(charts['engine'], f"Figure 7 — LFM3-VL-2B + Kokoro driven directly by the benchmark, TTS cache cleared before each timed turn (n = {ENG['count']}).")}
+{figure(charts['engine'], f"Figure 8 — LFM3-VL-2B + Kokoro driven directly by the benchmark, TTS cache cleared before each timed turn (n = {ENG['count']}).")}
 <p>The engine reached its first audio chunk at {ENG['p50']:.1f} ms P50 / {ENG['p95']:.1f} ms P95 and
 completed a full turn at {ENG_TURN['p50']:.1f} ms P50 / {ENG_TURN['p95']:.1f} ms P95. The
 end-to-end numbers are larger because they add the capture frame, VAD, the end-of-turn wait and the
@@ -1306,7 +1350,7 @@ unchanged.</div>
 <p class="lede">The vision path pays only for what changes, and cancellation is a control-plane
 operation rather than a model restart.</p>
 <h2>Visual frame filtering</h2>
-{figure(charts['filter'], "Figure 8 — Frame drop and estimated token savings for a static webcam and for four dynamic scenes. Dark bars are frames dropped; light bars are estimated visual tokens saved. Scene-change recall was 100% in the dynamic test.")}
+{figure(charts['filter'], "Figure 9 — Frame drop and estimated token savings for a static webcam and for four dynamic scenes. Dark bars are frames dropped; light bars are estimated visual tokens saved. Scene-change recall was 100% in the dynamic test.")}
 {table(["Stage", "Frames", "Dropped", "Tokens saved", "Scene recall", "P50 / P95 latency"], filter_rows, num_cols=(1,2,3,4,5))}
 <p class="small">Token savings use the configured accounting of 1,024 raw tokens per frame versus
 256 per kept keyframe. The MobileCLIP gate adds a second, semantic layer: a static talking head sends
@@ -1553,10 +1597,10 @@ transit and the client's playback pre-buffer add to the user-perceived delay and
 <li><b>Replay is recorded speech, not a live person.</b> Polite mode pauses the source while the agent
 speaks and resumes 300 ms later, which models a cooperative user; overlapping speech is supported but
 not part of the reported replay numbers.</li>
-<li><b>The barge-in metric has a defined start point.</b> The {BARG['p50']:.3f} ms cutoff excludes the
-128 ms onset qualification. The ~131 ms full budget is an arithmetic decomposition; the 150 ms target
-is met under that definition, not by the {BARG['p50']:.3f} ms number alone. The open-speaker results
-come from the offline echo benchmark.</li>
+<li><b>The barge-in metric has a defined start point.</b> The {BARG['p50']:.3f} ms component cutoff
+excludes the onset qualification; the live figure ({LIVE['barge_p50']:.1f} ms P50 /
+{LIVE['barge_p95']:.1f} ms P95) includes it but comes from {LIVE['barge_n']} interruptions in one
+session. The open-speaker results come from the offline echo benchmark.</li>
 <li><b>Visual-verbal accuracy is not scored.</b> The harness logs whether a turn attached an image and
 what the model replied, and explicit visual questions are answered from the attached frame, but there
 is no quantitative visual-QA benchmark. This report claims latency and gating results only.</li>
@@ -1566,9 +1610,9 @@ rule-based on face presence, not identity tracking, so a second person in frame 
 </ol>
 <h2>Next measurements</h2>
 <ul>
-<li>A live session with the current fixes, using the replay harness to compare a real human against the
-recorded corpus turn for turn, including the full-pipeline open-speaker barge-in run
-(<span class="note">benchmarks/barge_in_live.py</span>).</li>
+<li>More live sessions captured with <span class="note">VOICE_AGENT_CAPTURE_DIR</span> and replayed, to
+compare real people against the recorded corpus turn for turn, plus the full-pipeline open-speaker
+barge-in run (<span class="note">benchmarks/barge_in_live.py</span>).</li>
 <li>A larger, pause-annotated corpus with more unfinished-sounding endings, to characterize the
 end-of-turn tail instead of describing it from a handful of turns.</li>
 <li>Client-perceived latency including WebRTC transit and the playback pre-buffer, and a repeat on a
