@@ -215,7 +215,10 @@ async def pace_frames(
             await asyncio.sleep(delay)
         await session.handle_audio_frame(pcm[k * FRAME : (k + 1) * FRAME].tobytes())
         if video and k % 6 == 0:
-            await session.handle_video_frame(video[video_state["idx"] % len(video)])
+            await session.handle_video_frame(
+                video[video_state["idx"] % len(video)],
+                capture_ts_ms=time.time() * 1000.0,
+            )
             video_state["idx"] += 1
         if stop_when_audio and harness.first_audio_t is not None:
             return

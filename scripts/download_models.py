@@ -2,7 +2,7 @@
 
 Downloads and verifies every local model the GPU-only voice pipeline needs:
 Silero VAD v6, MediaPipe face landmarks, MobileCLIP2-S0 image embeddings,
-ERes2NetV2 speaker embedding, Smart Turn v3.2 GPU, Parakeet TDT 0.6B v3
+ERes2NetV2 speaker embedding, Smart Turn v3.2 GPU, Parakeet TDT 0.6B v2 English
 (onnx-asr), Kokoro TTS, the LFM3-VL-2B llama.cpp GGUF pair, and the repo-local
 llama.cpp b13171 Windows CUDA binaries (models/bin/). Everything stays inside
 <repo_root>/models/; user-home HuggingFace/Torch/XDG caches are never written.
@@ -27,7 +27,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 MODELS_DIR = REPO_ROOT / "models"
 
-PARAKEET_DIR = "asr/parakeet-tdt-0.6b-v3-onnx"
+PARAKEET_REPO = "parakeet-tdt-0.6b-v2-onnx"
+PARAKEET_DIR = f"asr/{PARAKEET_REPO}"
+PARAKEET_URL = f"https://huggingface.co/istupakov/{PARAKEET_REPO}/resolve/main"
 PARAKEET_FILES = (
     "config.json",
     "vocab.txt",
@@ -195,25 +197,25 @@ MODEL_SPECS: list[ModelSpec] = [
         name="parakeet_config",
         tier="edge",
         rel_path=f"{PARAKEET_DIR}/config.json",
-        url="https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/config.json",
+        url=f"{PARAKEET_URL}/config.json",
         min_bytes=50,
-        description="onnx-asr Parakeet TDT 0.6B v3 model config",
+        description="onnx-asr Parakeet TDT 0.6B v2 model config",
         verifier="json",
     ),
     ModelSpec(
         name="parakeet_vocab",
         tier="edge",
         rel_path=f"{PARAKEET_DIR}/vocab.txt",
-        url="https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/vocab.txt",
-        min_bytes=80_000,
-        description="Parakeet TDT 0.6B v3 sentencepiece vocabulary",
+        url=f"{PARAKEET_URL}/vocab.txt",
+        min_bytes=5_000,
+        description="Parakeet TDT 0.6B v2 sentencepiece vocabulary",
         verifier="nonempty",
     ),
     ModelSpec(
         name="parakeet_nemo128",
         tier="edge",
         rel_path=f"{PARAKEET_DIR}/nemo128.onnx",
-        url="https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/nemo128.onnx",
+        url=f"{PARAKEET_URL}/nemo128.onnx",
         min_bytes=100_000,
         description="Parakeet frontend 128-bin mel filterbank ONNX",
         verifier="onnx",
@@ -222,8 +224,8 @@ MODEL_SPECS: list[ModelSpec] = [
         name="parakeet_decoder_joint",
         tier="edge",
         rel_path=f"{PARAKEET_DIR}/decoder_joint-model.onnx",
-        url="https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/decoder_joint-model.onnx",
-        min_bytes=60_000_000,
+        url=f"{PARAKEET_URL}/decoder_joint-model.onnx",
+        min_bytes=30_000_000,
         description="Parakeet TDT decoder + joint network ONNX",
         verifier="onnx",
     ),
@@ -231,7 +233,7 @@ MODEL_SPECS: list[ModelSpec] = [
         name="parakeet_encoder_data",
         tier="edge",
         rel_path=f"{PARAKEET_DIR}/encoder-model.onnx.data",
-        url="https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/encoder-model.onnx.data",
+        url=f"{PARAKEET_URL}/encoder-model.onnx.data",
         min_bytes=2_000_000_000,
         description="Parakeet encoder external FP32 weights (~2.4 GiB)",
         verifier="nonempty",
@@ -240,7 +242,7 @@ MODEL_SPECS: list[ModelSpec] = [
         name="parakeet_encoder",
         tier="edge",
         rel_path=f"{PARAKEET_DIR}/encoder-model.onnx",
-        url="https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/encoder-model.onnx",
+        url=f"{PARAKEET_URL}/encoder-model.onnx",
         min_bytes=35_000_000,
         description="Parakeet encoder graph (weights in encoder-model.onnx.data)",
         verifier="onnx_external",

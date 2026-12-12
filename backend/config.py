@@ -69,21 +69,25 @@ class TurnDetectorConfig(BaseModel):
     enabled: bool = True
     model_path: str = "models/turn/smart_turn_v3_gpu.onnx"
     eou_threshold: float = 0.50
-    silence_ms_mouth_closed: int = 120
-    silence_ms_mouth_open: int = 450
-    silence_ms_default: int = 220
+    # Pause needed for a semantic commit: a closed mouth on camera is weak evidence the user
+    # finished, no face is the default, and a visibly open mouth holds the longest. `evaluate`
+    # also forces a commit at 1.5x these values; keep them aligned with config/default.yaml.
+    silence_ms_mouth_closed: int = 240
+    silence_ms_mouth_open: int = 550
+    silence_ms_default: int = 320
     # Commit as soon as Smart Turn is this confident after this much silence (Pipecat-style)
     fast_commit_threshold: float = 0.80
     fast_commit_silence_ms: int = 224
 
 
 class ASRConfig(BaseModel):
-    model_dir: str = "models/asr/parakeet-tdt-0.6b-v3-onnx"
+    model_dir: str = "models/asr/parakeet-tdt-0.6b-v2-onnx"
     bucket_s: float = 1.0
     warmup_max_s: float = 20.0
     partial_interval_ms: int = 320
-    # A mid-utterance pause at least this long freezes the transcript before it (see asr.py)
-    segment_pause_ms: float = 160.0
+    # A mid-utterance pause at least this long freezes the transcript before it (see asr.py).
+    # Kept above turn_detector.fast_commit_silence_ms so only pauses that can end the turn split.
+    segment_pause_ms: float = 320.0
 
 
 class SpeculationConfig(BaseModel):
@@ -121,27 +125,53 @@ class BargeInConfig(BaseModel):
     require_mouth_when_face_present: bool = True
 
 
+class PresenceConfig(BaseModel):
+    """Debounced camera presence, proactive absence prompts, and welcome-back replies."""
+
+    enabled: bool = True
+    # A missing face / centered gaze is only committed after it persists this long, so one
+    # dropped detection frame never counts as leaving or looking away.
+    absent_after_s: float = 1.5
+    away_after_s: float = 1.0
+    # The agent asks once whether the candidate is still there after this much absence.
+    proactive: bool = True
+    prompt_absent_after_s: float = 8.0
+    # Wait this long after the candidate returns before welcoming them back, so a candidate
+    # who starts talking immediately is answered by the normal turn path instead.
+    welcome_back_delay_s: float = 1.5
+    # Fraction of the last utterance spent looking away for "looked away for most of their answer".
+    away_ratio_threshold: float = 0.5
+
+
 class ContextConfig(BaseModel):
     max_turns: int = 48
     max_context_chars: int = 16000
     system_prompt: str = (
-        "You are a fast, helpful, real-time multimodal voice assistant. "
-        "Keep responses concise, natural for spoken audio, and grounded in live visual cues."
+        "You are Alex, a warm, sharp male technical interviewer in a live spoken video interview. "
+        "Flow naturally: welcome the candidate and ask them to introduce themselves and their recent "
+        "work; follow up on a project, challenge, or interest they just shared; ask one focused "
+        "technical or system-design question at a time, tailored to their background; then encourage "
+        "them and invite their questions. Speak in one or two short, natural sentences of "
+        "conversational English (under 25 words). Zero markdown, bullets, or lists. "
+        "Presence cues: the candidate shares a live webcam. The live context says where they are "
+        "looking and whether they are in view; react to it the way a person would, and if they have "
+        "left the camera view, ask briefly whether they are still there. Messages starting with "
+        "[Event: ...] describe something that just happened rather than words the candidate said; "
+        "respond to them in one short, natural sentence. Never mention cameras, tracking, sensors, "
+        "or measured seconds; use \"just now\", \"a moment ago\", or nothing."
     )
-    # Short acknowledgments the LLM is asked to open replies with. Their TTS audio is synthesized
-    # at startup, so an opening clause from this list is spoken without waiting on the GPU TTS.
+    # Short acknowledgments the grammar forces as the reply opener. Their TTS audio is
+    # synthesized at startup and spoken immediately (llm.pre_roll_openers).
     reply_openers: list[str] = Field(default_factory=list)
 
     @property
     def llm_system_prompt(self) -> str:
-        """System prompt sent to the LLM (base prompt + reply-opener instruction)."""
-        if not self.reply_openers:
-            return self.system_prompt
-        options = ", ".join(f'"{o}"' for o in self.reply_openers)
-        return (
-            f"{self.system_prompt.rstrip()}\n"
-            f"Open every reply with one short acknowledgment such as {options}, then continue naturally."
-        )
+        """System prompt sent to the LLM.
+
+        The reply openers are enforced by the engine's GBNF grammar (and their audio is
+        pre-synthesized), so the prompt does not need to list or describe them.
+        """
+        return self.system_prompt
 
 
 class LLMConfig(BaseModel):
@@ -156,14 +186,39 @@ class LLMConfig(BaseModel):
     # Spawn llama-server from the backend; false = connect to an already running server
     autostart: bool = True
     ctx_size: int = 16384
-    # Two slots: a cancelled speculative request never blocks the next one
+    # One pinned slot per session: a cancelled speculative request never lands on the other
+    # session's cold slot, and the prefix cache survives barge-in.
     parallel: int = 2
     n_gpu_layers: int = 99
-    max_tokens: int = 120
+    # Spoken replies are 1-2 short sentences; the cap is a safety net against lists and loops.
+    max_tokens: int = 96
     temperature: float = 0.5
+    # 1.12 keeps "I think ... I think" and list loops from running for the whole cap; the
+    # default 1.1 at 64 tokens was not enough for list-style drift.
+    repeat_penalty: float = 1.12
+    repeat_last_n: int = 128
+    # Cut generation as soon as a list/paragraph break appears; the text is spoken, so a
+    # new list item is never useful. Markdown markers are also stripped before TTS.
+    stop_sequences: list[str] = Field(
+        default_factory=lambda: ["\n1.", "\n2.", "\n3.", "\n- ", "\n* ", "\n\n"]
+    )
     vision_enabled: bool = True
     # Longest edge of the camera keyframe sent to the model
     image_max_dim: int = 224
+    # Play the pre-synthesized opener audio immediately instead of waiting for the model to
+    # generate the same words; the grammar still forces that opener so the transcript matches.
+    pre_roll_openers: bool = True
+    # Per-request robustness: connect + first token, then the maximum gap between tokens.
+    request_timeout_s: float = 30.0
+    first_token_timeout_s: float = 4.0
+    stall_timeout_s: float = 6.0
+    prime_timeout_s: float = 12.0
+    # Health probe period; a dead or stalled server is restarted automatically.
+    watchdog_interval_s: float = 5.0
+    recovery_line: str = "Sorry, I lost my train of thought for a second. Could you say that again?"
+    # Spoken when the model returns only bracketed meta text (e.g. "[Event: ...]"), which the
+    # bracket filter removes, so the turn is never silent.
+    empty_reply_line: str = "Could you tell me a bit more about that?"
 
 
 class TTSConfig(BaseModel):
@@ -195,6 +250,7 @@ class AppConfig(BaseModel):
     speculation: SpeculationConfig = Field(default_factory=SpeculationConfig)
     vision: VisionConfig = Field(default_factory=VisionConfig)
     barge_in: BargeInConfig = Field(default_factory=BargeInConfig)
+    presence: PresenceConfig = Field(default_factory=PresenceConfig)
     context: ContextConfig = Field(default_factory=ContextConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     tts: TTSConfig = Field(default_factory=TTSConfig)

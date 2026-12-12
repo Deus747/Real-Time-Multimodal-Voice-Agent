@@ -14,9 +14,11 @@ import struct
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
+import cv2
 import numpy as np
 
 from backend.audio.speaker_id import SpeakerContinuityTracker
@@ -25,6 +27,7 @@ from backend.audio.vad import VoiceActivityDetector
 from backend.barge_in.controller import BargeInController
 from backend.config import AppConfig, get_config
 from backend.core.bus import AsyncEventBus
+from backend.core.capture import capture_from_env
 from backend.core.context import INTERRUPTION_MARKER, ConversationContextManager
 from backend.core.events import (
     BargeInEvent,
@@ -34,6 +37,7 @@ from backend.core.events import (
     SpeakerIDEvent,
     VADEvent,
 )
+from backend.core.presence import PresenceEvent, PresenceTracker
 from backend.core.telemetry import StageProfiler
 from backend.inference import create_engine
 from backend.inference.base import InferenceEngine, InferenceRequest
@@ -45,6 +49,10 @@ logger = logging.getLogger(__name__)
 MSG_AUDIO_IN = 0x01
 MSG_VIDEO_IN = 0x02
 MSG_AUDIO_OUT = 0x11
+
+# A frame that waited behind a slow frame is skipped: a late overlay is worse than none, and
+# skipping stops the single-slot queue from compounding under load.
+VIDEO_STALE_QUEUE_MS = 400.0
 
 # An interruption before this much reply audio was played means the user never heard the
 # agent: the committed utterance was only a mid-sentence pause.
@@ -112,10 +120,12 @@ class SessionOrchestrator:
         self.epoch_counter = EpochCounter(initial=0)
         self.bus = AsyncEventBus(default_maxsize=256)
         self.profiler = StageProfiler(history_size=self.config.telemetry.history_size)
+        self.presence = PresenceTracker(config=self.config.presence)
         self.context = ConversationContextManager(
             system_prompt=self.config.context.llm_system_prompt,
             max_turns=self.config.context.max_turns,
             max_context_chars=self.config.context.max_context_chars,
+            presence=self.presence if self.config.presence.enabled else None,
         )
 
         # Perception & Barge-In modules
@@ -134,6 +144,9 @@ class SessionOrchestrator:
         )
         self.visual_buffer = DynamicVisualBuffer(config=self.config.vision)
         self.face_extractor = FaceFeatureExtractor(config=self.config.vision)
+        # Vision never shares the default executor with ASR/turn-detection `to_thread` work, so a
+        # busy speech turn cannot delay the camera overlay.
+        self._vision_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vision")
         self.barge_in = BargeInController(
             epoch_counter=self.epoch_counter,
             config=self.config.barge_in,
@@ -176,9 +189,16 @@ class SessionOrchestrator:
         self._audio_start_ns_by_epoch: dict[int, int] = {}
         self._inference_task: asyncio.Task[None] | None = None
         self._active_inference_epoch: int | None = None
-        self._pending_video: tuple[bytes | np.ndarray, int, bool] | None = None
+        self._pending_video: tuple[bytes | np.ndarray, int, bool, float | None, int] | None = None
         self._video_event = asyncio.Event()
         self._video_worker_task: asyncio.Task[None] | None = None
+        # Freshest camera frame for the VLM. The keyframe ring can be seconds old (the filter
+        # drops static frames), so a turn attaches the frame received last instead.
+        self._latest_frame_jpeg: bytes | None = None
+        self._latest_frame_array: np.ndarray | None = None
+        self._latest_frame_ts_ms: float = 0.0
+        # The camera overlay only needs the landmark geometry while the camera card is visible.
+        self._overlay_geometry: bool = True
         self._last_vad_state: str = "IDLE"
         self._vad_silent_skip: int = 0
         # Per-turn image gate (see _scene_changed_since_last_image)
@@ -187,9 +207,21 @@ class SessionOrchestrator:
         self._latest_keyframe_emb: np.ndarray | None = None
         self._sent_keyframe_emb: np.ndarray | None = None
         self._sent_keyframe_ns: int = 0
+        # Identity of each frame the engine primed into its prompt cache, keyed by the token
+        # prime_visual returned: a primed frame can be older than the latest keyframe, and a
+        # speculative request may consume it before the turn commits. Keep a few tokens.
+        self._primed_frames: dict[int, tuple[int, np.ndarray | None, int]] = {}
         self._turn_index: int = 0
         self._speaker_safe_mode: bool = False
         self._base_barge_in_mode: str = self.barge_in.sensitivity_mode
+        # Proactive presence turns: one absence prompt per absence, then one welcome-back.
+        self._presence_hud_state: str = ""
+        self._presence_watch_task: asyncio.Task[None] | None = None
+        self._welcome_task: asyncio.Task[None] | None = None
+        self._absence_prompted: bool = False
+        self._interview_started: bool = False
+        # Optional raw packet capture for replay benchmarking (no-op unless the env var is set)
+        self._capture = capture_from_env()
         self._closed = False
         self._warmed_up = False
 
@@ -219,19 +251,30 @@ class SessionOrchestrator:
             self._warmed_up = True
         if self._video_worker_task is None or self._video_worker_task.done():
             self._video_worker_task = self._spawn_task(self._video_worker_loop())
+        if self.config.presence.enabled and (
+            self._presence_watch_task is None or self._presence_watch_task.done()
+        ):
+            self._presence_watch_task = self._spawn_task(self._presence_watch_loop())
         await self._send_json({"type": "epoch_sync", "epoch": self.epoch_counter.current})
         await self._send_json({"type": "agent_state", "state": "IDLE"})
 
     async def handle_binary_packet(self, data: bytes) -> None:
+        self._capture.record(data)
         if len(data) < 5:
             return
         msg_type = data[0]
+        if msg_type == MSG_VIDEO_IN:
+            # <BId: type, epoch, client capture timestamp (ms), then JPEG
+            if len(data) < 13:
+                return
+            pkt_epoch, capture_ts_ms = struct.unpack("<Id", data[1:13])
+            await self.handle_video_frame(
+                data[13:], epoch=pkt_epoch, capture_ts_ms=capture_ts_ms
+            )
+            return
         (pkt_epoch,) = struct.unpack("<I", data[1:5])
-        payload = data[5:]
         if msg_type == MSG_AUDIO_IN:
-            await self.handle_audio_frame(payload, epoch=pkt_epoch)
-        elif msg_type == MSG_VIDEO_IN:
-            await self.handle_video_frame(payload, epoch=pkt_epoch)
+            await self.handle_audio_frame(data[5:], epoch=pkt_epoch)
 
     async def handle_json_message(self, msg: dict[str, Any]) -> None:
         msg_type = msg.get("type")
@@ -252,6 +295,9 @@ class SessionOrchestrator:
             text = str(msg.get("text", "")).strip()
             if text:
                 await self.handle_text_turn(text)
+        elif msg_type == "set_overlay":
+            # The camera overlay is hidden (tab in the background): stop sending landmark geometry.
+            self._overlay_geometry = bool(msg.get("geometry", True))
         elif msg_type == "set_barge_in_sensitivity":
             mode = str(msg.get("mode", "balanced"))
             self._base_barge_in_mode = mode.strip().lower() or "balanced"
@@ -428,6 +474,7 @@ class SessionOrchestrator:
                 self._speech_chunks.clear()
                 self._seed_continuation()
                 self._flush_pre_roll_into_turn()
+                self.presence.begin_utterance()
                 self._speech_chunks.append(pcm16_bytes)
                 self._speech_frames_count = 1
                 self._feed_asr(pcm16_bytes)
@@ -454,6 +501,7 @@ class SessionOrchestrator:
             self._silence_onset_ns = 0
             self._last_speech_ns = time.perf_counter_ns()
             if not self._speech_chunks:
+                self.presence.begin_utterance()
                 self._flush_pre_roll_into_turn()
             if len(self._speech_chunks) < self._max_turn_chunks:
                 self._speech_chunks.append(pcm16_bytes)
@@ -648,6 +696,7 @@ class SessionOrchestrator:
                 )
             if self._closed or not self.epoch_counter.is_valid(epoch) or self._speech_chunks:
                 return
+            self.presence.end_utterance(speech_end_ns)
             await self._launch_turn_inference(
                 user_audio_pcm16=turn_ev.audio_pcm16,
                 user_transcript=transcript_text,
@@ -668,11 +717,36 @@ class SessionOrchestrator:
         *,
         epoch: int = 0,
         is_rgb: bool = False,
+        capture_ts_ms: float | None = None,
     ) -> None:
         if self._closed:
             return
-        # Latest-frame-wins (drop-oldest) so vision never creates audio/VAD backpressure
-        self._pending_video = (frame_data, self.epoch_counter.current, is_rgb)
+        received_ns = time.perf_counter_ns()
+        wall_ms = time.time() * 1000.0
+        if capture_ts_ms is not None:
+            # Camera encode + network transit, measured before any server work starts.
+            self.profiler.record("vision_transport_ms", max(0.0, wall_ms - capture_ts_ms))
+        # Keep the newest frame for the VLM; a raw WebRTC frame is encoded lazily on a turn.
+        if isinstance(frame_data, (bytes, bytearray, memoryview)):
+            self._latest_frame_jpeg = bytes(frame_data)
+            self._latest_frame_array = None
+        else:
+            self._latest_frame_array = frame_data
+            self._latest_frame_jpeg = None
+        # Only a client capture timestamp is meaningful here; raw WebRTC frames carry none.
+        self._latest_frame_ts_ms = float(capture_ts_ms) if capture_ts_ms is not None else 0.0
+
+        # Latest-frame-wins (drop-oldest): a frame still waiting when a newer one arrives is
+        # discarded, so vision never creates audio/VAD backpressure and never draws an old pose.
+        if self._pending_video is not None:
+            self.profiler.increment("vision_frames_superseded")
+        self._pending_video = (
+            frame_data,
+            self.epoch_counter.current,
+            is_rgb,
+            capture_ts_ms,
+            received_ns,
+        )
         self._video_event.set()
         if self._video_worker_task is None or self._video_worker_task.done():
             await self._process_one_video_frame()
@@ -691,31 +765,82 @@ class SessionOrchestrator:
         if item is None or self._closed:
             return
         self._pending_video = None
-        frame_data, frame_epoch, is_rgb = item
+        frame_data, frame_epoch, is_rgb, capture_ts_ms, received_ns = item
 
-        keyframe, face_ev = await asyncio.to_thread(
+        queue_ms = (time.perf_counter_ns() - received_ns) / 1e6
+        if queue_ms > VIDEO_STALE_QUEUE_MS:
+            # Vision fell behind: skip this frame rather than spend CPU on an already stale pose.
+            self.profiler.increment("vision_frames_skipped")
+            self.profiler.record("vision_skipped_queue_ms", queue_ms)
+            return
+        self.profiler.record("vision_queue_ms", queue_ms)
+
+        loop = asyncio.get_running_loop()
+        keyframe, face_ev, timings = await loop.run_in_executor(
+            self._vision_executor,
             self._process_vision_sync,
             frame_data,
             frame_epoch,
             is_rgb,
         )
+        for name, value in timings.items():
+            self.profiler.record(f"vision_{name}_ms", value)
 
         if face_ev is not None:
             self._latest_face = face_ev
             self.context.update_face_state(face_ev)
-            await self._send_json(
+            await self._on_face_presence(face_ev)
+            await self._send_face_state(face_ev, capture_ts_ms)
+
+        if keyframe is not None:
+            self._latest_keyframe_id = int(keyframe.frame_id)
+            self._latest_keyframe_emb = keyframe.embedding
+            keyframes = self.visual_buffer.get_keyframes()
+            self.context.update_keyframes(keyframes)
+            self.profiler.record("visual_frame_drop_pct", keyframe.drop_rate_pct)
+            self.profiler.record("token_savings_pct", keyframe.token_savings_pct)
+            await self._send_keyframe(keyframe, capture_ts_ms)
+            if self._scene_changed_since_last_image():
+                token = await self.engine.prime_visual(keyframe.jpeg_bytes)
+                if token is not None:
+                    # The engine holds this exact frame for the next prompt; retain its
+                    # identity so the gate compares later keyframes against it, not the newest.
+                    self._primed_frames[token] = (
+                        int(keyframe.frame_id),
+                        keyframe.embedding,
+                        time.perf_counter_ns(),
+                    )
+                    while len(self._primed_frames) > 8:
+                        self._primed_frames.pop(next(iter(self._primed_frames)))
+
+        if capture_ts_ms is not None:
+            # Camera age once the overlay payload has been handed to the transport.
+            self.profiler.record(
+                "vision_lag_ms", max(0.0, time.time() * 1000.0 - capture_ts_ms)
+            )
+
+    async def _send_face_state(
+        self, face_ev: FaceStateEvent, capture_ts_ms: float | None
+    ) -> None:
+        started_ns = time.perf_counter_ns()
+        payload: dict[str, Any] = {
+            "type": "face_state",
+            "frame_ts_ms": capture_ts_ms,
+            "face_present": face_ev.face_present,
+            "gaze_direction": face_ev.gaze_direction,
+            "yaw": face_ev.yaw,
+            "pitch": face_ev.pitch,
+            "roll": face_ev.roll,
+            "mouth_state": face_ev.mouth_state,
+            "jaw_open": face_ev.jaw_open,
+            "mar": face_ev.mar,
+            "lip_motion_energy": face_ev.lip_motion_energy,
+            "context_tag": face_ev.context_tag,
+        }
+        if self._overlay_geometry:
+            # Landmark geometry is the bulk of this payload and only the camera overlay uses it.
+            payload.update(
                 {
-                    "type": "face_state",
-                    "face_present": face_ev.face_present,
-                    "gaze_direction": face_ev.gaze_direction,
-                    "yaw": face_ev.yaw,
-                    "pitch": face_ev.pitch,
-                    "roll": face_ev.roll,
-                    "mouth_state": face_ev.mouth_state,
-                    "jaw_open": face_ev.jaw_open,
-                    "mar": face_ev.mar,
-                    "lip_motion_energy": face_ev.lip_motion_energy,
-                    "context_tag": face_ev.context_tag,
                     "bbox": face_ev.bbox,
                     "left_eye": face_ev.left_eye,
                     "right_eye": face_ev.right_eye,
@@ -727,37 +852,183 @@ class SessionOrchestrator:
                     "landmarks_subset": face_ev.landmarks_subset,
                 }
             )
+        await self._send_json(payload)
+        self.profiler.record(
+            "vision_face_send_ms", (time.perf_counter_ns() - started_ns) / 1e6
+        )
 
-        if keyframe is not None:
-            self._latest_keyframe_id = int(keyframe.frame_id)
-            self._latest_keyframe_emb = keyframe.embedding
-            keyframes = self.visual_buffer.get_keyframes()
-            self.context.update_keyframes(keyframes)
-            self.profiler.record("visual_frame_drop_pct", keyframe.drop_rate_pct)
-            self.profiler.record("token_savings_pct", keyframe.token_savings_pct)
-            await self._send_json(
-                {
-                    "type": "keyframe",
-                    "frame_id": keyframe.frame_id,
-                    "jpeg_b64": base64.b64encode(keyframe.jpeg_bytes).decode("ascii"),
-                    "dhash_distance": keyframe.dhash_distance,
-                    "ssim_score": keyframe.ssim_score,
-                    "drop_rate_pct": keyframe.drop_rate_pct,
-                    "token_savings_pct": keyframe.token_savings_pct,
-                    "frames_kept": self.visual_buffer.frames_kept,
-                    "frames_received": self.visual_buffer.frames_received,
-                }
-            )
+    async def _send_keyframe(self, keyframe: KeyframeEvent, capture_ts_ms: float | None) -> None:
+        started_ns = time.perf_counter_ns()
+        payload = {
+            "type": "keyframe",
+            "frame_ts_ms": capture_ts_ms,
+            "frame_id": keyframe.frame_id,
+            "jpeg_b64": base64.b64encode(keyframe.jpeg_bytes).decode("ascii"),
+            "dhash_distance": keyframe.dhash_distance,
+            "ssim_score": keyframe.ssim_score,
+            "drop_rate_pct": keyframe.drop_rate_pct,
+            "token_savings_pct": keyframe.token_savings_pct,
+            "frames_kept": self.visual_buffer.frames_kept,
+            "frames_received": self.visual_buffer.frames_received,
+        }
+        await self._send_json(payload)
+        self.profiler.record(
+            "vision_keyframe_send_ms", (time.perf_counter_ns() - started_ns) / 1e6
+        )
 
     def _process_vision_sync(
         self,
         frame_data: bytes | np.ndarray,
         epoch: int,
         is_rgb: bool,
-    ) -> tuple[KeyframeEvent | None, FaceStateEvent | None]:
-        keyframe = self.visual_buffer.process_frame(frame_data, epoch=epoch, is_rgb=is_rgb)
-        face_ev = self.face_extractor.process_frame(frame_data, epoch=epoch, is_rgb=is_rgb)
-        return keyframe, face_ev
+    ) -> tuple[KeyframeEvent | None, FaceStateEvent | None, dict[str, float]]:
+        """Decode once, then run both consumers on the same BGR frame.
+
+        The filter and MediaPipe used to decode the JPEG independently; sharing the buffer
+        removes one full JPEG decode per frame from the video chain.
+        """
+        timings: dict[str, float] = {"decode": 0.0, "filter": 0.0, "face": 0.0}
+        bgr = frame_data
+        frame_is_rgb = is_rgb
+        if isinstance(frame_data, (bytes, bytearray, memoryview)):
+            start_ns = time.perf_counter_ns()
+            buf = np.frombuffer(frame_data, dtype=np.uint8)
+            bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+            timings["decode"] = (time.perf_counter_ns() - start_ns) / 1e6
+            frame_is_rgb = False
+            if bgr is None:
+                return None, None, timings
+
+        start_ns = time.perf_counter_ns()
+        keyframe = self.visual_buffer.process_frame(bgr, epoch=epoch, is_rgb=frame_is_rgb)
+        timings["filter"] = (time.perf_counter_ns() - start_ns) / 1e6
+        for name, value in self.visual_buffer.last_timings_ms.items():
+            timings[f"filter_{name}"] = value
+
+        start_ns = time.perf_counter_ns()
+        face_ev = self.face_extractor.process_frame(bgr, epoch=epoch, is_rgb=frame_is_rgb)
+        timings["face"] = (time.perf_counter_ns() - start_ns) / 1e6
+        return keyframe, face_ev, timings
+
+    def _freshest_frame_jpeg(self) -> bytes | None:
+        """Latest camera frame as JPEG (raw WebRTC frames are encoded on first use)."""
+        if self._latest_frame_jpeg is None and self._latest_frame_array is not None:
+            ok, enc = cv2.imencode(
+                ".jpg",
+                self._latest_frame_array,
+                [int(cv2.IMWRITE_JPEG_QUALITY), int(self.config.vision.jpeg_quality)],
+            )
+            self._latest_frame_array = None
+            if ok:
+                self._latest_frame_jpeg = enc.tobytes()
+        return self._latest_frame_jpeg
+
+    async def _on_face_presence(self, face_ev: FaceStateEvent) -> None:
+        """Debounce this frame into presence events, HUD updates, and welcome-back turns."""
+        if not self.config.presence.enabled:
+            return
+        await self._handle_presence_events(self.presence.observe(face_ev))
+
+    async def _handle_presence_events(self, events: list[PresenceEvent]) -> None:
+        snapshot = self.presence.snapshot()
+        if snapshot.present:
+            state = "looking" if snapshot.looking_at_camera else "looking_away"
+        else:
+            state = "absent"
+        if events or state != self._presence_hud_state:
+            self._presence_hud_state = state
+            await self._send_json(
+                {
+                    "type": "presence",
+                    "state": state,
+                    "event": events[-1].kind if events else None,
+                    "present": snapshot.present,
+                    "looking_at_camera": snapshot.looking_at_camera,
+                    "absent_for_s": round(snapshot.absent_for_s, 1),
+                    "away_for_s": round(snapshot.away_for_s, 1),
+                }
+            )
+        for event in events:
+            self.profiler.increment(f"presence_{event.kind}")
+            if event.kind == "returned" and self._absence_prompted:
+                self._absence_prompted = False
+                if self.config.presence.proactive and (
+                    self._welcome_task is None or self._welcome_task.done()
+                ):
+                    self._welcome_task = self._spawn_task(self._welcome_back_after_return(event))
+
+    async def _presence_watch_loop(self) -> None:
+        """Tick presence timeouts while frames stall and ask once after a long absence."""
+        try:
+            while not self._closed:
+                await asyncio.sleep(0.5)
+                if self._closed:
+                    return
+                events = self.presence.poll()
+                if events:
+                    await self._handle_presence_events(events)
+                await self._maybe_prompt_absence()
+        except asyncio.CancelledError:
+            raise
+
+    async def _maybe_prompt_absence(self) -> None:
+        """Speak once when the candidate has been out of view long enough and everyone is idle."""
+        if not self.config.presence.proactive or self._absence_prompted or self._closed:
+            return
+        if not self._interview_started or not self.presence.ever_seen:
+            return
+        snapshot = self.presence.snapshot()
+        if snapshot.present or snapshot.absent_for_s < self.config.presence.prompt_absent_after_s:
+            return
+        if not self._agent_idle():
+            return
+        self._absence_prompted = True
+        seconds = max(1, int(round(snapshot.absent_for_s)))
+        await self._launch_proactive_turn(
+            f"[Event: the candidate left the camera view {seconds} s ago and has not spoken]"
+        )
+
+    async def _welcome_back_after_return(self, event: PresenceEvent) -> None:
+        """Welcome the candidate back once, unless they start talking or a reply is in progress."""
+        turn_index_at_return = self._turn_index
+        try:
+            await asyncio.sleep(self.config.presence.welcome_back_delay_s)
+            if self._closed or not self._agent_idle():
+                return
+            if self._last_speech_ns >= event.at_ns or self._turn_index != turn_index_at_return:
+                return
+            if not self.presence.snapshot().present:
+                return
+            seconds = max(1, int(round(event.duration_s)))
+            await self._launch_proactive_turn(
+                f"[Event: the candidate just came back into view after {seconds} s away]"
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Welcome-back turn error: %s", exc)
+
+    async def _launch_proactive_turn(self, event_text: str) -> int:
+        return await self._launch_turn_inference(
+            user_audio_pcm16=b"",
+            user_transcript=event_text,
+            vad_ms=0.0,
+            eou_ms=0.0,
+            proactive=True,
+        )
+
+    def _agent_idle(self) -> bool:
+        """True only when no reply, user speech, end-of-turn evaluation, or speculation is active."""
+        task = self._inference_task
+        if task is not None and not task.done():
+            return False
+        if self.barge_in.agent_speaking:
+            return False
+        if self._speech_chunks or self._last_vad_state == "USER_SPEAKING":
+            return False
+        if self._eou_task is not None and not self._eou_task.done():
+            return False
+        return self._spec is None
 
     async def handle_text_turn(self, text: str) -> int:
         """Start an inference turn from an explicit text prompt (useful for HUD/tests)."""
@@ -927,8 +1198,12 @@ class SessionOrchestrator:
         asr_ms: float = 0.0,
         speech_end_ns: int = 0,
         speculation: _Speculation | None = None,
+        proactive: bool = False,
     ) -> int:
         await self._cancel_active_inference()
+        if proactive and not self._agent_idle():
+            # The candidate started talking while the proactive turn was being prepared.
+            return 0
 
         spec = speculation
         if spec is not None and spec.request is not None and spec.epoch > self.epoch_counter.current:
@@ -945,16 +1220,16 @@ class SessionOrchestrator:
                 user_transcript=user_transcript,
                 user_audio_pcm16=user_audio_pcm16,
             )
+        request.metadata["proactive"] = proactive
+        if not proactive:
+            self._interview_started = True
         self._active_inference_epoch = epoch
         self._played_ms_by_epoch[epoch] = 0.0
         self._last_turn_audio = (epoch, user_audio_pcm16)
 
-        # Commit per-turn visual gating state for the request actually being answered
+        # The image gate commits once the engine has built the prompt, because only then is
+        # it known whether a primed frame or the request's newest frame was attached.
         self._turn_index += 1
-        if request.metadata.get("visual_changed") and int(request.metadata.get("keyframe_id", 0)) > 0:
-            self._last_sent_keyframe_id = int(request.metadata["keyframe_id"])
-            self._sent_keyframe_emb = self._latest_keyframe_emb
-            self._sent_keyframe_ns = time.perf_counter_ns()
 
         display_user = user_transcript or "[spoken audio turn]"
         self.context.add_user_turn(display_user, epoch=epoch)
@@ -967,6 +1242,7 @@ class SessionOrchestrator:
                 "text": display_user,
                 "is_delta": False,
                 "interrupted": False,
+                "proactive": proactive,
             }
         )
         await self._send_json({"type": "agent_state", "state": "AGENT_SPEAKING"})
@@ -1001,11 +1277,17 @@ class SessionOrchestrator:
         turn_index = self._turn_index
         visual_changed = turn_index == 0 or self._scene_changed_since_last_image()
         history = self.context.get_messages_for_llm(include_live_metadata=False)
+        # The keyframe ring is the last *kept* frame, which can be seconds old on a static
+        # scene; the engine attaches [-1], so make that the frame received most recently.
+        keyframes = self.visual_buffer.get_keyframe_jpegs()
+        freshest = self._freshest_frame_jpeg()
+        if freshest is not None:
+            keyframes = (keyframes + [freshest])[-self.config.vision.max_keyframes :]
         return InferenceRequest(
             epoch=epoch,
             user_audio_pcm16=user_audio_pcm16,
             user_transcript=user_transcript,
-            keyframes_jpeg=self.visual_buffer.get_keyframe_jpegs(),
+            keyframes_jpeg=keyframes,
             face_state_summary=self.context.get_face_state_summary(),
             speaker_state_summary=self.context.get_speaker_state_summary(),
             conversation_history=history[1:],
@@ -1015,8 +1297,59 @@ class SessionOrchestrator:
                 "visual_changed": visual_changed,
                 "turn_index": turn_index,
                 "keyframe_id": self._latest_keyframe_id,
+                # Gate identity of the keyframe behind keyframes_jpeg[-1] at request-build time.
+                "keyframe_emb": self._latest_keyframe_emb,
+                "keyframe_ns": time.perf_counter_ns(),
+                # Client capture time of the image in keyframes_jpeg[-1] (None without a stamp).
+                "frame_ts_ms": self._latest_frame_ts_ms or None,
             },
         )
+
+    def _commit_turn_image(self, request: InferenceRequest) -> None:
+        """Record the frame the LLM actually saw for the per-turn image gate.
+
+        The engine sets `image_attached` (and `image_primed_token` for a primed frame) once it
+        has built the turn's prompt, so a primed frame's older identity is used instead of the
+        newer keyframe the request carries. Turns cancelled before that, or engines without
+        the metadata, fall back to the request's build-time snapshot.
+        """
+        attached = request.metadata.get("image_attached")
+        known = attached is not None
+        if attached is None:
+            attached = self._request_attaches_image(request)
+        if not attached:
+            return
+        primed_token = request.metadata.get("image_primed_token")
+        if primed_token is None and not known:
+            # The engine has not picked yet; it will use its pending primed frame if it has one.
+            primed_token = getattr(self.engine, "pending_visual_token", None)
+        if primed_token is None:
+            primed = None
+        elif known:
+            primed = self._primed_frames.pop(primed_token, None)
+        else:
+            # A turn cancelled before the prompt exists may not consume the frame after all;
+            # keep its identity for the next turn instead of guessing it away.
+            primed = self._primed_frames.get(primed_token)
+        if primed is not None:
+            self._last_sent_keyframe_id, self._sent_keyframe_emb, self._sent_keyframe_ns = primed
+        elif int(request.metadata.get("keyframe_id", 0)) > 0:
+            self._last_sent_keyframe_id = int(request.metadata["keyframe_id"])
+            # Snapshot taken when the request was built: a speculative request can commit after
+            # the latest keyframe has moved on.
+            self._sent_keyframe_emb = request.metadata.get("keyframe_emb")
+            self._sent_keyframe_ns = int(request.metadata.get("keyframe_ns") or time.perf_counter_ns())
+
+    def _request_attaches_image(self, request: InferenceRequest) -> bool:
+        """Whether this turn's LLM prompt will include a camera frame.
+
+        The engine owns the policy (explicit visual questions attach a frame even when the
+        scene is unchanged); engines without the hook fall back to the scene-change flag.
+        """
+        hook = getattr(self.engine, "will_attach_image", None)
+        if callable(hook):
+            return bool(hook(request))
+        return bool(request.metadata.get("visual_changed"))
 
     def _scene_changed_since_last_image(self) -> bool:
         """True when the camera shows something the LLM has not seen yet.
@@ -1045,6 +1378,7 @@ class SessionOrchestrator:
             "To kick things off, could you introduce yourself and tell me a bit about "
             "what you've been working on lately?"
         )
+        self._interview_started = True
         self._cancel_speculation()
         await self._cancel_active_inference()
         # Starting the greeting discards any partially captured user utterance.
@@ -1129,6 +1463,9 @@ class SessionOrchestrator:
         epoch = request.epoch
         t_start_ns = time.perf_counter_ns()
         first_audio = True
+        first_audio_ns = 0
+        latency_reported = False
+        image_committed = False
         stream: AsyncIterator[Any] = (
             self._drain_speculation(speculation)
             if speculation is not None
@@ -1139,6 +1476,9 @@ class SessionOrchestrator:
                 if self._closed or not self.epoch_counter.is_valid(epoch):
                     break
 
+                if not image_committed and "image_attached" in request.metadata:
+                    self._commit_turn_image(request)
+                    image_committed = True
                 if first_audio and "sent_user_text" in request.metadata:
                     self.context.set_user_turn_content(epoch, request.metadata["sent_user_text"])
                 self.context.record_assistant_chunk(
@@ -1149,7 +1489,10 @@ class SessionOrchestrator:
                 )
 
                 if chunk.pcm24k_bytes:
-                    self._audio_start_ns_by_epoch.setdefault(epoch, time.perf_counter_ns())
+                    audio_ns = self._audio_start_ns_by_epoch.setdefault(epoch, time.perf_counter_ns())
+                    if first_audio:
+                        first_audio = False
+                        first_audio_ns = audio_ns
                     header = struct.pack(
                         "<BIff",
                         MSG_AUDIO_OUT,
@@ -1158,21 +1501,27 @@ class SessionOrchestrator:
                         float(chunk.end_ms),
                     )
                     await self._send_binary(header + chunk.pcm24k_bytes)
-                    if first_audio:
-                        first_audio = False
-                        await self._report_turn_latency(
-                            epoch,
-                            t_start_ns=t_start_ns,
-                            speech_end_ns=speech_end_ns,
-                            vad_ms=vad_ms,
-                            eou_ms=eou_ms,
-                            asr_ms=asr_ms,
-                            speculation=speculation,
-                            image_attached=bool(request.metadata.get("image_attached")),
-                        )
 
                 if self._closed or not self.epoch_counter.is_valid(epoch):
                     break
+                # The pre-rolled opener audio arrives before the model's first generated clause,
+                # so report only once that clause has been timed; the finally block below covers
+                # turns that never generate text (recovery lines).
+                timings = getattr(self.engine, "turn_timings", {}).get(epoch) or {}
+                if first_audio_ns and not latency_reported and "llm_text_first_clause_ms" in timings:
+                    latency_reported = True
+                    await self._report_turn_latency(
+                        epoch,
+                        t_start_ns=t_start_ns,
+                        speech_end_ns=speech_end_ns,
+                        vad_ms=vad_ms,
+                        eou_ms=eou_ms,
+                        asr_ms=asr_ms,
+                        speculation=speculation,
+                        image_attached=bool(request.metadata.get("image_attached")),
+                        proactive=bool(request.metadata.get("proactive")),
+                        first_audio_ns=first_audio_ns,
+                    )
 
                 if chunk.text_delta:
                     await self._send_json(
@@ -1196,6 +1545,23 @@ class SessionOrchestrator:
         finally:
             if speculation is not None and speculation.task is not None and not speculation.task.done():
                 speculation.task.cancel()
+            if not image_committed:
+                image_committed = True
+                self._commit_turn_image(request)
+            if first_audio_ns and not latency_reported:
+                latency_reported = True
+                await self._report_turn_latency(
+                    epoch,
+                    t_start_ns=t_start_ns,
+                    speech_end_ns=speech_end_ns,
+                    vad_ms=vad_ms,
+                    eou_ms=eou_ms,
+                    asr_ms=asr_ms,
+                    speculation=speculation,
+                    image_attached=bool(request.metadata.get("image_attached")),
+                    proactive=bool(request.metadata.get("proactive")),
+                    first_audio_ns=first_audio_ns,
+                )
             if self.epoch_counter.is_valid(epoch):
                 self.barge_in.set_agent_speaking(False)
                 self.vad.set_agent_speaking(False)
@@ -1213,14 +1579,23 @@ class SessionOrchestrator:
         asr_ms: float,
         speculation: _Speculation | None,
         image_attached: bool = False,
+        proactive: bool = False,
+        first_audio_ns: int | None = None,
     ) -> None:
         """Record TTFAB = last user speech frame -> first agent audio byte sent.
 
         Turns that sent a camera image to the LLM are also tracked separately
         (`ttfab_image_ms` / `ttfab_text_ms`): image encoding adds a fixed cost that a single
-        mixed percentile would hide.
+        mixed percentile would hide. Proactive (agent-initiated) turns have no user speech
+        end, so they are reported with `proactive: true` and excluded from TTFAB.
+
+        `vlm_ttft_ms` is the model's own first generated clause (`llm_text_first_clause_ms`);
+        the pre-rolled opener's audio latency is reported separately as `opener_ms`, so the
+        HUD cannot imply the LLM answered in the time it took to play a cached clip.
         """
-        now_ns = time.perf_counter_ns()
+        # TTFAB is measured at the first audio byte, even though this report can run later
+        # (it waits for the model's first clause so `vlm_ttft_ms` is not the opener).
+        audio_ns = first_audio_ns if first_audio_ns is not None else time.perf_counter_ns()
         speculative = speculation is not None
         spec_fields: dict[str, float] = {}
         if speculation is not None and speech_end_ns > 0:
@@ -1228,22 +1603,54 @@ class SessionOrchestrator:
                 "spec_start_ms": round((speculation.started_ns - speech_end_ns) / 1_000_000.0, 2),
                 "spec_asr_ms": round((speculation.transcript_ns - speculation.started_ns) / 1_000_000.0, 2),
             }
-        launch_to_audio_ms = (now_ns - t_start_ns) / 1_000_000.0
+        launch_to_audio_ms = (audio_ns - t_start_ns) / 1_000_000.0
         ttfab_ms = (
-            (now_ns - speech_end_ns) / 1_000_000.0
+            (audio_ns - speech_end_ns) / 1_000_000.0
             if speech_end_ns > 0
             else vad_ms + eou_ms + asr_ms + launch_to_audio_ms
         )
         timings = getattr(self.engine, "turn_timings", {}).pop(epoch, {})
-        vlm_ms = float(timings.get("first_clause_ms", 0.0))
+        vlm_ms = float(timings.get("llm_text_first_clause_ms", 0.0))
+        opener_ms = float(timings.get("opener_ms", 0.0))
         tts_ms = float(timings.get("tts_first_ms", 0.0))
+        if opener_ms > 0:
+            self.profiler.record("opener_ms", opener_ms)
+        if proactive:
+            # Agent-initiated turns have no user speech end, so they are excluded from TTFAB.
+            self.profiler.record("vlm_ttft_ms", vlm_ms)
+            self.profiler.record("tts_ttfa_ms", tts_ms)
+            self.profiler.record("launch_to_audio_ms", launch_to_audio_ms)
+            self.profiler.increment("proactive_turns")
+            logger.info(
+                "[TURN] proactive=True launch_to_audio=%.1fms llm_first_clause=%.1fms "
+                "opener=%.1fms tts_first=%.1fms",
+                launch_to_audio_ms,
+                vlm_ms,
+                opener_ms,
+                tts_ms,
+            )
+            await self._send_json(
+                {
+                    "type": "telemetry",
+                    "epoch": epoch,
+                    "proactive": True,
+                    "vlm_ttft_ms": round(vlm_ms, 2),
+                    "opener_ms": round(opener_ms, 2),
+                    "llm_first_token_ms": round(float(timings.get("llm_first_token_ms", 0.0)), 2),
+                    "tts_ttfa_ms": round(tts_ms, 2),
+                    "launch_to_audio_ms": round(launch_to_audio_ms, 2),
+                    "summary": self.profiler.summary(),
+                }
+            )
+            return
         logger.info(
             "[TURN] ttfab=%.1fms eou=%.1fms asr=%.1fms llm_first_clause=%.1fms "
-            "tts_first=%.1fms launch_to_audio=%.1fms speculative=%s image=%s spec=%s",
+            "opener=%.1fms tts_first=%.1fms launch_to_audio=%.1fms speculative=%s image=%s spec=%s",
             ttfab_ms,
             eou_ms,
             asr_ms,
             vlm_ms,
+            opener_ms,
             tts_ms,
             launch_to_audio_ms,
             speculative,
@@ -1268,12 +1675,14 @@ class SessionOrchestrator:
                 "eou_ms": round(eou_ms, 2),
                 "asr_ms": round(asr_ms, 2),
                 "vlm_ttft_ms": round(vlm_ms, 2),
+                "opener_ms": round(opener_ms, 2),
                 "llm_first_token_ms": round(float(timings.get("llm_first_token_ms", 0.0)), 2),
                 "tts_ttfa_ms": round(tts_ms, 2),
                 "launch_to_audio_ms": round(launch_to_audio_ms, 2),
                 "ttfab_ms": round(ttfab_ms, 2),
                 "speculative": speculative,
                 "image_attached": image_attached,
+                "proactive": proactive,
                 **spec_fields,
                 "summary": self.profiler.summary(),
             }
@@ -1306,6 +1715,8 @@ class SessionOrchestrator:
             self._speaker_task,
             self._eou_task,
             self._partial_task,
+            self._presence_watch_task,
+            self._welcome_task,
         ):
             if bg is not None and not bg.done():
                 bg.cancel()
@@ -1328,6 +1739,10 @@ class SessionOrchestrator:
         self._speech_frames_count = 0
         self._pre_roll_pcm.clear()
         self._last_sent_keyframe_id = -1
+        self._primed_frames.clear()
+        await self._capture.aclose()
         await self.engine.close()
         self.face_extractor.close()
+        # A job already running on the vision thread finishes on its own; queued ones are dropped.
+        self._vision_executor.shutdown(wait=False, cancel_futures=True)
         self.bus.close()

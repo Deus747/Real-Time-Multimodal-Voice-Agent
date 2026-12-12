@@ -1,8 +1,10 @@
-"""Local GPU ASR: NVIDIA Parakeet TDT 0.6B v3 (onnx-asr) with shape-bucketed CUDA inference.
+"""Local GPU ASR through onnx-asr (default: NVIDIA Parakeet TDT 0.6B v2 English).
 
-One Parakeet model serves both live partial captions and the final punctuated transcript.
-The ONNX session is shared process-wide (one ~2.4 GB fp32 encoder on the GPU); every
-StreamingASREngine instance only owns its per-session utterance buffer.
+One ASR model serves both live partial captions and the final punctuated transcript. The ONNX
+session is shared process-wide (one ~2.4 GB fp32 encoder on the GPU for Parakeet); every
+StreamingASREngine instance only owns its per-session utterance buffer. The model is selected
+by the directory's `config.json` (onnx-asr infers the layout), so the benchmark can swap
+checkpoints without touching this module.
 
 cuDNN picks kernels per input shape, so the first decode of a new length costs ~250-400 ms
 on top of the ~60-150 ms steady-state decode. Audio is therefore zero-padded up to whole
@@ -11,12 +13,16 @@ on top of the ~60-150 ms steady-state decode. Audio is therefore zero-padded up 
 Decode cost grows with utterance length (the TDT decoder steps once per emitted token), so a
 long answer would make the end-of-turn decode the slowest stage. When the user pauses
 mid-utterance and then continues, the session commits the transcript of the audio before that
-pause as a fixed prefix (`commit_prefix`); later decodes only cover the audio after it. Pauses
-long enough to be committed fall between words, so splitting there does not cut a word.
+pause as a fixed prefix (`commit_prefix`); later decodes only cover the audio after it.
+`asr.segment_pause_ms` is kept above the fast-commit silence so only longer pauses split:
+WER measurements on the YouTube fixtures showed that splitting at every 160 ms inter-word
+pause costs ~0.8 points (boundary words get cut), while 320 ms stays within 0.2 points of a
+single full-utterance decode and keeps the commit decode near 100 ms.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import threading
 from collections.abc import Callable
@@ -28,12 +34,10 @@ import numpy as np
 from backend.config import resolve_repo_path
 from backend.gpu import DOWNLOAD_HINT, cuda_provider, gpu_session_options, require_cuda
 
-DEFAULT_PARAKEET_DIR = "models/asr/parakeet-tdt-0.6b-v3-onnx"
-PARAKEET_MODEL_NAME = "nemo-parakeet-tdt-0.6b-v3"
-TAIL_PAD_S = 0.2
+DEFAULT_PARAKEET_DIR = "models/asr/parakeet-tdt-0.6b-v2-onnx"
 # The onnx-asr directory must be complete: encoder graph + external weights, decoder-joint,
 # NeMo preprocessor, vocabulary and config.
-_PARAKEET_FILES = (
+_TRANSDUCER_FILES = (
     "config.json",
     "vocab.txt",
     "nemo128.onnx",
@@ -41,6 +45,19 @@ _PARAKEET_FILES = (
     "encoder-model.onnx",
     "encoder-model.onnx.data",
 )
+# Files each onnx-asr layout needs in its local directory, keyed by config.json model_type.
+# Unknown layouts are left to onnx-asr's own loading error.
+_MODEL_FILES = {
+    "nemo-conformer-tdt": _TRANSDUCER_FILES,
+    "nemo-conformer-aed": (
+        "config.json",
+        "vocab.txt",
+        "decoder-model.onnx",
+        "encoder-model.onnx",
+        "encoder-model.onnx.data",
+    ),
+}
+TAIL_PAD_S = 0.2
 
 _shared_lock = threading.Lock()
 _shared_models: dict[str, Any] = {}
@@ -48,23 +65,30 @@ _warmed_buckets: dict[str, set[int]] = {}
 
 
 def _load_shared_model(model_dir: Path) -> Any:
-    """Load (once per process) the Parakeet model on CUDA, failing loudly if it cannot load."""
+    """Load (once per process) the onnx-asr model on CUDA, failing loudly if it cannot load."""
     key = str(model_dir)
     with _shared_lock:
         if key in _shared_models:
             return _shared_models[key]
-        missing = [name for name in _PARAKEET_FILES if not (model_dir / name).is_file()]
+        config_path = model_dir / "config.json"
+        if not config_path.is_file():
+            raise FileNotFoundError(
+                f"ASR model is incomplete at {model_dir}: missing config.json; {DOWNLOAD_HINT}"
+            )
+        model_type = json.loads(config_path.read_text(encoding="utf-8")).get("model_type")
+        missing = [name for name in _MODEL_FILES.get(model_type, ()) if not (model_dir / name).is_file()]
         if missing:
             raise FileNotFoundError(
-                f"Parakeet TDT ASR model is incomplete at {model_dir}: "
+                f"ASR model ({model_type}) is incomplete at {model_dir}: "
                 f"missing {', '.join(missing)}; {DOWNLOAD_HINT}"
             )
         try:
             import onnx_asr
 
             require_cuda()
+            # No registry name: onnx-asr reads config.json and resolves the local layout.
             model = onnx_asr.load_model(
-                PARAKEET_MODEL_NAME,
+                None,
                 str(model_dir),
                 sess_options=gpu_session_options(host_threads=2),
                 # Without pad_to_nc1d the Conformer depthwise Conv1d takes a ~2.8 s/run cuDNN
@@ -72,9 +96,7 @@ def _load_shared_model(model_dir: Path) -> Any:
                 providers=[cuda_provider(cudnn_conv1d_pad_to_nc1d="1")],
             )
         except Exception as exc:
-            raise RuntimeError(
-                f"Failed to load Parakeet TDT ASR from {model_dir} on CUDA: {exc}"
-            ) from exc
+            raise RuntimeError(f"Failed to load ASR model from {model_dir} on CUDA: {exc}") from exc
         _shared_models[key] = model
         _warmed_buckets.setdefault(key, set())
         return model
@@ -85,7 +107,7 @@ def _join(prefix: str, tail: str) -> str:
 
 
 class StreamingASREngine:
-    """Per-session utterance buffer over the shared Parakeet TDT 0.6B v3 GPU model.
+    """Per-session utterance buffer over the shared onnx-asr GPU model.
 
     - `accept_pcm16()` only buffers audio (safe to call on the event loop).
     - `transcribe()` decodes the current buffer without clearing it (live partials,
@@ -114,7 +136,7 @@ class StreamingASREngine:
 
     @property
     def backend(self) -> str:
-        return "parakeet_tdt_0.6b_v3_cuda"
+        return f"{self.model_dir.name.removesuffix('-onnx').replace('-', '_')}_cuda"
 
     @property
     def buffered_ms(self) -> float:

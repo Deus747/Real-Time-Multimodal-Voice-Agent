@@ -12,8 +12,19 @@ from collections import deque
 from dataclasses import dataclass, field
 
 from backend.core.events import FaceStateEvent, KeyframeEvent, SpeakerIDEvent
+from backend.core.presence import PresenceTracker
 
 INTERRUPTION_MARKER = "[interrupted by user]"
+# A return is called "just now" in the face summary for this long; a gaze was "most of the
+# answer" while the utterance is no older than this.
+RETURNED_SUMMARY_S = 10.0
+UTTERANCE_SUMMARY_S = 30.0
+MIN_UTTERANCE_S = 1.5
+
+
+def _format_seconds(seconds: float) -> str:
+    """Whole seconds for the one-sentence presence summary (no decimals or raw metrics)."""
+    return f"{max(1, int(round(seconds)))} s"
 
 
 @dataclass(slots=True)
@@ -115,8 +126,10 @@ class ConversationContextManager:
         ),
         max_turns: int = 16,
         max_context_chars: int = 12000,
+        presence: PresenceTracker | None = None,
     ) -> None:
         self.system_prompt = system_prompt
+        self.presence = presence
         self.max_turns = max(2, int(max_turns))
         self.max_context_chars = max(512, int(max_context_chars))
         self.ledger = ChunkAlignmentLedger()
@@ -260,13 +273,45 @@ class ConversationContextManager:
         return messages
 
     def get_face_state_summary(self) -> str:
+        """One short sentence about presence/attention for the live-context suffix.
+
+        Durations matter to the model ("left 6 s ago" implies a different reply than "was
+        briefly out of frame"), but yaw/pitch and raw tag names are omitted to save tokens
+        and to keep the model from reciting sensor values.
+        """
+        if self.presence is None:
+            return self._face_state_sentence_without_tracker()
+        snap = self.presence.snapshot()
+        if snap.present:
+            if snap.last_event_kind == "returned" and snap.last_event_age_s <= RETURNED_SUMMARY_S:
+                return (
+                    "The candidate just came back into view after "
+                    f"{_format_seconds(snap.last_event_duration_s)} away."
+                )
+            utterance = snap.utterance
+            if (
+                utterance is not None
+                and utterance.duration_s >= MIN_UTTERANCE_S
+                and snap.utterance_age_s <= UTTERANCE_SUMMARY_S
+                and utterance.away_ratio >= self.presence.config.away_ratio_threshold
+            ):
+                return "The candidate looked away for most of their answer."
+            if not snap.looking_at_camera:
+                return "The candidate is in view but looking away."
+            return "The candidate is in view and looking at the camera."
+        if not snap.ever_seen:
+            return "The candidate has not appeared on camera yet."
+        return f"The candidate left the camera view {_format_seconds(snap.absent_for_s)} ago."
+
+    def _face_state_sentence_without_tracker(self) -> str:
+        """Presence summary when debounced tracking is disabled (latest frame only)."""
         if self._latest_face is None:
-            return "face_present=False, gaze=user_away, mouth=mouth_closed"
-        f = self._latest_face
-        return (
-            f"face_present={f.face_present}, gaze={f.gaze_direction}, "
-            f"yaw={f.yaw:.1f}, pitch={f.pitch:.1f}, mouth={f.mouth_state}"
-        )
+            return "The candidate has not appeared on camera yet."
+        if not self._latest_face.face_present:
+            return "The candidate is not in view."
+        if self._latest_face.gaze_direction == "looking_at_camera":
+            return "The candidate is in view and looking at the camera."
+        return "The candidate is in view but looking away."
 
     def get_speaker_state_summary(self) -> str:
         if self._latest_speaker is None:

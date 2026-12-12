@@ -24,6 +24,8 @@ benchmarks/results/*.wav
 benchmarks/results/*.pcm
 benchmarks/results/*.mp4
 benchmarks/fixtures/*.mp4
+benchmarks/fixtures/youtube/
+benchmarks/fixtures/asr/
 *.log
 .env
 .env.*

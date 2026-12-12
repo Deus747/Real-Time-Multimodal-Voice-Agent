@@ -141,18 +141,51 @@ def prepare_utterance_pcm24k(
     return float32_to_pcm16_bytes(samples)
 
 
+def speaker_context_note(summary: str) -> str:
+    """Compact speaker-identity note for the live-context suffix (no raw scores).
+
+    The common same-speaker case is omitted: it costs tokens on every turn and changes
+    nothing about the reply.
+    """
+    text = (summary or "").lower()
+    if "different" in text or "new_speaker" in text or "changed" in text:
+        return "a different speaker than before"
+    return ""
+
+
+def build_visual_message(jpeg_bytes: bytes, *, caption: str = "Live camera view:") -> dict[str, Any] | None:
+    """One user message holding the camera frame as its own chat turn.
+
+    Keeping the image in a dedicated message before the spoken text means the prompt prefix
+    through the image can be pre-filled by `prime_visual` and reused by the next turn, and the
+    image never sits between the text and the reply inside a single message.
+    """
+    if not jpeg_bytes:
+        return None
+    b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+    return {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": caption},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+        ],
+    }
+
+
 def build_multimodal_messages(
     request: InferenceRequest,
     *,
     scene_note: str = "",
     include_images: bool = True,
 ) -> list[dict[str, Any]]:
-    """Build OpenAI-compatible multimodal chat messages from an InferenceRequest.
+    """Build OpenAI-compatible chat messages from an InferenceRequest.
 
     The system prompt and history stay byte-identical across turns so llama-server's prefix
     cache (`cache_prompt`) hits. Per-turn live perception is appended after the transcript in
     the final user message only, so the next turn's history (which stores the exact text sent
-    this turn) shares the prefix up to that point.
+    this turn) shares the prefix up to that point. Images are placed by the engine in their
+    own message (see `build_visual_message`); `include_images` remains for callers that want
+    the legacy in-message layout.
     """
     messages: list[dict[str, Any]] = []
     if request.system_prompt:
@@ -166,16 +199,19 @@ def build_multimodal_messages(
 
     user_text = request.user_transcript.strip()
     if not user_text:
-        user_text = "Respond naturally to the user's spoken turn and live camera view."
+        user_text = "Respond naturally to the candidate's spoken turn and live camera view."
     live_parts: list[str] = []
     if request.face_state_summary:
-        live_parts.append(f"face/gaze: {request.face_state_summary}")
-    if request.speaker_state_summary:
-        live_parts.append(f"speaker: {request.speaker_state_summary}")
+        # PresenceEvents returns one natural sentence, e.g. "The candidate is in view but
+        # looking away." Never echo raw yaw/pitch/score numbers into the prompt.
+        live_parts.append(f"presence: {request.face_state_summary.strip()}")
+    speaker_note = speaker_context_note(request.speaker_state_summary)
+    if speaker_note:
+        live_parts.append(f"speaker: {speaker_note}")
     if scene_note:
         live_parts.append(f"scene: {scene_note}")
     if live_parts:
-        user_text = f"{user_text}\n[Live context | {' | '.join(live_parts)}]"
+        user_text = f"{user_text}\n[Live: {' | '.join(live_parts)}]"
 
     if include_images and request.keyframes_jpeg:
         parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
@@ -355,6 +391,31 @@ class ClauseSplitter:
         rem = self._buf.strip()
         self._buf = ""
         return rem or None
+
+
+_LEADING_LIST_RE = re.compile(
+    r"^\s*(?:[-*+•–—]+\s+|\d{1,2}[.)]\s+|#{1,6}\s+|[A-Za-z][.)]\s+)"
+)
+
+
+def clean_spoken_text(text: str) -> str:
+    """Strip markdown and list markers from a clause before it reaches TTS.
+
+    Small models occasionally answer with "1. ..." or markdown even when told not to; reading
+    those markers aloud sounds broken, and a list item is never a useful spoken clause.
+    """
+    if not text:
+        return ""
+    lines: list[str] = []
+    for raw in text.replace("\r", "").split("\n"):
+        line = raw.replace("**", "").replace("__", "").replace("~~", "").replace("`", "")
+        line = _LEADING_LIST_RE.sub("", line)
+        # "Great. - Use Redis." -> "Great. Use Redis.": a list marker can follow a sentence
+        # inside one clause when the model ignores the no-list instruction.
+        line = re.sub(r"(?<=[.!?])\s+(?:[-*+•–—]+|\d{1,2}[.)])\s+", " ", line).strip()
+        if line:
+            lines.append(line)
+    return " ".join(lines).strip()
 
 
 def is_explicit_visual_query(text: str) -> bool:
@@ -608,6 +669,15 @@ class InferenceEngine(ABC):
     @abstractmethod
     async def health(self) -> dict[str, Any]:
         """Return engine readiness, active endpoint, and local cache info."""
+
+    async def prime_visual(self, jpeg: bytes) -> None:
+        """Pre-fill a camera frame into the engine's prompt cache while the user is still talking.
+
+        Engines that cache prompt prefixes override this; the base implementation is a no-op.
+        Implementations must return promptly (schedule the HTTP work in the background) and must
+        never raise into the vision pipeline.
+        """
+        return None
 
     async def close(self) -> None:
         """Cancel every in-flight epoch; subclasses also release their HTTP clients."""

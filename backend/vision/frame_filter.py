@@ -41,6 +41,8 @@ class DynamicVisualBuffer:
         self._frame_seq: int = 0
         self.frames_received: int = 0
         self.frames_kept: int = 0
+        # Per-stage milliseconds of the most recent process_frame() call (for the lag HUD).
+        self.last_timings_ms: dict[str, float] = {}
 
         if self._semantic_encoder is None:
             self._load_mobileclip_onnx()
@@ -125,16 +127,23 @@ class DynamicVisualBuffer:
         is_rgb: bool = False,
     ) -> KeyframeEvent | None:
         """Filter an incoming frame; returns KeyframeEvent if salient, else None."""
+        timings = {"prepare": 0.0, "triage": 0.0, "semantic": 0.0, "encode": 0.0}
+        self.last_timings_ms = timings
+
+        start_ns = time.perf_counter_ns()
         bgr = self._decode_and_resize(frame, is_rgb=is_rgb)
+        timings["prepare"] = (time.perf_counter_ns() - start_ns) / 1e6
         if bgr is None:
             return None
 
         self.frames_received += 1
         self._frame_seq += 1
 
+        start_ns = time.perf_counter_ns()
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         dhash_int = self.compute_dhash(gray)
         dhash_hex = f"{dhash_int:016x}"
+        timings["triage"] = (time.perf_counter_ns() - start_ns) / 1e6
 
         if self._last_kept_gray is None or self._last_kept_dhash is None:
             return self._accept_frame(
@@ -149,9 +158,11 @@ class DynamicVisualBuffer:
                 epoch=epoch,
             )
 
+        start_ns = time.perf_counter_ns()
         dhash_dist = self.hamming_distance(dhash_int, self._last_kept_dhash)
         motion_energy = self.compute_motion_energy(gray, self._last_kept_gray)
         ssim_score = self.compute_ssim(gray, self._last_kept_gray)
+        timings["triage"] += (time.perf_counter_ns() - start_ns) / 1e6
 
         # Any single cue is enough to keep a frame; they catch different changes (structure,
         # global layout, local motion) and the later MobileCLIP check removes false positives.
@@ -164,7 +175,9 @@ class DynamicVisualBuffer:
             return None
 
         semantic_sim: float | None = None
+        start_ns = time.perf_counter_ns()
         curr_emb = self._encode_semantic(bgr)
+        timings["semantic"] += (time.perf_counter_ns() - start_ns) / 1e6
         if curr_emb is not None and self._last_kept_embedding is not None:
             semantic_sim = float(np.dot(curr_emb, self._last_kept_embedding))
             # If MobileCLIP confirms same semantic scene and motion wasn't extreme, drop
@@ -208,14 +221,18 @@ class DynamicVisualBuffer:
         if semantic_emb is not None:
             self._last_kept_embedding = semantic_emb
         else:
+            start_ns = time.perf_counter_ns()
             self._last_kept_embedding = self._encode_semantic(bgr)
+            self.last_timings_ms["semantic"] += (time.perf_counter_ns() - start_ns) / 1e6
 
+        start_ns = time.perf_counter_ns()
         ok, enc = cv2.imencode(
             ".jpg",
             bgr,
             [int(cv2.IMWRITE_JPEG_QUALITY), int(self.config.jpeg_quality)],
         )
         jpeg_bytes = enc.tobytes() if ok else b""
+        self.last_timings_ms["encode"] = (time.perf_counter_ns() - start_ns) / 1e6
 
         event = KeyframeEvent(
             epoch=epoch,

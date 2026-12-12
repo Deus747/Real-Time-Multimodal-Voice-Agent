@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import struct
+import time
 
 import cv2
 import httpx
@@ -72,7 +73,7 @@ def test_websocket_stream_av_and_barge_in_truncation() -> None:
 
             # 1) Send binary video frame -> receive face_state + keyframe
             jpeg = _make_jpeg_frame(seed=9)
-            pkt_vid = struct.pack("<BI", 0x02, m1["epoch"]) + jpeg
+            pkt_vid = struct.pack("<BId", 0x02, m1["epoch"], time.time() * 1000.0) + jpeg
             ws.send_bytes(pkt_vid)
 
             seen_types: set[str] = set()

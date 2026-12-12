@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 from typing import Any
 
 from backend.config import AppConfig
@@ -27,10 +28,24 @@ __all__ = [
 ]
 
 
+_SLOT_COUNTER = itertools.count()
+
+
 def create_engine(config: AppConfig | None = None) -> LFM3VLEngine:
-    """Build the per-session engine from the `llm`, `tts` and `context.reply_openers` config."""
+    """Build the per-session engine from the `llm`, `tts` and `context.reply_openers` config.
+
+    Each engine pins one llama-server slot (round-robin over `llm.parallel`), so the session's
+    prefix cache lives in a single slot and speculative cancellations cannot evict it.
+    """
     cfg = config or AppConfig()
-    return LFM3VLEngine(cfg.llm, cfg.tts, reply_openers=list(cfg.context.reply_openers))
+    slot = next(_SLOT_COUNTER) % max(1, int(cfg.llm.parallel))
+    return LFM3VLEngine(
+        cfg.llm,
+        cfg.tts,
+        reply_openers=list(cfg.context.reply_openers),
+        system_prompt=cfg.context.llm_system_prompt,
+        id_slot=slot,
+    )
 
 
 async def warm_pipeline(config: AppConfig) -> dict[str, Any]:

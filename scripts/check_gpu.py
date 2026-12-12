@@ -16,7 +16,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 MODELS_DIR = REPO_ROOT / "models"
 
-PARAKEET_DIR = MODELS_DIR / "asr" / "parakeet-tdt-0.6b-v3-onnx"
+PARAKEET_DIR = MODELS_DIR / "asr" / "parakeet-tdt-0.6b-v2-onnx"
 MIN_LLAMA_BUILD = 13171
 
 

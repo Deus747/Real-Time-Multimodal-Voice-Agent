@@ -24,6 +24,19 @@ logger = logging.getLogger(__name__)
 
 _spawn_lock = threading.Lock()
 _server_procs: dict[str, subprocess.Popen[bytes]] = {}
+# Serializes restarts across sessions/engines so a dead server is spawned once. The lock is
+# recreated per event loop (tests create several loops, and asyncio locks bind to one loop).
+_restart_lock: tuple[asyncio.AbstractEventLoop, asyncio.Lock] | None = None
+_restart_lock_guard = threading.Lock()
+
+
+def _restart_lock_for_loop() -> asyncio.Lock:
+    global _restart_lock
+    loop = asyncio.get_running_loop()
+    with _restart_lock_guard:
+        if _restart_lock is None or _restart_lock[0] is not loop:
+            _restart_lock = (loop, asyncio.Lock())
+        return _restart_lock[1]
 
 
 def server_root(base_url: str) -> str:
@@ -55,7 +68,7 @@ def resolve_llama_server_bin(configured: str) -> Path | None:
 def server_args(bin_path: Path, cfg: LLMConfig) -> list[str]:
     """Command line for llama-server; every flag below is part of the latency budget."""
     port = server_root(cfg.base_url).rsplit(":", 1)[-1]
-    return [
+    args = [
         str(bin_path),
         "-m", str(resolve_repo_path(cfg.model_path)),
         "--mmproj", str(resolve_repo_path(cfg.mmproj_path)),
@@ -78,6 +91,7 @@ def server_args(bin_path: Path, cfg: LLMConfig) -> list[str]:
         # (llama.cpp b13171+) each turn processes only the ~35 new tokens.
         "--swa-full",
     ]
+    return args
 
 
 def _terminate_servers() -> None:
@@ -89,6 +103,39 @@ def _terminate_servers() -> None:
 
 
 atexit.register(_terminate_servers)
+
+
+async def restart_llama_server(
+    cfg: LLMConfig,
+    *,
+    force: bool = False,
+    startup_timeout_s: float = 60.0,
+) -> bool:
+    """Stop the auto-started server (if any) and spawn a fresh one.
+
+    `force` restarts even when /health still answers (a request stalled but the process is
+    alive). A server the backend did not spawn is left alone; only the health check applies.
+    """
+    async with _restart_lock_for_loop():
+        if not force and await llama_server_healthy(cfg.base_url):
+            return True
+        with _spawn_lock:
+            proc = _server_procs.pop(cfg.base_url, None)
+        if proc is not None and proc.poll() is None:
+            logger.warning("Restarting llama-server at %s (pid %s)", cfg.base_url, proc.pid)
+            proc.terminate()
+            try:
+                await asyncio.wait_for(asyncio.to_thread(proc.wait), 10.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await asyncio.to_thread(proc.wait)
+        elif proc is None:
+            logger.warning(
+                "llama-server at %s is unhealthy but was not started by this process; cannot restart it",
+                cfg.base_url,
+            )
+            return False
+        return await ensure_llama_server(cfg, startup_timeout_s=startup_timeout_s)
 
 
 async def ensure_llama_server(cfg: LLMConfig, startup_timeout_s: float = 90.0) -> bool:

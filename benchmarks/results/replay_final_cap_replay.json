@@ -1,0 +1,98 @@
+{
+  "source": ".scratch\\captures\\20261212_074822_3f503a08",
+  "source_kind": "capture",
+  "source_duration_s": 31.71,
+  "mode": "overlap",
+  "name": "final_cap_replay",
+  "max_seconds": null,
+  "warmup_s": 28.0,
+  "warmup": "one-time model warmup before the timed replay; excluded from statistics",
+  "source_played_s": 31.7,
+  "wall_s": 32.2,
+  "video_frames": 128,
+  "n": 1,
+  "n_with_ttfab": 1,
+  "proactive_turns": 0,
+  "ttfab_ms": {
+    "count": 1,
+    "mean": 625.7,
+    "p50": 625.7,
+    "p90": 625.7,
+    "p95": 625.7,
+    "max": 625.7
+  },
+  "under_500ms_pct": 0.0,
+  "under_400ms_pct": 0.0,
+  "ttfab_no_image_ms": {
+    "count": 0
+  },
+  "ttfab_image_ms": {
+    "count": 1,
+    "mean": 625.7,
+    "p50": 625.7,
+    "p90": 625.7,
+    "p95": 625.7,
+    "max": 625.7
+  },
+  "under_500ms_no_image_pct": 0.0,
+  "under_400ms_no_image_pct": 0.0,
+  "under_500ms_image_pct": 0.0,
+  "under_400ms_image_pct": 0.0,
+  "eou_ms": {
+    "count": 1,
+    "mean": 490.1,
+    "p50": 490.1,
+    "p90": 490.1,
+    "p95": 490.1,
+    "max": 490.1
+  },
+  "asr_ms": {
+    "count": 1,
+    "mean": 2.7,
+    "p50": 2.7,
+    "p90": 2.7,
+    "p95": 2.7,
+    "max": 2.7
+  },
+  "llm_first_clause_ms": {
+    "count": 1,
+    "mean": 205.8,
+    "p50": 205.8,
+    "p90": 205.8,
+    "p95": 205.8,
+    "max": 205.8
+  },
+  "tts_first_clause_ms": {
+    "count": 1,
+    "mean": 0.6,
+    "p50": 0.6,
+    "p90": 0.6,
+    "p95": 0.6,
+    "max": 0.6
+  },
+  "speculative_pct": 100.0,
+  "image_attached_pct": 100.0,
+  "false_endpoints": 0,
+  "false_endpoint_definition": "not measured in overlap mode",
+  "barge_ins": 0,
+  "turns": [
+    {
+      "epoch": 4,
+      "ttfab_ms": 625.68,
+      "eou_ms": 490.1,
+      "asr_ms": 2.72,
+      "llm_first_clause_ms": 205.82,
+      "tts_ttfa_ms": 0.57,
+      "spec_start_ms": 64.95,
+      "spec_asr_ms": 353.7,
+      "speculative": true,
+      "image_attached": true,
+      "agent_start_source_s": 24.48,
+      "false_endpoint": false,
+      "barge_in": false,
+      "proactive": false,
+      "user": "You probably know this. There is a saying. That hard skills will get you an interview, but it is the soft skills that will get you the job. If you want to speak with confidence, the first habit that will help you is the prepared points technique. When you see exceptional communicators, you will see that they often rely on the same stories. These prepared points are important because they will take away all the anxiety you feel in high-pressure conversations. Why do they listen to the same story?",
+      "reply": "I see. Let me ask what inspired your approach to communication before an interview?"
+    }
+  ]
+}

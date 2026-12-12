@@ -726,6 +726,22 @@ select:disabled {
   backdrop-filter: blur(6px);
 }
 
+/* Camera lag / presence state: green = fresh, amber = late, red = stale or away. */
+.hud-chip-ok {
+  color: #86efac;
+  border-color: rgba(74, 222, 128, 0.35);
+}
+
+.hud-chip-warn {
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.35);
+}
+
+.hud-chip-alert {
+  color: #f87171;
+  border-color: rgba(248, 113, 113, 0.35);
+}
+
 .camera-body {
   gap: 13px;
   padding-top: 13px;

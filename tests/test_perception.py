@@ -289,19 +289,19 @@ def test_turn_detector_av_mouth_fusion() -> None:
     face_closed = FaceStateEvent(epoch=1, face_present=True, mouth_state="mouth_closed")
     face_open = FaceStateEvent(epoch=1, face_present=True, mouth_state="mouth_open")
 
-    # Borderline Smart Turn confidence: the visual cue decides. At a 150ms pause a closed
-    # mouth lifts it past the fast-commit threshold; an open mouth holds the turn.
+    # Borderline Smart Turn confidence: the visual cue decides. Past the closed-mouth silence
+    # gate (240 ms) a closed mouth commits; an open mouth holds until its longer gate (550 ms).
     detector._infer_onnx = lambda _audio: 0.75  # type: ignore[method-assign]
     ev_closed = detector.evaluate(
         audio,
-        silence_duration_ms=150.0,
+        silence_duration_ms=260.0,
         speech_duration_ms=500.0,
         face_state=face_closed,
         epoch=1,
     )
     ev_open = detector.evaluate(
         audio,
-        silence_duration_ms=150.0,
+        silence_duration_ms=260.0,
         speech_duration_ms=500.0,
         face_state=face_open,
         epoch=1,
@@ -321,10 +321,10 @@ def test_turn_detector_av_mouth_fusion() -> None:
     assert ev_short.eou_reason == "silence_below_min"
     assert ev_short.latency_ms < 1.0
 
-    # Deterministic upper-bound commit in <1ms
+    # Deterministic upper-bound commit (1.5x the 240 ms closed-mouth gate) in <1ms
     ev_upper = detector.evaluate(
         audio,
-        silence_duration_ms=350.0,
+        silence_duration_ms=380.0,
         speech_duration_ms=500.0,
         face_state=face_closed,
         epoch=1,

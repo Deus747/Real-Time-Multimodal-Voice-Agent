@@ -42,12 +42,21 @@ class MockLlamaServer:
     """Records request bodies/headers and streams `reply` as one SSE content delta.
 
     With `stall_first=True` the first request sends one delta and then hangs (no [DONE]),
-    which exercises mid-stream cancellation.
+    which exercises mid-stream cancellation. With `first_token_delay_s` the response headers
+    are sent immediately but the first delta is held back, which exercises the first-token
+    timeout.
     """
 
-    def __init__(self, reply: str = "Nice, go on.", *, stall_first: bool = False) -> None:
+    def __init__(
+        self,
+        reply: str = "Nice, go on.",
+        *,
+        stall_first: bool = False,
+        first_token_delay_s: float = 0.0,
+    ) -> None:
         self.reply = reply
         self.stall_first = stall_first
+        self.first_token_delay_s = first_token_delay_s
         self.requests: list[tuple[str, dict]] = []
         self.base_url = ""
 
@@ -63,14 +72,24 @@ class MockLlamaServer:
         else:
             self.requests.append((head, body))
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
-            delta = {"choices": [{"delta": {"content": self.reply}}]}
-            writer.write(f"data: {json.dumps(delta)}\n\n".encode())
             await writer.drain()
-            if self.stall_first and len(self.requests) == 1:
-                await asyncio.sleep(1.2)
-            else:
-                writer.write(b"data: [DONE]\n\n")
-        await writer.drain()
+            try:
+                if self.first_token_delay_s:
+                    await asyncio.sleep(self.first_token_delay_s)
+                delta = {"choices": [{"delta": {"content": self.reply}}]}
+                writer.write(f"data: {json.dumps(delta)}\n\n".encode())
+                await writer.drain()
+                if self.stall_first and len(self.requests) == 1:
+                    await asyncio.sleep(1.2)
+                else:
+                    writer.write(b"data: [DONE]\n\n")
+            except (ConnectionError, OSError):
+                # The engine timed out or cancelled the turn and closed the stream.
+                pass
+        try:
+            await writer.drain()
+        except (ConnectionError, OSError):
+            pass
         writer.close()
 
     @asynccontextmanager
@@ -84,9 +103,11 @@ class MockLlamaServer:
             await server.wait_closed()
 
 
-def _engine(base_url: str, **kwargs) -> LFM3VLEngine:
+def _engine(base_url: str, *, llm_kwargs: dict | None = None, **kwargs) -> LFM3VLEngine:
     """LFM3VLEngine against the mock server, with tone audio instead of Kokoro synthesis."""
-    engine = LFM3VLEngine(LLMConfig(base_url=base_url, autostart=False), **kwargs)
+    engine = LFM3VLEngine(
+        LLMConfig(base_url=base_url, autostart=False, **(llm_kwargs or {})), **kwargs
+    )
 
     async def _tone(clause: str) -> bytes:
         return tone_pcm24k(60.0 * len(clause.split()))
@@ -249,6 +270,124 @@ async def test_lfm3_vl_mid_stream_cancel_and_recovery() -> None:
         loop.set_exception_handler(orig_handler)
 
 
+@pytest.mark.asyncio
+async def test_lfm3_vl_first_token_stall_speaks_recovery_line_and_flags_fault() -> None:
+    """A first token that never arrives within first_token_timeout_s marks the server faulted
+    and speaks the configured recovery line instead of leaving the turn silent."""
+    recovery = "Sorry, could you repeat that?"
+    async with MockLlamaServer("unused", first_token_delay_s=0.6).running() as mock:
+        engine = _engine(
+            mock.base_url,
+            llm_kwargs={
+                "first_token_timeout_s": 0.2,
+                "stall_timeout_s": 0.2,
+                "recovery_line": recovery,
+            },
+        )
+        chunks = [
+            c
+            async for c in engine.stream_response(
+                InferenceRequest(epoch=71, user_transcript="Did you catch that?")
+            )
+        ]
+        assert chunks[-1].is_final
+        spoken = " ".join("".join(c.text_delta for c in chunks).split())
+        assert "could you repeat that" in spoken
+        assert "unused" not in spoken
+        # The watchdog restart is scheduled; wait for it before asserting the fault marker.
+        assert engine._recovery_task is not None
+        await engine._recovery_task
+        assert engine._server_fault is True
+        await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_lfm3_vl_spoken_clauses_strip_list_and_markdown_markers() -> None:
+    """A list/markdown reply is cleaned before TTS: the synthesized clauses and the transcript
+    carry the words but no "1." markers or asterisks."""
+    synthesized: list[str] = []
+
+    async def _record(clause: str) -> bytes:
+        synthesized.append(clause)
+        return tone_pcm24k(60.0 * len(clause.split()))
+
+    async with MockLlamaServer("1. Use a cache.\n2. **Measure** first.").running() as mock:
+        engine = _engine(mock.base_url)
+        engine._synthesize_clause = _record  # type: ignore[method-assign]
+        chunks = [
+            c
+            async for c in engine.stream_response(
+                InferenceRequest(epoch=81, user_transcript="How do I speed up the first reply?")
+            )
+        ]
+        await engine.close()
+
+    assert chunks[-1].is_final
+    assert synthesized
+    assert all("*" not in clause and "#" not in clause for clause in synthesized)
+    assert all(not clause.startswith(("1.", "2.")) for clause in synthesized)
+    assert " ".join(" ".join(synthesized).split()) == "Use a cache. Measure first."
+    assert " ".join("".join(c.text_delta for c in chunks).split()) == "Use a cache. Measure first."
+
+
+@pytest.mark.asyncio
+async def test_lfm3_vl_prime_visual_is_a_prefix_of_the_next_turn() -> None:
+    """prime_visual sends system + history + image, exactly the prefix the next turn sends, so
+    llama-server can reuse the prefilled image tokens (the image position stays stable)."""
+    ok, encoded = cv2.imencode(".jpg", np.full((480, 480, 3), 128, dtype=np.uint8))
+    assert ok
+    frame = encoded.tobytes()
+
+    async with MockLlamaServer("Got it. Go on.").running() as mock:
+        engine = _engine(mock.base_url, system_prompt="You are Alex.")
+        first = InferenceRequest(
+            epoch=91,
+            user_transcript="Hello Alex.",
+            system_prompt="You are Alex.",
+            metadata={"visual_changed": False, "turn_index": 0},
+        )
+        first_chunks = [c async for c in engine.stream_response(first)]
+        assert first_chunks[-1].is_final
+
+        # The next turn's history is what the engine stored this turn (the session does the same).
+        first_user_text = mock.requests[0][1]["messages"][-1]["content"]
+        first_reply = "".join(c.text_delta for c in first_chunks)
+        history = [
+            {"role": "user", "content": first_user_text},
+            {"role": "assistant", "content": first_reply},
+        ]
+
+        await engine.prime_visual(frame)
+        assert engine._prime_task is not None
+        await engine._prime_task
+
+        prime_body = mock.requests[1][1]
+        prime_messages = prime_body["messages"]
+        assert prime_messages[0] == {"role": "system", "content": "You are Alex."}
+        assert prime_messages[1:3] == history
+        assert len(_image_parts(prime_body)) == 1
+
+        second = InferenceRequest(
+            epoch=92,
+            user_transcript="What am I holding?",
+            conversation_history=history,
+            system_prompt="You are Alex.",
+            keyframes_jpeg=[frame],
+            metadata={"visual_changed": True, "turn_index": 1},
+        )
+        second_chunks = [c async for c in engine.stream_response(second)]
+        assert second_chunks[-1].is_final
+        await engine.close()
+
+    turn_body = mock.requests[2][1]
+    turn_messages = turn_body["messages"]
+    assert len(turn_messages) == len(prime_messages) + 1
+    assert turn_messages[: len(prime_messages)] == prime_messages
+    assert turn_messages[-1] == {"role": "user", "content": "What am I holding?"}
+    assert len(_image_parts(turn_body)) == 1
+    assert second.metadata["image_attached"] is True
+
+
 # ---------------------------------------------------------------------------
 # GPU models
 # ---------------------------------------------------------------------------
@@ -295,7 +434,7 @@ def test_downloaded_models_load_cleanly_from_local_models_dir() -> None:
     assert (MODELS_DIR / "tts" / "kokoro-v1.0.onnx").is_file()
     assert (MODELS_DIR / "tts" / "voices-v1.0.bin").is_file()
 
-    pk_dir = MODELS_DIR / "asr" / "parakeet-tdt-0.6b-v3-onnx"
+    pk_dir = MODELS_DIR / "asr" / "parakeet-tdt-0.6b-v2-onnx"
     for name in ("vocab.txt", "nemo128.onnx", "encoder-model.onnx", "encoder-model.onnx.data", "decoder_joint-model.onnx"):
         assert (pk_dir / name).is_file(), name
 
@@ -305,11 +444,11 @@ def test_downloaded_models_load_cleanly_from_local_models_dir() -> None:
 
 def test_parakeet_tdt_gpu_asr_partial_finalize_and_reset() -> None:
     """Parakeet partials are non-destructive; finalize returns the punctuated utterance and clears."""
-    para_dir = MODELS_DIR / "asr" / "parakeet-tdt-0.6b-v3-onnx"
+    para_dir = MODELS_DIR / "asr" / "parakeet-tdt-0.6b-v2-onnx"
     if not (para_dir / "config.json").is_file():
         pytest.skip("Parakeet TDT ONNX model not present")
     asr = StreamingASREngine(para_dir)
-    assert asr.backend.startswith("parakeet_tdt_0.6b_v3_")
+    assert asr.backend.startswith("parakeet_tdt_0.6b_v2_")
 
     yt_clip = REPO_ROOT / "benchmarks" / "fixtures" / "youtube_test.mp4"
     if yt_clip.is_file():
@@ -337,7 +476,7 @@ def test_parakeet_committed_prefix_limits_final_decode_to_new_speech() -> None:
     """After a committed mid-utterance pause, finalize decodes only the speech after it."""
     from backend.inference.base import KokoroONNXSynthesizer
 
-    para_dir = MODELS_DIR / "asr" / "parakeet-tdt-0.6b-v3-onnx"
+    para_dir = MODELS_DIR / "asr" / "parakeet-tdt-0.6b-v2-onnx"
     cfg = load_config()
     if not (para_dir / "config.json").is_file() or not (REPO_ROOT / cfg.tts.model_path).is_file():
         pytest.skip("Parakeet or Kokoro model not present")

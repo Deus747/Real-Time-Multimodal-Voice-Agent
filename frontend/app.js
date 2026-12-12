@@ -16,6 +16,12 @@
   const DOM_THROTTLE_MS = 66; // ~15 Hz DOM writes; canvas keeps its own 60 fps loop
   const WATERFALL_MAX_MS = 600;
   const TTFAB_TARGET_MS = 500;
+  // A face pose older than this is no longer drawn: it would sit on the wrong live frame.
+  const OVERLAY_MAX_AGE_MS = 250;
+  const OVERLAY_CLEAR_MS = 500;
+  const CAMERA_LAG_WINDOW = 31;
+  // Never let a slow link grow a queue of stale camera frames; drop and wait for the next draw.
+  const VIDEO_SEND_BUFFER_LIMIT = 1 << 17; // ~5 frames at 384x384 q0.68
 
   const $ = (id) => document.getElementById(id);
 
@@ -52,9 +58,38 @@
   const gazeBadge = $("gaze-badge");
   const mouthBadge = $("mouth-badge");
   const speakerBadge = $("speaker-badge");
+  const presenceBadge = $("presence-badge");
+  const cameraLagBadge = $("camera-lag-badge");
 
   const waterfallImageTag = $("waterfall-image-tag");
   const valTtfab = $("val-ttfab");
+  // "VLM 1st clause" is the model's own latency; the pre-rolled opener is a cached clip that
+  // plays first, so show it as a dim secondary row instead of folding it into the VLM bar.
+  const openerRow = document.createElement("div");
+  openerRow.className = "wf-row";
+  openerRow.style.opacity = "0.62";
+  const openerLabel = document.createElement("span");
+  openerLabel.className = "wf-label";
+  openerLabel.title = "Pre-rolled opener audio (cached clip, spoken before the model answers)";
+  openerLabel.textContent = "Opener";
+  const openerTrack = document.createElement("div");
+  openerTrack.className = "wf-track";
+  const openerBar = document.createElement("div");
+  openerBar.id = "wf-opener";
+  openerBar.className = "wf-bar bar-eou";
+  openerTrack.appendChild(openerBar);
+  const openerValue = document.createElement("strong");
+  openerValue.id = "val-opener";
+  openerValue.className = "wf-value";
+  openerValue.textContent = "—";
+  openerRow.append(openerLabel, openerTrack, openerValue);
+  const vlmValue = $("val-vlm");
+  const vlmRow = vlmValue ? vlmValue.closest(".wf-row") : null;
+  if (vlmRow) {
+    const vlmLabel = vlmRow.querySelector(".wf-label");
+    if (vlmLabel) vlmLabel.title = "LLM time to its first model-generated clause (opener excluded)";
+    vlmRow.after(openerRow);
+  }
   const statTtfabN = $("stat-ttfab-n");
   const statTtfabText = $("stat-ttfab-text");
   const statTtfabImage = $("stat-ttfab-image");
@@ -96,6 +131,9 @@
   let lastVadDomAt = 0;
   let lastFaceDomAt = 0;
   let lastMicDomAt = 0;
+  // Rolling camera->face_state lag (now - frame_ts_ms) shown as a P50 in the camera panel.
+  const cameraLagSamples = [];
+  let lastFreshFaceAt = 0;
 
   // ---------------------------------------------------------------------------
   // Avatar hooks (consumed by avatar.js)
@@ -218,17 +256,40 @@
     }
   }
 
+  function sendRaw(buffer) {
+    if (rtcDataChannel && rtcDataChannel.readyState === "open") {
+      rtcDataChannel.send(buffer);
+    } else if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(buffer);
+    }
+  }
+
   function sendBinaryFrame(typeByte, epoch, payloadBytes) {
     const buf = new Uint8Array(5 + payloadBytes.byteLength);
     buf[0] = typeByte;
     new DataView(buf.buffer).setUint32(1, epoch, true);
     buf.set(new Uint8Array(payloadBytes), 5);
+    sendRaw(buf.buffer);
+  }
 
-    if (rtcDataChannel && rtcDataChannel.readyState === "open") {
-      rtcDataChannel.send(buf.buffer);
-    } else if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(buf.buffer);
-    }
+  // Video packets carry the client capture time: <BId (type, epoch, capture ts ms) + JPEG.
+  // The server echoes it as frame_ts_ms so the HUD can show the true camera lag.
+  function sendVideoFrame(epoch, captureTsMs, payloadBytes) {
+    const buffered =
+      rtcDataChannel && rtcDataChannel.readyState === "open"
+        ? rtcDataChannel.bufferedAmount
+        : ws && ws.readyState === WebSocket.OPEN
+        ? ws.bufferedAmount
+        : 0;
+    if (buffered > VIDEO_SEND_BUFFER_LIMIT) return;
+
+    const buf = new ArrayBuffer(13 + payloadBytes.byteLength);
+    const view = new DataView(buf);
+    view.setUint8(0, MSG_VIDEO_IN);
+    view.setUint32(1, epoch, true);
+    view.setFloat64(5, captureTsMs, true);
+    new Uint8Array(buf, 13).set(new Uint8Array(payloadBytes));
+    sendRaw(buf);
   }
 
   // ---------------------------------------------------------------------------
@@ -236,8 +297,12 @@
   // ---------------------------------------------------------------------------
 
   const AUDIO_CONSTRAINTS = {
+    // Keep echo cancellation (the agent's own TTS reaches the mic). Disable Chrome's voice-chat
+    // noise suppressor: it is tuned for near-field speech and its non-linear residual noise hurts
+    // far-field Parakeet input, which is already trained on noisy audio. Keep AGC: a quiet,
+    // far-from-mic talker would otherwise fall under the VAD/barge-in RMS thresholds.
     echoCancellation: true,
-    noiseSuppression: true,
+    noiseSuppression: false,
     autoGainControl: true,
     sampleRate: 16000,
   };
@@ -351,11 +416,15 @@
   function startVideoFramePump() {
     videoSendCanvas.width = 384;
     videoSendCanvas.height = 384;
+    // One encode/send in flight: ticks are skipped instead of queued, so every packet is the
+    // newest camera frame at draw time (never a backlog of stale ones).
     let encoding = false;
 
     videoTimer = setInterval(() => {
       if (!connected || encoding || !webcamVideo.videoWidth) return;
       encoding = true;
+      // Stamped at draw time, before JPEG encoding, exactly when these pixels were captured.
+      const captureTsMs = performance.timeOrigin + performance.now();
       videoSendCtx.drawImage(webcamVideo, 0, 0, 384, 384);
       videoSendCanvas.toBlob(
         (blob) => {
@@ -366,8 +435,8 @@
           blob
             .arrayBuffer()
             .then((arr) => {
-              sendBinaryFrame(MSG_VIDEO_IN, activeEpoch, arr);
               encoding = false;
+              if (connected) sendVideoFrame(activeEpoch, captureTsMs, arr);
             })
             .catch(() => {
               encoding = false;
@@ -511,6 +580,9 @@
       case "face_state":
         updateFaceHud(data);
         break;
+      case "presence":
+        updatePresenceBadge(data);
+        break;
       case "speaker_id":
         speakerBadge.textContent =
           `Speaker: ${SPEAKER_LABELS[data.status] || data.status || "enrolling"}`;
@@ -618,12 +690,30 @@
   };
 
   function updateFaceHud(data) {
-    trackerTarget = data;
     window.AgentAvatarHooks.onFaceState(data);
 
     const now = performance.now();
+    const frameTsMs = Number(data.frame_ts_ms);
+    const ageMs =
+      Number.isFinite(frameTsMs) && frameTsMs > 0
+        ? performance.timeOrigin + now - frameTsMs
+        : null;
+
+    if (ageMs !== null && ageMs >= 0) {
+      cameraLagSamples.push(ageMs);
+      if (cameraLagSamples.length > CAMERA_LAG_WINDOW) cameraLagSamples.shift();
+    }
+    // A pose older than OVERLAY_MAX_AGE_MS belongs to a frame the camera has already moved
+    // past; drawing it would offset the overlay. Keep the last fresh pose until it goes stale.
+    if (ageMs === null || ageMs <= OVERLAY_MAX_AGE_MS) {
+      trackerTarget = data;
+      lastFreshFaceAt = now;
+    }
+
     if (now - lastFaceDomAt < DOM_THROTTLE_MS) return;
     lastFaceDomAt = now;
+
+    updateCameraLagHud();
 
     const present = Boolean(data.face_present);
     facePresentBadge.textContent = present ? "FACE LOCKED" : "NO FACE";
@@ -648,6 +738,12 @@
     mouthBadge.textContent = "Mouth: —";
     speakerBadge.textContent = "Speaker: enrolling";
     speakerBadge.title = "";
+    presenceBadge.textContent = "Presence: —";
+    presenceBadge.className = "hud-chip";
+    cameraLagBadge.textContent = "Cam lag: —";
+    cameraLagBadge.className = "hud-chip";
+    cameraLagSamples.length = 0;
+    lastFreshFaceAt = 0;
     $("pose-yaw").textContent = "0.0°";
     $("pose-pitch").textContent = "0.0°";
     $("pose-roll").textContent = "0.0°";
@@ -656,6 +752,50 @@
     vadStatePill.className = "chip chip-muted";
     kpiVadProb.textContent = "0.00";
     vadHistory.fill(0);
+  }
+
+  function cameraLagP50() {
+    if (cameraLagSamples.length === 0) return null;
+    const sorted = [...cameraLagSamples].sort((a, b) => a - b);
+    return sorted[Math.floor(sorted.length / 2)];
+  }
+
+  function updateCameraLagHud() {
+    const p50 = cameraLagP50();
+    if (p50 === null) {
+      cameraLagBadge.textContent = "Cam lag: —";
+      cameraLagBadge.className = "hud-chip";
+      return;
+    }
+    cameraLagBadge.textContent = `Cam lag: ${Math.round(p50)} ms`;
+    const variant =
+      p50 <= OVERLAY_MAX_AGE_MS
+        ? "hud-chip-ok"
+        : p50 <= OVERLAY_MAX_AGE_MS * 1.6
+        ? "hud-chip-warn"
+        : "hud-chip-alert";
+    cameraLagBadge.className = `hud-chip ${variant}`;
+  }
+
+  function updatePresenceBadge(data) {
+    const state = data && data.state;
+    let label = "Presence: —";
+    if (state === "looking") label = "In view · looking";
+    else if (state === "looking_away") label = "In view · looking away";
+    else if (state === "absent") {
+      const awayS = Number(data.absent_for_s || 0);
+      label = awayS > 0 ? `Away ${Math.round(awayS)}s` : "Away";
+    }
+    presenceBadge.textContent = label;
+    const variant =
+      state === "looking"
+        ? "hud-chip-ok"
+        : state === "absent"
+        ? "hud-chip-alert"
+        : state === "looking_away"
+        ? "hud-chip-warn"
+        : "";
+    presenceBadge.className = `hud-chip ${variant}`.trim();
   }
 
   // Face overlay smoothing: exponential landmark interpolation for a stable 60 fps HUD.
@@ -1068,6 +1208,7 @@
     setBar("wf-vad", "val-vad", data.vad_ms);
     setBar("wf-eou", "val-eou", data.eou_ms);
     setBar("wf-vlm", "val-vlm", data.vlm_ttft_ms);
+    setBar("wf-opener", "val-opener", data.opener_ms);
     setBar("wf-tts", "val-tts", data.tts_ttfa_ms);
     setBar("wf-ttfab", "val-ttfab", data.ttfab_ms);
 
@@ -1119,6 +1260,7 @@
 
       sendJsonControl({ type: "set_barge_in_sensitivity", mode: bargeInSelect.value });
       sendJsonControl({ type: "set_speaker_safe", enabled: Boolean(speakerSafeToggle.checked) });
+      sendJsonControl({ type: "set_overlay", geometry: document.visibilityState === "visible" });
       startVideoFramePump();
       sendJsonControl({ type: "start_interview" }); // agent greets automatically
       if (settingsDetails.open) settingsDetails.open = false;
@@ -1208,8 +1350,14 @@
   // ---------------------------------------------------------------------------
 
   function renderVisualizers(now) {
+    if (trackerSmooth && lastFreshFaceAt && now - lastFreshFaceAt > OVERLAY_CLEAR_MS) {
+      // No fresh pose for a while: clear the canvas instead of leaving a stale box on live video.
+      trackerTarget = null;
+      trackerSmooth = null;
+    }
     stepFaceTrackerSmoothing();
     if (trackerSmooth) drawFaceOverlay(trackerSmooth, now);
+    else faceCtx.clearRect(0, 0, faceOverlay.width, faceOverlay.height);
 
     const vw = vadCanvas.width;
     const vh = vadCanvas.height;
@@ -1286,5 +1434,12 @@
 
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && settingsDetails.open) settingsDetails.open = false;
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    // A hidden camera panel needs no landmark geometry: keep face_state to the scalar chips.
+    if (connected) {
+      sendJsonControl({ type: "set_overlay", geometry: document.visibilityState === "visible" });
+    }
   });
 })();

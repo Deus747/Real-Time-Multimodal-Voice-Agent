@@ -25,6 +25,9 @@ turn_detector:
   enabled: true
   model_path: "models/turn/smart_turn_v3_gpu.onnx" # smart-turn-v3.2-gpu (fp32, CUDA)
   eou_threshold: 0.50
+  # Minimum pause before Smart Turn may end the turn, by visual cue: a closed mouth on camera is
+  # weak evidence the user finished, no face is the default, an open mouth holds the longest.
+  # evaluate() also forces a commit at 1.5x these values (>= 320 ms) when the model stays unsure.
   silence_ms_mouth_closed: 240
   silence_ms_mouth_open: 550
   silence_ms_default: 320
@@ -35,13 +38,14 @@ turn_detector:
   fast_commit_silence_ms: 224
 
 asr:
-  model_dir: "models/asr/parakeet-tdt-0.6b-v3-onnx"
+  model_dir: "models/asr/parakeet-tdt-0.6b-v2-onnx" # Parakeet TDT 0.6B v2 English (fp32 CUDA)
   bucket_s: 1.0 # pad to whole buckets so cuDNN reuses pre-warmed shapes
   warmup_max_s: 20.0
   partial_interval_ms: 320
   # A mid-utterance pause at least this long freezes the transcript so far; the end-of-turn
   # decode then covers only the speech after it (decode time grows with utterance length).
-  segment_pause_ms: 160
+  # 320 ms > turn_detector.fast_commit_silence_ms: only pauses that can end the turn split.
+  segment_pause_ms: 320
 
 speculation:
   enabled: true
@@ -75,39 +79,42 @@ barge_in:
   stage2_verify_delay_ms: 350
   require_mouth_when_face_present: true
 
+presence:
+  enabled: true
+  # One missed detection frame must not count as leaving the camera view or looking away.
+  absent_after_s: 1.5
+  away_after_s: 1.0
+  # If the candidate leaves the frame and stays quiet, the agent asks once whether they are
+  # still there, then briefly welcomes them back when they return (after a 1.5 s grace period).
+  proactive: true
+  prompt_absent_after_s: 8.0
+  welcome_back_delay_s: 1.5
+  away_ratio_threshold: 0.5
+
 context:
   # History is trimmed in blocks (to half) when either bound is hit; each trim re-prefills the
   # remaining history once (~150 ms), so a large budget keeps trims rare. 16k chars ~ 4k tokens,
   # well inside one 8k llama-server slot (ctx_size 16384 / parallel 2).
   max_turns: 48
   max_context_chars: 16000
+  # Kept short on purpose: this prefix is cached in the pinned llama-server slot, and every
+  # extra sentence also buys nothing that the grammar-enforced reply openers do not.
   system_prompt: >-
-    You are Alex, a sharp, warm male technical interviewer conducting a real-time spoken voice-and-video interview.
-    Follow a natural four-stage conversation flow:
-    1) Warmly welcome the candidate and ask them to introduce themselves and their recent work.
-    2) Follow up genuinely on a project, challenge, or interest they just shared.
-    3) Transition smoothly into practical technical and system-design questions tailored to their background, asking one focused question at a time.
-    4) Offer encouragement and wrap up by inviting any questions they have for you.
-    Speak in concise, natural conversational English (1 to 3 short sentences per turn, zero markdown, bullets, or lists).
-    If your previous turn ends with [interrupted by user], acknowledge gracefully and pivot directly to what the candidate just said.
-    Use live webcam/gaze cues subtly and naturally without reciting raw tag names or metrics.
-  # Replies open with one of these (instruction appended to the system prompt). Their audio is
-  # pre-synthesized at startup, so the first clause plays without waiting on TTS.
+    You are Alex, a warm, sharp male technical interviewer in a live spoken video interview.
+    Flow naturally: welcome the candidate and ask them to introduce themselves and their recent work; follow up on a project, challenge, or interest they just shared; ask one focused technical or system-design question at a time, tailored to their background; then encourage them and invite their questions.
+    Speak in one or two short, natural sentences of conversational English (under 25 words). Zero markdown, bullets, or lists.
+    Presence cues: the candidate shares a live webcam. The live context says where they are looking and whether they are in view; react to it the way a person would, and if they have left the camera view, ask briefly whether they are still there. Messages starting with [Event: ...] describe something that just happened rather than words the candidate said; respond to them in one short, natural sentence. Never mention cameras, tracking, sensors, or measured seconds; use "just now", "a moment ago", or nothing.
+  # The engine's GBNF grammar forces one of these; the audio is pre-synthesized at startup and
+  # spoken immediately (pre_roll_openers). The opener is chosen before the model sees the
+  # answer, so only context-neutral acknowledgements belong here: evaluative words like
+  # "Great." can be wrong after a sad or negative reply. Multi-word openers are fine; the
+  # grammar forces the exact text and the engine strips it from the transcript.
   reply_openers:
-    - "Got it."
-    - "I see."
     - "Okay."
-    - "Great."
-    - "Nice."
-    - "Makes sense."
-    - "That makes sense."
-    - "Interesting."
-    - "Good point."
-    - "Thanks for sharing."
-    - "Great question."
-    - "Sounds good."
-    - "Understood."
     - "Right."
+    - "I see."
+    - "Got it."
+    - "Uh-huh."
 
 telemetry:
   history_size: 500
@@ -128,12 +135,28 @@ llm:
   llama_server_bin: "models/bin/llama-server.exe" # LLAMA_SERVER_BIN overrides
   autostart: true
   ctx_size: 16384
-  parallel: 2 # a cancelled speculative request never blocks the next one
+  parallel: 2 # one pinned slot per session; a cancellation cannot evict the other slot
   n_gpu_layers: 99
-  max_tokens: 120
+  max_tokens: 96 # spoken replies are 1-2 short sentences; guards against list loops
   temperature: 0.5
+  repeat_penalty: 1.12 # against "I think ... I think" and list-style drift
+  repeat_last_n: 128
+  # Spoken replies never need a list or a second paragraph; stop generation there.
+  stop_sequences: ["\n1.", "\n2.", "\n3.", "\n- ", "\n* ", "\n\n"]
   vision_enabled: true
   image_max_dim: 224 # keyframe longest edge; 224 px encodes ~30 ms faster than 320 px
+  # Speak the pre-synthesized opener audio immediately while the model generates the rest;
+  # the grammar forces that opener, so the words heard match the transcript exactly.
+  pre_roll_openers: true
+  # A dead or stalled auto-started llama-server is restarted by the engine watchdog.
+  request_timeout_s: 30.0
+  first_token_timeout_s: 4.0
+  stall_timeout_s: 6.0
+  prime_timeout_s: 12.0
+  watchdog_interval_s: 5.0
+  recovery_line: "Sorry, I lost my train of thought for a second. Could you say that again?"
+  # Spoken if the reply contains only bracketed meta text and the bracket filter removes it.
+  empty_reply_line: "Could you tell me a bit more about that?"
 
 tts:
   model_path: "models/tts/kokoro-v1.0.onnx"
