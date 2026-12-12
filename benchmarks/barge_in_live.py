@@ -58,6 +58,10 @@ if str(_REPO_ROOT) not in sys.path:
 
 import numpy as np
 
+import backend.gpu  # noqa: F401  (preloads CUDA/cuDNN DLLs before any ORT session)
+from backend.config import load_config
+from backend.core.session import MSG_AUDIO_OUT, SessionOrchestrator
+from backend.inference import warm_pipeline
 from benchmarks.barge_in_offline import room_kernel
 from benchmarks.replay import (
     FRAME_S,
