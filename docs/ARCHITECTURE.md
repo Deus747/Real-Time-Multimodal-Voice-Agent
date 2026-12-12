@@ -7,8 +7,9 @@ The voice agent runs as a single FastAPI/Uvicorn process. Each client connection
 - **One event loop.** Uvicorn runs a single asyncio loop. Inbound audio handling stays on the loop only for VAD scoring, buffer bookkeeping and dispatch.
 - **Off-loop GPU work.** ASR, Smart Turn evaluation, speaker verification, vision processing, Kokoro synthesis and the vision worker run in `asyncio.to_thread`. LLM streaming is async HTTP against `llama-server`.
 - **One session per connection.** `SessionOrchestrator` owns the VAD state machine, the utterance buffers, the speculative task, the active inference task, the context ledger and the outbound send callbacks. It keeps one long-lived video worker task and short-lived tasks for partial ASR, EOU evaluation, speaker scoring, speculation and the active inference stream; `_spawn_task()` attaches an exception consumer, and `close()` cancels the set.
-- **Shared heavy models.** The llama-server child process, the Parakeet TDT model and the Kokoro ONNX session are process-wide. `create_engine()` returns a lightweight engine object per session that uses them; each session constructs its own VAD, Smart Turn and speaker modules.
+- **Shared heavy models.** The llama-server child process, the Parakeet TDT model and the Kokoro ONNX session are process-wide. `create_engine()` returns a lightweight engine object per session that uses them; each session constructs its own VAD, Smart Turn, speaker and presence modules.
 - **Startup prewarm.** The lifespan task starts llama-server, primes the system-prompt prefix, warms every Parakeet length bucket up to 20 s, warms Kokoro token lengths 1–64, and synthesizes all reply openers. `GET /api/health` exposes `prewarm.done`; `_create_session()` waits on it, so no live session starts cold.
+- **Presence and capture are per session.** `PresenceTracker` debounces the face events into leave/return/look-away state and drives proactive check-ins. `SessionCapture` is a no-op unless `VOICE_AGENT_CAPTURE_DIR` is set; when enabled it writes every inbound packet with its timestamp for `benchmarks.replay`.
 
 ## 2. Module map
 
@@ -17,20 +18,22 @@ The voice agent runs as a single FastAPI/Uvicorn process. Each client connection
 | `backend/main.py` | FastAPI app, lifespan prewarm, `/api/health`, WebRTC offer, WebSocket stream, static frontend mount, Windows Proactor disconnect handling |
 | `backend/config.py` | Pydantic config models, YAML loader (`VOICE_AGENT_CONFIG`), local cache environment, repo-relative path resolution |
 | `backend/gpu.py` | CUDA provider selection, `require_cuda()`, GPU session options with small non-spinning host pools, CUDA/cuDNN DLL preload |
-| `backend/core/session.py` | `SessionOrchestrator`: audio/video handlers, turn buffers, speculation, EOU commit, inference launch, barge-in reconciliation, telemetry emission |
+| `backend/core/session.py` | `SessionOrchestrator`: audio/video handlers, turn buffers, speculation, EOU commit, inference launch, barge-in reconciliation, presence turns, telemetry emission |
+| `backend/core/presence.py` | `PresenceTracker`: debounced `left_view`/`returned`/`looked_away`/`looked_back`, per-answer away ratio, absent/away timers, proactive check-in eligibility |
+| `backend/core/capture.py` | `SessionCapture`: opt-in raw packet and timestamp recording (`VOICE_AGENT_CAPTURE_DIR`) for replay |
 | `backend/core/bus.py` | `AsyncEventBus`: bounded per-topic queues, drop-oldest backpressure, `purge_stale_epoch()` |
 | `backend/core/events.py` | Typed events (`VADEvent`, `TurnCommitEvent`, `FaceStateEvent`, `KeyframeEvent`, `BargeInEvent`, …) and the monotonic `EpochCounter` |
 | `backend/core/context.py` | Conversation history, cache-stable message building, live-context tag, `ChunkAlignmentLedger` for `played_ms` truncation and exchange retraction |
 | `backend/core/telemetry.py` | `StageProfiler`: nanosecond spans, per-turn waterfall, count/mean/min/max/P50/P90/P95/P99 summaries |
 | `backend/audio/vad.py` | Silero VAD v6 ONNX on CUDA, 32 ms frames, pre-roll and speech-state machine |
-| `backend/audio/asr.py` | Parakeet TDT 0.6B v3 fp32 ONNX on CUDA via `onnx-asr`, 1 s buckets, live partials and final transcript |
+| `backend/audio/asr.py` | Parakeet TDT 0.6B v2 fp32 ONNX on CUDA via `onnx-asr`, 1 s buckets, live partials, 320 ms committed-prefix segmentation, bounded long-tail decodes |
 | `backend/audio/turn_detector.py` | Smart Turn v3.2 GPU inference, Whisper mel front end, silence/mouth fusion, fast commit |
 | `backend/audio/speaker_id.py` | ERes2NetV2 embeddings, Kaldi-compatible fbank, enrollment and continuity scoring |
 | `backend/vision/frame_filter.py` | `DynamicVisualBuffer`: 384×384 downscale, dHash, SSIM, motion, MobileCLIP2 scene gate, keyframe ring |
 | `backend/vision/face_features.py` | MediaPipe FaceLandmarker worker: landmarks, blendshapes, pose, gaze, mouth state, lip motion |
 | `backend/barge_in/controller.py` | Two-stage AV-VAD barge-in: presets, AEC grace, RMS floor, mouth gate, epoch bump, Stage 2 speaker verification |
 | `backend/inference/base.py` | `InferenceEngine` interface, `InferenceRequest`/`AudioOutputChunk`, clause splitter, bracket filter, Kokoro synthesizer, resampling/chunk helpers |
-| `backend/inference/lfm3_vl.py` | The reply engine: request building, image gating, GBNF opener grammar, LLM stream, clause-to-TTS pipeline, epoch cancellation |
+| `backend/inference/lfm3_vl.py` | The reply engine: request building, image gating, GBNF opener grammar and pre-roll, image pre-fill, LLM stream, clause-to-TTS pipeline, timeouts and recovery, epoch cancellation |
 | `backend/inference/llama_server.py` | Binary resolution (`LLAMA_SERVER_BIN`), health polling, server arguments, autostart and shutdown |
 | `backend/inference/__init__.py` | `create_engine(config)` factory |
 
@@ -79,7 +82,17 @@ The key invariant: the speculative transcript is only adopted if no speech frame
 
 The request is built for prefix reuse. The system prompt is byte-stable, live perception is appended to the final user message as `[Live context | ...]`, and the exact user text sent is stored in history. Combined with `cache_prompt: true` and `--swa-full` on llama-server, a turn processes only the new suffix of the prompt. History is trimmed in blocks to half when the 48-turn / 16,000-character budget is hit, so a prefix invalidation is rare; when one happens, the remaining history re-prefills once at roughly 130–240 ms for 500–740 tokens.
 
-Vision follows the same per-turn discipline. A turn attaches one keyframe on the first turn, when the latest keyframe's MobileCLIP cosine similarity to the last image sent drops below `vision.scene_change_similarity` (0.85), when that image is older than `vision.image_refresh_s` (30 s), or on an explicit visual question. A talking head stays at roughly 0.87–0.97 cosine against the previous frame, so ordinary turns send no image and stay on the text-only path; image-attached turns are reported as a separate `ttfab_image_ms` series.
+Vision follows the same per-turn discipline. A turn attaches one keyframe on the first turn, when the latest keyframe's MobileCLIP cosine similarity to the last image sent drops below `vision.scene_change_similarity` (0.85), when that image is older than `vision.image_refresh_s` (30 s), or on an explicit visual question. A talking head stays at roughly 0.87–0.97 cosine against the previous frame, so ordinary turns send no image and stay on the text-only path; image-attached turns are reported as a separate `ttfab_image_ms` series. At turn time the request carries the **freshest** camera frame (`_freshest_frame_jpeg`), not the newest kept keyframe, so the image matches the moment of the question.
+
+Two details keep the image path from paying a second prefill. When a scene change is accepted, `prime_visual(jpeg)` builds exactly the prefix the next turn will use (`system + history + image message`) and pre-fills it into the session's pinned llama-server slot while the user is still talking. It returns a token that the session stores with the keyframe identity, because the primed frame can be older than the newest keyframe; the image gate then compares against the frame the model actually saw. A turn that consumes a primed frame prefills only its new text (39–49 tokens), and its first generated clause is 129–139 ms instead of 172 ms unprimed.
+
+The first audio byte is also decoupled from the model. At startup the configured reply openers are synthesized and cached; the engine plays one through a pre-roll stream while the LLM generates the rest, and the GBNF grammar forces the same opener text so the words heard match the transcript. TTFAB therefore counts the opener byte, while `vlm_ttft_ms` (the model's first generated clause) and `opener_ms` are recorded separately.
+
+Presence is a per-session rule layer over the face events. `PresenceTracker.observe()` debounces per-frame face state into `left_view` (≥ 1.5 s out of frame), `returned`, `looked_away` (≥ 1.0 s off-camera) and `looked_back`, and carries an away ratio per answer. `SessionOrchestrator` turns the latest state into one natural live-context sentence per turn, emits a `presence` HUD message, counts the events in telemetry, and — when `presence.proactive` is true, the agent is idle and the candidate has been absent for `presence.prompt_absent_after_s` (8 s) — launches one proactive turn with an `[Event: ...]` message. A return after such a prompt schedules one welcome-back turn after a 1.5 s grace period, cancelled if the candidate starts talking first.
+
+### 3.1 Camera path and capture timestamp
+
+The browser encodes each camera frame synchronously (10–14 ms) before sending it; the previous canvas `toBlob` path used a background encoder pool that starved for about 400 ms under model load and put camera → `face_state` at 528 ms P50. The pose is now sent before the keyframe filter, so presence and overlay do not wait on vision gating. Video packets carry the client capture timestamp, and the session records `vision_transport_ms` and `vision_lag_ms` from it, which makes the full camera-to-overlay latency observable in the HUD instead of only the server-side processing time.
 
 ## 4. Barge-in
 
@@ -137,6 +150,10 @@ sequenceDiagram
 
 The async generators and cancellation points are all epoch-aware: a task that wakes up after a barge-in sees `is_valid(epoch) == false` and exits without sending.
 
+### 5.1 Robustness and recovery
+
+`llm.request_timeout_s` (30 s) bounds a whole request, `llm.first_token_timeout_s` (4 s) bounds the wait for the first token, `llm.stall_timeout_s` (6 s) bounds a stalled stream, and `llm.prime_timeout_s` (12 s) bounds a background image prime. On a first-token or stall timeout the engine speaks `llm.recovery_line`, records the failure and lets the watchdog restart the auto-started server; a turn that hits the timeout is ended rather than left hanging. `_watchdog()` probes `/health` every `llm.watchdog_interval_s` (5 s) and restarts a dead child process. Stop sequences, `repeat_penalty` 1.12 and a markdown/list-marker filter keep a generated reply speakable before it reaches TTS. Each completed turn logs one `[TURN]` line with TTFAB, EOU, ASR, first generated clause, opener time, TTS, launch-to-audio, the speculative flag and image state; proactive turns log `proactive=True`.
+
 ## 6. Wire protocol
 
 Both transports carry the same framing. The WebRTC `av_control` data channel and the WebSocket `/ws/stream` both route binary messages to `SessionOrchestrator.handle_binary_packet()` and text messages to `handle_json_message()`.
@@ -146,10 +163,10 @@ Both transports carry the same framing. The WebRTC `av_control` data channel and
 | Constant | Byte 0 | Direction | Header | Header size | Payload |
 | :--- | :---: | :--- | :--- | :---: | :--- |
 | `MSG_AUDIO_IN` | `0x01` | Client → server | `<BI`: type, epoch (`uint32`) | 5 bytes | 1,024 bytes = 512 samples × 16-bit mono PCM at 16 kHz (32 ms) |
-| `MSG_VIDEO_IN` | `0x02` | Client → server | `<BI`: type, epoch (`uint32`) | 5 bytes | JPEG bytes from the browser frame pump. On WebRTC, the video track also delivers decoded BGR frames directly to `handle_video_frame()`. |
+| `MSG_VIDEO_IN` | `0x02` | Client → server | `<BId`: type, epoch (`uint32`), client capture timestamp (`float64`, ms since epoch) | 13 bytes | JPEG bytes from the browser frame pump. The timestamp drives `vision_transport_ms` and `vision_lag_ms`. On WebRTC, the video track also delivers decoded BGR frames directly to `handle_video_frame()`. |
 | `MSG_AUDIO_OUT` | `0x11` | Server → client | `<BIff`: type, epoch (`uint32`), `start_ms` (`float32`), `end_ms` (`float32`) | 13 bytes | 20 ms chunks of 24 kHz mono PCM16 (960 bytes) |
 
-`struct` format strings in use are exactly `<I` for the inbound epoch and `<BIff` for outbound audio. The client checks the epoch at byte offset 1 before passing a chunk to the playback worklet; packets from an older epoch are discarded.
+`struct` format strings in use are exactly `<I` for the inbound epoch, `<BId` for inbound video and `<BIff` for outbound audio. The client checks the epoch at byte offset 1 before passing a chunk to the playback worklet; packets from an older epoch are discarded.
 
 ### 6.2 JSON messages
 
@@ -177,12 +194,13 @@ Server → client:
 | `face_state` | `face_present`, `gaze_direction`, `yaw`, `pitch`, `roll`, `mouth_state`, `jaw_open`, `mar`, `lip_motion_energy`, `context_tag`, `bbox`, eye/iris/nose/mouth geometry | Face overlay, gaze tracking and mouth cues |
 | `keyframe` | `frame_id`, `jpeg_b64`, `dhash_distance`, `ssim_score`, `drop_rate_pct`, `token_savings_pct`, `frames_kept`, `frames_received` | Keyframe strip and filter KPIs |
 | `barge_in` | Stage 1: `stage`, `epoch`, `previous_epoch`, `played_ms`, `reason`, `cutoff_latency_ms`, `suppressed_false_barge_in`. Stage 2 adds `speaker_status`, `speaker_score` | Cutoff and verification |
-| `telemetry` | `vad_ms`, `eou_ms`, `asr_ms`, `vlm_ttft_ms`, `llm_first_token_ms`, `tts_ttfa_ms`, `launch_to_audio_ms`, `ttfab_ms`, `speculative`, `image_attached`, optional `spec_start_ms`/`spec_asr_ms`, `summary` | Per-turn waterfall plus rolling summary |
+| `telemetry` | `vad_ms`, `eou_ms`, `asr_ms`, `vlm_ttft_ms`, `opener_ms`, `llm_first_token_ms`, `tts_ttfa_ms`, `launch_to_audio_ms`, `ttfab_ms`, `speculative`, `image_attached`, optional `spec_start_ms`/`spec_asr_ms`, `summary`; proactive turns set `proactive: true` and omit `ttfab_ms` | Per-turn waterfall plus rolling summary |
+| `presence` | `state`: `looking`, `looking_away`, `absent`; `event`, `present`, `looking_at_camera`, `absent_for_s`, `away_for_s` | Presence badge and proactive-turn state |
 | `stream_end` | `epoch` | No more audio for this epoch |
 | `barge_in_sensitivity` | `mode`, `onset_frames_required`, `barge_in_vad_threshold`, `barge_in_rms_threshold`, `speaker_safe` | Confirms the applied preset |
 | `speaker_safe` | `enabled`, `barge_in` | Confirms speaker-safe state |
 
-`telemetry.summary` is the `StageProfiler` snapshot: `metrics.<name>` contains `count`, `mean`, `min`, `max`, `p50`, `p90`, `p95`, `p99`; `counters` holds event counts; `recent_waterfalls` holds the last ten per-turn entries. `ttfab_ms` is recorded in `ttfab_text_ms` or `ttfab_image_ms` as well, so the HUD can show the two series separately.
+`telemetry.summary` is the `StageProfiler` snapshot: `metrics.<name>` contains `count`, `mean`, `min`, `max`, `p50`, `p90`, `p95`, `p99`; `counters` holds event counts; `recent_waterfalls` holds the last ten per-turn entries. `ttfab_ms` is recorded in `ttfab_text_ms` or `ttfab_image_ms` as well, so the HUD can show the two series separately. `opener_ms` is the cost of the pre-synthesized opener that supplied the first audio byte; `vlm_ttft_ms` is the model's first generated clause, so the two are never conflated. `vision_lag_ms` and `vision_transport_ms` come from the video packet's capture timestamp. `counters` include `presence_left_view`, `presence_returned`, `presence_looked_away`, `presence_looked_back` and `proactive_turns`.
 
 ## 7. HTTP and WebSocket API
 
@@ -211,5 +229,12 @@ Server → client:
 | `vision.max_keyframes` | `3` | Keyframe ring-buffer bound |
 | `vision.scene_change_similarity` / `vision.image_refresh_s` | `0.85` / `30.0` | Re-attach an image when its MobileCLIP cosine to the last image sent falls below 0.85, or the sent image is older than 30 s |
 | `barge_in.onset_frames_required` / `stage2_verify_delay_ms` | `4` / `350` | Balanced preset timing; presets override the onset count |
-| `context.reply_openers` | 14 phrases | Pre-synthesized at startup; the previous opener is excluded by the grammar |
+| `context.reply_openers` | 5 phrases | Pre-synthesized at startup; the grammar forces one, and the previous opener is excluded when the model chooses |
 | `context.max_turns` / `max_context_chars` | `48` / `16000` | Trimmed in blocks to half to preserve prompt-prefix reuse |
+| `asr.segment_pause_ms` / `asr.max_segment_s` | `320` / `10.0` | Freeze the transcript at a turn-ending pause; bound every decode for continuous talkers |
+| `llm.pre_roll_openers` / `llm.image_max_dim` | `true` / `224` | Stream the cached opener first; longest edge of the one image per visual turn |
+| `llm.first_token_timeout_s` / `stall_timeout_s` / `watchdog_interval_s` | `4.0` / `6.0` / `5.0` | Timeouts that end a stalled turn; the watchdog restarts a dead llama-server |
+| `llm.request_timeout_s` / `prime_timeout_s` | `30.0` / `12.0` | Whole-request bound; background image-prime bound |
+| `presence.absent_after_s` / `away_after_s` | `1.5` / `1.0` | Debounce before a leave or look-away event |
+| `presence.prompt_absent_after_s` / `welcome_back_delay_s` | `8.0` / `1.5` | One proactive check-in after 8 s absent; welcome-back after 1.5 s back in view |
+| `presence.proactive` / `away_ratio_threshold` | `true` / `0.5` | Master switch for proactive turns; per-answer away ratio definition |

@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 from datetime import date
+from io import BytesIO
 from pathlib import Path
 
 import matplotlib
@@ -23,11 +24,15 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.patches import Patch
+from PIL import Image, ImageEnhance
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "reports" / "build"
 OUT_PDF = ROOT / "REPORT.pdf"
 HUD = ROOT / "docs" / "images" / "hud_live_camera.png"
+# The historical HUD screenshot is 2000x1389; this box is its session-statistics and barge-in
+# panels, which carry the numbers cited on the history page. Cropping it keeps them readable.
+HUD_HISTORY_CROP = (1445, 282, 1900, 710)
 
 ACCENT = "#1F4FD8"
 DEEP = "#0B2E8F"
@@ -47,6 +52,16 @@ def load(rel: str) -> dict:
         return json.load(fh)
 
 
+def hud_history_b64() -> str:
+    img = Image.open(HUD).convert("RGB")
+    if img.size == (2000, 1389):
+        img = img.crop(HUD_HISTORY_CROP)
+    img = ImageEnhance.Brightness(img).enhance(1.3)
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
 def dist(values: list[float]) -> dict[str, float]:
     arr = np.asarray(values, dtype=float)
     return {
@@ -57,6 +72,7 @@ def dist(values: list[float]) -> dict[str, float]:
         "max": float(arr.max()),
         "mean": float(arr.mean()),
         "under500": float((arr < 500.0).mean() * 100.0),
+        "under400": float((arr < 400.0).mean() * 100.0),
     }
 
 
@@ -71,6 +87,27 @@ def over(turns: list[dict], threshold: float = 500.0) -> int:
 audio = load("benchmarks/results/e2e_ttfab_audio_only.json")
 video = load("benchmarks/results/e2e_ttfab.json")
 components = load("benchmarks/results/benchmark_summary.json")
+
+REPLAY_RUNS = (
+    ("bMo2Rg_wNTQ", "Conversation lesson, natural pauses"),
+    ("DcrWVdEABq8", "Continuous talk, cuts and pauses"),
+    ("iBng4nGFKu8", "Continuous talk, looks away"),
+)
+REPLAY = [(vid, desc, load(f"benchmarks/results/replay_final_{vid}.json")) for vid, desc in REPLAY_RUNS]
+REPLAY_TURNS = [
+    turn
+    for _, _, run in REPLAY
+    for turn in run["turns"]
+    if turn.get("ttfab_ms") is not None
+]
+R = dist([t["ttfab_ms"] for t in REPLAY_TURNS])
+
+WER_SHORT = load("benchmarks/results/asr_wer_after.json")["runs"][0]
+WER_SHORT_REPEAT = load("benchmarks/results/asr_wer_before.json")["runs"][0]
+WER_REFERENCE = load("benchmarks/results/asr_wer_final.json")["runs"]
+WER_V3 = next(r for r in WER_REFERENCE if r["model"] == "v3" and r["config"] == "seg160")
+WER_LONG = load("benchmarks/results/asr_wer_after_long.json")["runs"][0]
+WER_CANARY = load("benchmarks/results/asr_wer_canary.json")["runs"][0]
 
 audio_turns = [t for t in audio["turn_log"] if not t["false_endpoint"]]
 video_turns = [t for t in video["turn_log"] if not t["false_endpoint"]]
@@ -146,7 +183,7 @@ HUD_STATS = {
     "suppressed": 2,
 }
 
-TEST_COUNT = 33
+TEST_COUNT = 44
 
 # ------------------------------------------------------------------------- charts
 
@@ -191,45 +228,39 @@ def waterfall_chart() -> str:
     rows = [
         (2.05, "First audio byte"),
         (1.05, "End-of-turn commit"),
-        (0.05, "Reply ready\n(speculative)"),
+        (0.05, "Speculative chain\n(model first clause)"),
     ]
     start = SPEC_START["audio"]
     asr_ms = SPEC_ASR["audio"]
-    ready = start + asr_ms + STAGE["audio"]["llm"] + STAGE["audio"]["tts"]
+    llm_ms = STAGE["audio"]["llm"]
+    ready = start + asr_ms + llm_ms
+    ttfb = A["p50"]
 
     y = rows[2][0]
     ax.barh(y, start, left=0, height=0.34, color=PALE, edgecolor="white", linewidth=0.6)
     ax.barh(y, asr_ms, left=start, height=0.34, color=LIGHT, edgecolor="white", linewidth=0.6)
-    ax.barh(
-        y,
-        STAGE["audio"]["llm"],
-        left=start + asr_ms,
-        height=0.34,
-        color=ACCENT,
-        edgecolor="white",
-        linewidth=0.6,
-    )
-    ax.text(start / 2, y, f"{start:.0f}", ha="center", va="center", fontsize=7.4, color="#344054")
+    ax.barh(y, llm_ms, left=start + asr_ms, height=0.34, color=ACCENT, edgecolor="white", linewidth=0.6)
+    ax.text(start / 2, y, f"{start:.0f}", ha="center", va="center", fontsize=7.2, color="#344054")
     ax.text(
         start + asr_ms / 2,
         y,
-        "ASR 66",
+        f"ASR {asr_ms:.0f}",
         ha="center",
         va="center",
-        fontsize=7.0,
+        fontsize=6.8,
         color="#1B2A4A",
     )
     ax.text(
-        start + asr_ms + STAGE["audio"]["llm"] / 2,
+        start + asr_ms + llm_ms / 2,
         y,
-        "LLM 132",
+        f"LLM {llm_ms:.0f}",
         ha="center",
         va="center",
         fontsize=7.0,
         color="white",
         fontweight="bold",
     )
-    ax.text(ready + 6, y, f"ready ≈ {ready:.0f} ms", va="center", fontsize=7.4, color=MUTED)
+    ax.text(ready + 6, y, f"clause ≈ {ready:.0f} ms", va="center", fontsize=7.2, color=MUTED)
 
     y = rows[1][0]
     ax.barh(
@@ -262,7 +293,7 @@ def waterfall_chart() -> str:
         edgecolor="white",
         linewidth=0.6,
     )
-    release = A["p50"] - STAGE["audio"]["eou"]
+    release = ttfb - STAGE["audio"]["eou"]
     ax.barh(
         y,
         release,
@@ -278,27 +309,27 @@ def waterfall_chart() -> str:
         "commit",
         ha="center",
         va="center",
-        fontsize=7.2,
+        fontsize=7.0,
         color="white",
     )
     ax.text(
         STAGE["audio"]["eou"] + release / 2,
         y,
-        f"release {release:.0f}",
+        f"opener {release:.0f}",
         ha="center",
         va="center",
-        fontsize=7.0,
+        fontsize=6.8,
         color="white",
         fontweight="bold",
     )
-    ax.text(A["p50"] + 8, y, f"TTFAB {A['p50']:.0f} ms", va="center", fontsize=7.8, color=DEEP, fontweight="bold")
+    ax.text(ttfb + 8, y, f"TTFAB {ttfb:.0f} ms", va="center", fontsize=7.8, color=DEEP, fontweight="bold")
 
     ax.axvline(500, color="#98A2B3", linestyle=(0, (4, 4)), linewidth=0.9)
     ax.text(496, 2.38, "500 ms", ha="right", va="center", fontsize=7.2, color=MUTED)
 
     ax.set_yticks([r[0] for r in rows])
-    ax.set_yticklabels([r[1] for r in rows], fontsize=7.6)
-    ax.set_xlim(0, 560)
+    ax.set_yticklabels([r[1] for r in rows], fontsize=7.4)
+    ax.set_xlim(0, 520)
     ax.set_ylim(-0.22, 2.62)
     ax.set_xlabel("milliseconds from the last speech sample", fontsize=7.6)
     ax.set_xticks([0, 100, 200, 300, 400, 500])
@@ -308,7 +339,7 @@ def waterfall_chart() -> str:
     handles = [
         Patch(facecolor=PALE, label="silence wait"),
         Patch(facecolor=LIGHT, label="speculative ASR"),
-        Patch(facecolor=ACCENT, label="LLM / release"),
+        Patch(facecolor=ACCENT, label="LLM / opener release"),
         Patch(facecolor=NEUTRAL, label="commit"),
     ]
     ax.legend(
@@ -372,7 +403,7 @@ def dist_chart() -> str:
         fontsize=7.2,
         color="#667085",
     )
-    ax.set_xlim(200, 950)
+    ax.set_xlim(200, 1100)
     ax.set_ylim(0, 1.04)
     ax.set_yticks([0, 0.25, 0.5, 0.75, 1.0])
     ax.set_yticklabels(["0", "25%", "50%", "75%", "100%"], fontsize=7.4)
@@ -409,7 +440,7 @@ def image_chart() -> str:
             fontsize=7.0,
             color=color,
         )
-    ax.set_xlim(220, 950)
+    ax.set_xlim(220, 1100)
     ax.set_ylim(0, 1.04)
     ax.set_yticks([0, 0.25, 0.5, 0.75, 1.0])
     ax.set_yticklabels(["0", "25%", "50%", "75%", "100%"], fontsize=7.4)
@@ -426,7 +457,7 @@ def stage_chart() -> str:
         1,
         2,
         figsize=(6.6, 2.75),
-        gridspec_kw={"width_ratios": [3.05, 1.0], "wspace": 0.08},
+        gridspec_kw={"width_ratios": [2.75, 1.15], "wspace": 0.12},
     )
     series = [
         ("Audio only", "audio", ACCENT),
@@ -457,7 +488,7 @@ def stage_chart() -> str:
     ax.set_yticks(ypos)
     ax.set_yticklabels([s[0] for s in stages], fontsize=7.6)
     ax.invert_yaxis()
-    ax.set_xlim(0, 680)
+    ax.set_xlim(0, 760)
     ax.set_xlabel("median (ms)", fontsize=7.4)
     ax.tick_params(axis="x", labelsize=7.0)
     ax.tick_params(axis="y", length=0)
@@ -471,23 +502,21 @@ def stage_chart() -> str:
         bars = ax2.barh(y2 + offset, vals, height=h, color=color, zorder=3)
         for bar, value in zip(bars, vals):
             ax2.text(
-                value + 0.02,
+                value + 0.04,
                 bar.get_y() + bar.get_height() / 2,
                 f"{value:.1f}",
                 va="center",
-                fontsize=6.6,
+                fontsize=6.8,
                 color="#344054",
             )
-    ax2.set_yticks([])
-    for yv, (label, _) in zip(y2, cached):
-        ax2.text(0.99, yv, label.split()[0], ha="right", va="center", fontsize=7.0, color=MUTED)
-    ax2.set_xlim(0, 1.05)
+    ax2.set_yticks(y2)
+    ax2.set_yticklabels(["TTS", "ASR"], fontsize=7.0)
+    ax2.set_xlim(0, 3.2)
     ax2.set_xlabel("median (ms)", fontsize=7.4)
-    ax2.set_xticks([0, 0.5, 1.0])
+    ax2.set_xticks([0, 1, 2, 3])
     ax2.tick_params(labelsize=7.0)
     ax2.tick_params(axis="y", length=0)
     watermark(ax2)
-    ax2.spines["left"].set_visible(False)
     handles = [Patch(facecolor=c, label=s[0]) for s, c in zip(series, [ACCENT, LIGHT, DEEP])]
     fig.legend(
         handles=handles,
@@ -553,6 +582,37 @@ def filter_chart() -> str:
     return save(fig, "filter.svg")
 
 
+def replay_chart() -> str:
+    fig, ax = plt.subplots(figsize=(6.6, 2.9))
+    colors = (ACCENT, "#B54708", "#667085")
+    for (vid, desc, run), color in zip(REPLAY, colors):
+        values = [t["ttfab_ms"] for t in run["turns"] if t.get("ttfab_ms") is not None]
+        ecdf(
+            ax,
+            values,
+            color,
+            f"{vid} (n = {run['n']}, {run['under_500ms_pct']:.0f}% < 500)",
+            lw=1.7,
+        )
+    for limit in (400, 500):
+        ax.axvline(limit, color="#98A2B3", linestyle=(0, (4, 4)), linewidth=0.9)
+        ax.text(limit + 6, 0.045, f"{limit} ms", ha="left", va="center", fontsize=6.8, color=MUTED)
+    ax.set_xscale("log")
+    ax.set_xlim(200, 3000)
+    ax.set_xticks([200, 300, 400, 500, 750, 1000, 1500, 2000, 3000])
+    ax.set_xticklabels(["200", "300", "400", "500", "750", "1k", "1.5k", "2k", "3k"], fontsize=7.0)
+    ax.minorticks_off()
+    ax.set_ylim(0, 1.04)
+    ax.set_yticks([0, 0.25, 0.5, 0.75, 1.0])
+    ax.set_yticklabels(["0", "25%", "50%", "75%", "100%"], fontsize=7.4)
+    ax.set_xlabel("TTFAB (ms, log scale)", fontsize=7.6)
+    ax.set_ylabel("share of turns", fontsize=7.6)
+    ax.tick_params(labelsize=7.2)
+    watermark(ax)
+    ax.legend(loc="lower right", frameon=False, fontsize=6.9, handlelength=2.0, bbox_to_anchor=(0.99, 0.09))
+    return save(fig, "replay_ecdf.svg")
+
+
 # --------------------------------------------------------------------- architecture
 
 
@@ -596,7 +656,7 @@ def architecture_svg() -> str:
   {box(20, 20, 230, 76, "Microphone + camera", ["16 kHz PCM16, 32 ms frames", "JPEG webcam frames"], True)}
   {box(20, 116, 230, 64, "Transport", ["WebRTC data channel", "binary WebSocket"])}
   {box(20, 200, 230, 58, "Silero VAD v6", ["32 ms frames · CUDA"])}
-  {box(20, 278, 230, 58, "Parakeet TDT 0.6B v3", ["live captions + speculative ASR"])}
+  {box(20, 278, 230, 58, "Parakeet TDT 0.6B v2", ["live captions + speculative ASR"])}
   {box(20, 356, 230, 58, "Smart Turn v3.2", ["end-of-turn probability · CUDA"])}
   {box(20, 434, 230, 58, "MediaPipe FaceLandmarker", ["CPU · mouth, gaze, lip motion"])}
 
@@ -605,13 +665,13 @@ def architecture_svg() -> str:
   <text x="336" y="195" class="bs">held audio and speculative transcript</text>
   <text x="336" y="219" class="bs">commit adopts the transcript</text>
   <text x="336" y="243" class="bs">release when commit and audio meet</text>
-  <text x="336" y="267" class="bs">monotonic epochs · cancellation</text>
+  <text x="336" y="267" class="bs">presence · epochs · cancellation</text>
   <rect x="336" y="286" width="268" height="96" rx="5" fill="#FFFFFF" stroke="#C7D3EC" stroke-width="1"/>
   <text x="348" y="308" class="bs">barge-in: epoch bump purges</text>
   <text x="348" y="328" class="bs">queued work, cancels generation,</text>
   <text x="348" y="348" class="bs">truncates to the words heard</text>
 
-  {box(700, 20, 320, 92, "Keyframe gate", ["dHash + SSIM + motion", "MobileCLIP2 cosine &lt; 0.85 to last image", "or image older than 30 s"])}
+  {box(700, 20, 320, 92, "Keyframe gate", ["dHash + SSIM + motion + capture ts", "MobileCLIP2 cosine &lt; 0.85 to last image", "prime_visual pre-fills the slot"])}
   {box(700, 140, 320, 72, "LFM3-VL-2B", ["llama.cpp llama-server · Q8_0 · CUDA"])}
   {box(700, 232, 320, 62, "Kokoro-82M", ["24 kHz · 20 ms chunks · CUDA"])}
   {box(700, 316, 320, 62, "Release", ["max(end-of-turn commit, audio ready)"])}
@@ -627,7 +687,7 @@ def architecture_svg() -> str:
   {arrow(250, 307, 320, 307)}
   {arrow(250, 385, 320, 385)}
   {arrow(250, 58, 700, 58, label="JPEG frames", lx=432, ly=49)}
-  {arrow(620, 176, 700, 176, label="request", lx=626, ly=170)}
+  {arrow(620, 176, 700, 176, label="image", lx=640, ly=170)}
   {arrow(860, 112, 860, 140)}
   {arrow(860, 212, 860, 232)}
   {arrow(860, 294, 860, 316)}
@@ -687,8 +747,9 @@ def build_html() -> str:
         "stage": stage_chart(),
         "engine": engine_chart(),
         "filter": filter_chart(),
+        "replay": replay_chart(),
     }
-    hud_b64 = base64.b64encode(HUD.read_bytes()).decode("ascii")
+    hud_b64 = hud_history_b64()
 
     css = """
 @page { size: A4; margin: 0; }
@@ -787,18 +848,19 @@ pre { background: #F8FAFF; border: .4pt solid #D0D5DD; border-radius: 1mm; paddi
     <a class="repo" href="https://github.com/Deus747/Real-Time-Multimodal-Voice-Agent">github.com/Deus747/Real-Time-Multimodal-Voice-Agent</a>
   </div>
   <div class="abs">This report documents the architecture of a fully local voice agent, the measured
-  latency decomposition that puts its median first-audio time at {A['p50']:.0f} ms, the component benchmarks
-  behind that result, and the method, limitations and reproduction steps needed to verify it.</div>
+  latency decomposition that puts its median first-audio time at {A['p50']:.0f} ms on scripted speech and
+  {R['p50']:.0f} ms on real recorded speech, the component benchmarks behind that result, and the method,
+  limitations and reproduction steps needed to verify it.</div>
   <div class="meta">
     <div class="row"><div class="k">Hardware</div><div>Intel Core i7-1365U (2P + 8E) laptop · NVIDIA RTX 5060 Ti 16 GB eGPU</div></div>
     <div class="row"><div class="k">Software</div><div>Windows 11 · CUDA 13.5 · llama.cpp b13171 · ONNX Runtime · Python 3.11</div></div>
-    <div class="row"><div class="k">Evidence</div><div>E2E TTFAB, 40 warm turns per run · component benchmarks · 33 tests</div></div>
+    <div class="row"><div class="k">Evidence</div><div>E2E TTFAB, 40 warm turns per run · 53 real-speech replay turns · component benchmarks · {TEST_COUNT} tests</div></div>
     <div class="row"><div class="k">Source</div><div>benchmarks/results/*.json · REPORT.md · docs/ARCHITECTURE.md</div></div>
   </div>
   <div class="strip">
     <div class="item"><div class="n">{A['p50']:.0f} ms</div><div class="l">audio-only TTFAB P50 · {A['p90']:.0f} ms P90</div></div>
-    <div class="item"><div class="n">{T['p50']:.0f} ms</div><div class="l">with camera, no image · {T['p90']:.0f} ms P90</div></div>
-    <div class="item"><div class="n">{I['p50']:.0f} ms</div><div class="l">image-attached series · n = {I['n']}</div></div>
+    <div class="item"><div class="n">{R['p50']:.0f} ms</div><div class="l">real-speech replay P50 · n = {R['n']}, {R['under500']:.1f}% under 500 ms</div></div>
+    <div class="item"><div class="n">{A['under500']:.1f}%</div><div class="l">scripted turns under 500 ms · n = {A['n']}</div></div>
   </div>
   <div class="foot" style="left:26mm; right:22mm;"><span>Engineering report</span><span><b>01</b> / __TOTAL__</span></div>
 </div>"""
@@ -810,53 +872,49 @@ pre { background: #F8FAFF; border: .4pt solid #D0D5DD; border-radius: 1mm; paddi
             "Executive summary",
             f"""
 <div class="eyebrow">Executive summary</div>
-<h1>A sub-500 ms voice loop with live vision</h1>
+<h1>A sub-500 ms voice loop on scripted and real speech</h1>
 <p class="lede">A local, GPU-only voice agent that listens, watches the webcam and answers out loud.
-The reply is generated during the pause before the user's turn is known to be over, then released
-the moment an end-of-turn decision commits. That removes the serial dependency between the end of
-speech and the first audio byte.</p>
+The reply is generated during the pause before the user's turn is known to be over, and the first
+byte is a pre-synthesized opener released the moment an end-of-turn decision commits. That removes
+the serial dependency between the end of speech and the first audio byte.</p>
 <div class="cards">
-  <div class="card"><div class="big">{A['p50']:.0f} ms</div><div class="lbl">Audio-only P50</div><div class="sub">{A['p90']:.0f} ms P90 · {A['p95']:.0f} ms P95<br>n = {A['n']}, {A['under500']:.0f}% under 500 ms</div></div>
-  <div class="card"><div class="big">{T['p50']:.0f} ms</div><div class="lbl">Camera, no image</div><div class="sub">{T['p90']:.0f} ms P90 · {T['p95']:.0f} ms P95<br>n = {T['n']}, {T['under500']:.0f}% under 500 ms</div></div>
+  <div class="card"><div class="big">{A['p50']:.0f} ms</div><div class="lbl">Scripted, audio only</div><div class="sub">{A['p90']:.0f} ms P90 · {A['p95']:.0f} ms P95<br>n = {A['n']}, {A['under500']:.1f}% under 500 ms</div></div>
+  <div class="card"><div class="big">{R['p50']:.0f} ms</div><div class="lbl">Real-speech replay</div><div class="sub">{R['p90']:.0f} ms P90 · n = {R['n']} turns<br>{R['under500']:.1f}% under 500 ms, 3 videos</div></div>
   <div class="card"><div class="big">{I['p50']:.0f} ms</div><div class="lbl">Image attached</div><div class="sub">{I['p90']:.0f} ms P90 · n = {I['n']}<br>separate, slower series</div></div>
 </div>
 <h2>Key findings</h2>
 <ul>
-<li><b>Speculation, not a faster model, is the win.</b> The speculative chain is ready at about
-{SPEC_START['audio'] + SPEC_ASR['audio'] + STAGE['audio']['llm']:.0f} ms on an audio-only turn, just after the
-{STAGE['audio']['eou']:.0f} ms end-of-turn commit. All {A['n']} timed turns used the
-speculative path and neither run produced a false endpoint.</li>
-<li><b>Vision is gated per turn.</b> A keyframe is attached on the first turn, on a MobileCLIP
-scene change (cosine below 0.85 to the last image sent), after 30 s of staleness, or on an explicit
-visual question. Turns that need no image stay at {T['p50']:.0f} ms P50; image turns pay
-{I['p50'] - T['p50']:.0f} ms more and form their own series.</li>
-<li><b>One engine on one GPU.</b> LFM3-VL-2B on llama.cpp reached its first audio chunk at
-{ENG['p50']:.1f} ms P50 / {ENG['p95']:.1f} ms P95 at the engine level (n = 10); the first TTS clause
-costs {STAGE['audio']['tts']:.1f} ms because the reply opener is pre-synthesized.</li>
-<li><b>The tail is the endpointer, not the models.</b> Utterances that sound unfinished wait for the
-silence bound; the audio-only P95 is {A['p95']:.0f} ms and the maximum is {A['max']:.0f} ms.</li>
+<li><b>Speculation, not a faster model, is the win.</b> On an audio-only turn the speculative chain
+reaches the first generated clause at about {SPEC_START['audio'] + SPEC_ASR['audio'] + STAGE['audio']['llm']:.0f} ms,
+after the {STAGE['audio']['eou']:.0f} ms end-of-turn commit. The held audio does not wait for it: the first
+byte is a cached opener, so TTFAB is {A['p50']:.0f} ms. All {A['n']} scripted turns used the speculative
+path and neither scripted run produced a false endpoint.</li>
+<li><b>Real speech agrees at the median.</b> Over 53 replay turns of three different speakers, P50 is
+253–266 ms per video and {R['p50']:.0f} ms pooled, with {R['under500']:.1f}% under 500 ms. Continuous
+monologues push P90 to 763–932 ms; the tail is reported, not hidden.</li>
+<li><b>Vision is gated per turn.</b> No-image turns stay at {T['p50']:.0f} ms P50; image turns pay
+{I['p50'] - T['p50']:.0f} ms more and form their own series. A scene-change frame is pre-filled into the
+pinned slot while the user talks, and the VLM gets the freshest frame at turn time.</li>
+<li><b>Recognition and camera were fixed, not just measured.</b> Parakeet v2 with 320 ms segments
+scores {WER_SHORT['wer'] * 100:.1f}% WER at a {WER_SHORT['decode_p50_ms']:.0f} ms decode P50; camera-to-face-state
+latency fell from 528 ms to 65 ms with a video-file source and 27 ms with a fake webcam.</li>
 </ul>
 <div class="callout"><span class="k">Scope of the numbers.</span> TTFAB is measured server-side, from the last
 10 ms window above −35 dBFS in the user's speech to the first agent audio byte. It excludes network
-transit and the playback jitter buffer. Every turn is warm: sessions and the benchmark wait for the
+transit and the playback jitter buffer. Every turn is warm: sessions and both benchmarks wait for the
 same one-time GPU prewarm.</div>
 <h2>At a glance</h2>
 <div class="kpis">
   <div class="kpi"><b>{STAGE['audio']['eou']:.0f} ms</b><span>end-of-turn commit P50<br>n = {A['n']} audio-only turns</span></div>
-  <div class="kpi"><b>{STAGE['audio']['llm']:.0f} ms</b><span>first LLM clause P50<br>n = {A['n']} audio-only turns</span></div>
+  <div class="kpi"><b>{STAGE['audio']['llm']:.0f} ms</b><span>first generated clause P50<br>n = {A['n']} audio-only turns</span></div>
   <div class="kpi"><b>{STAGE['audio']['tts']:.1f} ms</b><span>first TTS clause P50<br>cached reply opener</span></div>
   <div class="kpi"><b>{ENG['p50']:.0f} ms</b><span>engine-level TTFAB P50<br>n = {ENG['count']} direct engine runs</span></div>
   <div class="kpi"><b>{BARG['p50']:.3f} ms</b><span>server barge-in cutoff P50<br>n = {BARG['count']} trials</span></div>
-  <div class="kpi"><b>{static['drop_rate_pct']:.1f}%</b><span>static frame drop<br>{static['frames_received']} frames</span></div>
+  <div class="kpi"><b>{VAD_L['p50']:.3f} ms</b><span>VAD per 32 ms frame P50<br>{vad['frames_tested']} frames</span></div>
 </div>
-<h2>Evidence base</h2>
-{table(["Source", "What it measures", "Count"], [
-  ["Audio-only E2E", "Real session pipeline, no webcam, warm turns", f"{A['n']} turns"],
-  ["With-video E2E", "Same pipeline with a 5 fps webcam fixture", f"{V['n']} turns"],
-  ["Live session", "Real webcam + microphone, laptop speakers", f"{HUD_STATS['n']} turns"],
-  ["Component suite", "Each module measured in isolation", "n stated per result"],
-  ["Pytest suite", "Transport, perception, context, configuration", f"{TEST_COUNT} passed"],
-], num_cols=(2,))}
+<p class="small"><b>Evidence base:</b> {A['n']} scripted audio-only turns, {V['n']} with video,
+{R['n']} real-speech replay turns across three videos, 48 short plus 12 long ASR utterances, the
+component benchmark suite, and {TEST_COUNT} passing tests. Every count is stated with the result.</p>
 """,
             2,
             "__TOTAL__",
@@ -871,102 +929,185 @@ same one-time GPU prewarm.</div>
 <div class="eyebrow">01 · Architecture</div>
 <h1>One loop, one GPU, one epoch</h1>
 <p class="lede">Audio and images share a transport and a session. Turn-critical models run on CUDA;
-a single orchestrator owns speculation, the end-of-turn commit, the held audio and the epoch that
-makes cancellation immediate.</p>
+a single orchestrator owns speculation, the end-of-turn commit, the held audio, the epoch that
+makes cancellation immediate, and the presence state that can start a check-in turn.</p>
 {figure(architecture_svg(), "Figure 1 — System architecture. Solid arrows carry data; dashed arrows carry control (epoch cancellation). MediaPipe face landmarks are the only CPU inference stage.")}
 <h2>One turn with speculation</h2>
 <p>After 64 ms of silence the session snapshots the utterance, transcribes it, builds a
 cache-stable request and starts LLM plus TTS while holding the audio. Any further speech frame
 cancels that work. When Smart Turn commits, the speculative transcript is adopted without a second
-ASR pass and the first audio byte is released immediately. TTFAB is therefore close to
-<span class="note">max(end-of-turn commit, audio ready)</span>, not the sum of every stage.</p>
+ASR pass and the first audio byte is released immediately. The reply opens with a pre-synthesized
+opener, so TTFAB is close to <span class="note">max(end-of-turn commit, opener ready)</span>, not the
+sum of every stage. The model's first generated clause is a separate metric.</p>
 <p>The system prompt is byte-stable, live perception is appended as a
 <span class="note">[Live context | …]</span> suffix, and history is trimmed in blocks at 48 turns /
-16,000 characters, so llama.cpp re-prefills rarely. A cancelled speculative request does not block
-the next turn: llama-server runs two parallel slots, and every outbound packet carries the epoch
-that the client uses to discard stale audio.</p>
+16,000 characters, so llama.cpp re-prefills rarely. A scene-change frame is pre-filled into the
+session's pinned slot while the user talks; the turn then prefills only its new text. Every outbound
+packet carries the epoch that the client uses to discard stale audio, and the reply engine has
+first-token, stall and request timeouts plus a health watchdog so a dead model cannot leave dead air.</p>
 <h2>Model set</h2>
 {table(["Model", "Role", "Runtime"], [
   ["Silero VAD v6", "Voice activity, 32 ms frames", "ONNX Runtime, CUDA"],
   ["Smart Turn v3.2", "Semantic end-of-turn probability", "ONNX Runtime, CUDA"],
-  ["Parakeet TDT 0.6B v3", "Live captions and final transcript", "ONNX Runtime, CUDA"],
+  ["Parakeet TDT 0.6B v2", "Live captions and final transcript", "ONNX Runtime, CUDA"],
   ["ERes2NetV2", "Speaker continuity, barge-in stage 2", "ONNX Runtime, CUDA"],
   ["LFM3-VL-2B", "Reply generation and visual grounding, Q8_0", "llama.cpp, CUDA"],
   ["Kokoro-82M", "24 kHz speech synthesis", "ONNX Runtime, CUDA"],
   ["MediaPipe FaceLandmarker", "Mouth, gaze and lip-motion cues", "MediaPipe, CPU"],
 ])}
-<p class="small">One reply engine, no cloud fallback and no simulation path. The backend starts
-llama-server itself; missing weights fail loudly at load. MediaPipe is the only CPU model because
-its Python package has no Windows GPU delegate, and it runs off the audio path.</p>
+<p class="small">One reply engine, no cloud fallback; missing weights fail loudly at load.</p>
 """,
             3,
             "__TOTAL__",
         )
     )
 
-    # 4 — headline results + HUD ------------------------------------------
+    # 4 — headline results + replay table ---------------------------------
     headline_rows = [
         ["Audio only", str(A["n"]), f"<b>{A['p50']:.1f}</b>", f"<b>{A['p90']:.1f}</b>", f"{A['p95']:.1f}", f"{A['max']:.1f}", f"{A['mean']:.1f}", f"{A['under500']:.1f}%"],
         ["Video, no image", str(T["n"]), f"<b>{T['p50']:.1f}</b>", f"<b>{T['p90']:.1f}</b>", f"{T['p95']:.1f}", f"{T['max']:.1f}", f"{T['mean']:.1f}", f"{T['under500']:.1f}%"],
         ["Video, image attached", str(I["n"]), f"{I['p50']:.1f}", f"{I['p90']:.1f}", f"{I['p95']:.1f}", f"{I['max']:.1f}", f"{I['mean']:.1f}", f"{I['under500']:.1f}%"],
         ["Video, all turns", str(V["n"]), f"{V['p50']:.1f}", f"{V['p90']:.1f}", f"{V['p95']:.1f}", f"{V['max']:.1f}", f"{V['mean']:.1f}", f"{V['under500']:.1f}%"],
     ]
+    replay_rows = [
+        [
+            f"{vid}<br><span class='small'>{desc}</span>",
+            str(run["n"]),
+            f"<b>{run['ttfab_ms']['p50']:.1f}</b>",
+            f"{run['ttfab_ms']['p90']:.1f}",
+            f"{run['ttfab_ms']['p95']:.1f}",
+            f"{run['under_400ms_pct']:.1f}%",
+            f"{run['under_500ms_pct']:.1f}%",
+            f"{run['eou_ms']['p50']:.1f}",
+            f"{run['llm_first_clause_ms']['p50']:.1f}",
+            str(run["false_endpoints"]),
+        ]
+        for vid, desc, run in REPLAY
+    ]
+    replay_rows.append([
+        "<b>All replays (pooled)</b>",
+        f"<b>{R['n']}</b>",
+        f"<b>{R['p50']:.1f}</b>",
+        f"<b>{R['p90']:.1f}</b>",
+        f"{R['p95']:.1f}",
+        f"{R['under400']:.1f}%",
+        f"{R['under500']:.1f}%",
+        "—",
+        "—",
+        f"<b>{sum(run['false_endpoints'] for _, _, run in REPLAY)}</b>",
+    ])
     pages.append(
         page(
             "Measured latency",
             f"""
 <div class="eyebrow">02 · End-to-end latency</div>
 <h1>{A['p50']:.0f} ms to first audio, {A['p90']:.0f} ms at P90</h1>
-<p class="lede">Forty warm turns per run, five rounds of eight utterances, audio paced at 32 ms per
-frame. Every turn was answered, every turn used the speculative path, and both runs report zero
-false endpoints.</p>
+<p class="lede">Scripted: forty warm turns per run, five rounds of eight utterances, audio paced at
+32 ms per frame. Every turn was answered, every turn used the speculative path, and both runs report
+zero false endpoints.</p>
 {table(["Run", "n", "P50", "P90", "P95", "Max", "Mean", "&lt; 500 ms"], headline_rows, num_cols=(1,2,3,4,5,6,7), highlight_rows=(0,1))}
-<p class="small">The image rows are computed from the turn log's <span class="note">image_attached</span>
-field. The with-video aggregate mixes two populations and is not a single distribution; the no-image
-and image rows are the meaningful comparison.</p>
-<h2>Live session with real speech</h2>
-<div class="figure" style="width:142mm;margin-left:auto;margin-right:auto"><img src="data:image/png;base64,{hud_b64}" alt="Live session with real webcam and microphone"/>
-<div class="caption">Figure 2 — Live session with the user's real webcam and microphone, laptop speakers,
-no headphones. After n = {HUD_STATS['n']} turns: TTFAB P50 {HUD_STATS['p50']:.0f} ms, P90 {HUD_STATS['p90']:.0f} ms,
-P95 {HUD_STATS['p95']:.0f} ms; no-image {HUD_STATS['text_p50']:.0f} ms (n = {HUD_STATS['text_n']}), image
-{HUD_STATS['image_p50']:.0f} ms (n = {HUD_STATS['image_n']}); barge-in cutoff {HUD_STATS['barge_p50']:.1f} / {HUD_STATS['barge_p95']:.1f} ms P50/P95
-(n = {HUD_STATS['barge_n']}), {HUD_STATS['suppressed']} false barge-ins suppressed.</div></div>
-<p>These numbers are not the paced benchmark series. Real answers are longer and contain many short
-pauses, and the end-of-turn ASR decode covered the whole utterance: speculative ASR took 600–1400 ms
-on long answers and 130–160 ms on short ones, and the last turns of that session were 430–570 ms.
-The live values are therefore not pooled with the benchmark results.</p>
-<p><b>Fixes since, not yet re-measured live:</b> single-flight ASR with stale-skip; committed-prefix
-segmentation at a 160 ms pause (<span class="note">asr.segment_pause_ms</span>), so the end-of-turn decode
-covers only the new segment; an echo-adaptive barge-in floor of 2.5× the tracked speaker echo; and
-mouth state from lip opening (MAR) instead of the <span class="note">jawOpen</span> blendshape. Each turn
-logs a <span class="note">[TURN]</span> breakdown for profiling.</p>
+<h2>Real recorded speech, through the same pipeline</h2>
+<p class="lede" style="font-size:9.4pt">240 s per video, polite turn-taking, 53 turns. This is the primary
+live-like evidence: the source pauses while the agent speaks and resumes 300 ms after it stops.</p>
+{table(["Video", "n", "P50", "P90", "P95", "&lt; 400 ms", "&lt; 500 ms", "EOU P50", "LLM clause P50", "False EOF"], replay_rows, num_cols=(1,2,3,4,5,6,7,8,9), highlight_rows=(0,1,2))}
+<p class="small">The no-image and image-attached rows in the scripted table are computed from the turn log's
+<span class="note">image_attached</span> field. All videos are single-speaker clips; no model is stubbed and
+the binary framing is the browser's. Two of the three false-endpoint flags in the continuous videos are
+deliberate forced commits after 32 s of uninterrupted speech (`max_turn_speech`), and the 2–3 s turns after
+such a reply are fragments spanning the agent's answer in polite replay; one genuine early commit
+(100 ms pause, unfinished sentence) remains in ~53 turns. The replay distributions keep every timed turn,
+including the flagged ones; the count is shown rather than hidden.</p>
+<p>The replay table is read as two facts at once. The median is stable — 253–266 ms on every video,
+within 13 ms of the scripted audio-only median — because the opener is ready when the turn commits.
+The tail is not stable: a speaker who never produces a sentence-final pause gives the endpointer
+nothing to commit on, so P90/P95 grow to 763–932 ms / 1.46–1.85 s. A single pooled P95 of
+{R['p95']:.0f} ms describes those monologues, not a typical answer; the per-video rows are the
+meaningful view.</p>
 """,
             4,
             "__TOTAL__",
         )
     )
 
-    # 5 — latency budget ---------------------------------------------------
+    # 5 — real-speech replay -----------------------------------------------
+    replay_stage_rows = [
+        [
+            vid,
+            f"{run['ttfab_ms']['p50']:.1f}",
+            f"{run['eou_ms']['p50']:.1f}",
+            f"{run['llm_first_clause_ms']['p50']:.1f}",
+            f"{run['speculative_pct']:.1f}%",
+            f"{run['image_attached_pct']:.1f}%",
+        ]
+        for vid, _desc, run in REPLAY
+    ]
+    replay_stage_rows.append(
+        [
+            "<b>All replays</b>",
+            f"<b>{R['p50']:.1f}</b>",
+            f"<b>{median(REPLAY_TURNS, 'eou_ms'):.1f}</b>",
+            f"<b>{median(REPLAY_TURNS, 'llm_first_clause_ms'):.1f}</b>",
+            f"<b>{sum(1 for t in REPLAY_TURNS if t.get('speculative')) / R['n'] * 100:.1f}%</b>",
+            f"<b>{sum(1 for t in REPLAY_TURNS if t.get('image_attached')) / R['n'] * 100:.1f}%</b>",
+        ]
+    )
+    pages.append(
+        page(
+            "Real-speech replay",
+            f"""
+<div class="eyebrow">02 · End-to-end latency</div>
+<h1>A stable median, an honest tail</h1>
+<p class="lede">Three talking-head videos, 240 s each, driven through the real session with polite
+turn-taking. The P50 is nearly identical across a conversation lesson and two continuous monologues:
+253.2, 260.7 and 266.1 ms. {R['under400']:.1f}% of the {R['n']} turns are under 400 ms and
+{R['under500']:.1f}% are under 500 ms.</p>
+{figure(charts['replay'], "Figure 2 — Empirical CDF of TTFAB per replay video on a log scale, with the 400 ms and 500 ms lines. Each curve is the full turn distribution of one 240 s video; the median sits at 253–266 ms while continuous speech stretches the tail.")}
+<p>The median is stable because the reply is ready before the turn ends and the first byte is the
+pre-synthesized opener. The tail is where real speech differs from the scripted corpus: a person
+talking without sentence-final pauses leaves the endpointer waiting. The two continuous videos reach
+P90 {REPLAY[1][2]['ttfab_ms']['p90']:.0f} ms and {REPLAY[2][2]['ttfab_ms']['p90']:.0f} ms, and P95
+{REPLAY[1][2]['ttfab_ms']['p95']:.0f} ms and {REPLAY[2][2]['ttfab_ms']['p95']:.0f} ms.</p>
+{table(["Video", "TTFAB P50", "EOU P50", "LLM clause P50", "Speculative", "Image"], replay_stage_rows, num_cols=(1,2,3,4,5))}
+<div class="callout"><span class="k">The three false endpoints, explained.</span> In the continuous
+videos, 2 of the 3 flags are deliberate forced commits after 32 s of uninterrupted speech: no pause
+decides the turn, so the agent must eventually answer a monologue. The 2–3 s "turns" after such a
+reply are fragments whose end-of-turn decision spans the agent's own answer in polite replay. One
+genuine early commit — a 100 ms pause inside an unfinished sentence — remains in ~53 turns.</div>
+<p class="small">TTFAB counts the first audio byte, which is the cached opener; the model's first generated
+clause is shown separately. On the replays it is
+{min(run['llm_first_clause_ms']['p50'] for _, _, run in REPLAY):.0f}–{max(run['llm_first_clause_ms']['p50'] for _, _, run in REPLAY):.0f} ms P50,
+and `opener_ms` is logged per turn so neither number is confused with the other.</p>
+""",
+            5,
+            "__TOTAL__",
+        )
+    )
+
+    # 6 — latency budget ---------------------------------------------------
     pages.append(
         page(
             "Latency budget",
             f"""
 <div class="eyebrow">02 · End-to-end latency</div>
 <h1>Where the time goes</h1>
-<p class="lede">The reply is prepared while the user is still being evaluated. On an audio-only
-turn the speculative chain finishes at about {SPEC_START['audio'] + SPEC_ASR['audio'] + STAGE['audio']['llm']:.0f} ms,
-just after the {STAGE['audio']['eou']:.0f} ms end-of-turn commit; the first audio byte then follows the release path.</p>
-{figure(charts['waterfall'], "Figure 3 — Audio-only P50 decomposition. The speculative row is a separate, overlapping path: it starts at about 64 ms of silence and runs in the background. TTFAB is the release row, not the sum of every segment.")}
+<p class="lede">The reply is prepared while the user is still being evaluated. On an audio-only turn
+the speculative chain reaches the model's first generated clause at about
+{SPEC_START['audio'] + SPEC_ASR['audio'] + STAGE['audio']['llm']:.0f} ms, after the
+{STAGE['audio']['eou']:.0f} ms end-of-turn commit. The first audio byte does not wait for it: the cached
+opener is ready at the commit, and TTFAB is {A['p50']:.0f} ms.</p>
+{figure(charts['waterfall'], "Figure 3 — Audio-only P50 decomposition. The speculative chain and the release path overlap; they are not additive. TTFAB counts the cached opener byte, while the model's first generated clause finishes later in the same reply.")}
 <div class="callout"><span class="k">The composition.</span> {SPEC_START['audio']:.1f} ms silence wait
-+ {SPEC_ASR['audio']:.1f} ms speculative ASR + {STAGE['audio']['llm']:.1f} ms to the first LLM clause
-+ {STAGE['audio']['tts']:.1f} ms for the cached opener ≈ {SPEC_START['audio'] + SPEC_ASR['audio'] + STAGE['audio']['llm'] + STAGE['audio']['tts']:.0f} ms of preparation,
-against a {STAGE['audio']['eou']:.0f} ms commit. Audio is ready before the commit, so the commit is the release trigger.</div>
-<h2>Why the commit, not the model, sets the audio-only latency</h2>
-<p>A faster LLM would not move the audio-only P50 below the end-of-turn floor. That is why the
-engineering effort went into the endpointer, the prompt-prefix cache and the release path rather
-than into a smaller reply model. The residual between the commit median and TTFAB
-({A['p50'] - STAGE['audio']['eou']:.0f} ms) covers the capture frame boundary, release of the held queue
-and the first outbound packet.</p>
++ {SPEC_ASR['audio']:.1f} ms speculative ASR + {STAGE['audio']['llm']:.1f} ms to the first generated clause
+≈ {SPEC_START['audio'] + SPEC_ASR['audio'] + STAGE['audio']['llm']:.0f} ms of model preparation,
+against a {STAGE['audio']['eou']:.0f} ms commit. The opener audio itself costs
+{STAGE['audio']['tts']:.1f} ms and is pre-synthesized, so the commit is the release trigger.</div>
+<h2>Why the commit, not the model's first clause, sets the first byte</h2>
+<p>Without the opener, TTFAB would follow the speculative chain to about
+{SPEC_START['audio'] + SPEC_ASR['audio'] + STAGE['audio']['llm']:.0f} ms. The
+{STAGE['audio']['eou']:.0f} ms commit, the ~{A['p50'] - STAGE['audio']['eou']:.0f} ms release path, and the
+cached opener decouple the two: the user hears an acknowledgement when the turn commits, and the
+model's first generated clause follows while that opener is still playing. A faster LLM would not move
+the first byte; it would only shorten the gap before the first generated clause.</p>
 <p>Image turns break the pattern. Their speculative chain —
 64 ms of silence, {SPEC_ASR['image']:.0f} ms of ASR and
 {STAGE['image']['llm']:.0f} ms to the first clause — needs about
@@ -975,17 +1116,17 @@ and the first outbound packet.</p>
 image-token prefill is directly visible in the first-clause median.</p>
 <h2>What would move the number</h2>
 <ul>
-<li><b>A faster LLM would barely move text turns.</b> The reply is already ready before the commit,
-so only a faster endpointer — or a smaller silence floor — moves the audio-only P50, at the cost of
+<li><b>A faster LLM would barely move the first byte.</b> The opener already covers model startup;
+only a faster endpointer — or a smaller silence floor — moves the audio-only TTFAB, at the cost of
 more aggressive turn cutting.</li>
 <li><b>Turning the image gate off would hurt the common turn.</b> Every turn would carry an encode
 and image tokens, moving the common turn toward the image series median of {I['p50']:.0f} ms.</li>
-<li><b>Image resolution is a direct trade.</b> At 320 px the same keyframe needed 100 ms to first
-token versus 71 ms at 224 px in an isolated engine test; the smaller edge protects the image path
-at the cost of fine visual detail.</li>
+<li><b>Image pre-fill is what protects the image path.</b> Priming the pinned slot while the user talks
+cuts an image turn's prefill to its new text (39–49 tokens) and moves the first clause from 172 ms to
+129–139 ms in isolation.</li>
 </ul>
 """,
-            5,
+            6,
             "__TOTAL__",
         )
     )
@@ -1004,13 +1145,14 @@ the two runs have different shapes, not just different medians.</p>
 <h2>Tails</h2>
 <p><b>Audio only.</b> The P90/P95 ({A['p90']:.0f} ms / {A['p95']:.0f} ms) come from utterances whose
 last words sound unfinished. Smart Turn correctly holds the turn rather than cutting the user
-mid-thought, so the commit waits for the silence bound; EOU on those turns reached 450–860 ms.
-This is a deliberate latency-for-correctness trade, not a model stall.</p>
+mid-thought, so the commit waits for the silence bound; the audio-only EOU maximum is
+{audio['eou_ms']['max']:.1f} ms. This is a deliberate latency-for-correctness trade, not a model stall.</p>
 <p><b>With video.</b> The tail is dominated by image turns, whose P90 is {I['p90']:.0f} ms versus
 {T['p90']:.0f} ms for no-image turns. The benchmark video also shows a talking face that is not the
-speaker, so the mouth-open backstop can lengthen the commit (EOU maximum 846.8 ms). A real webcam
-closes its mouth when the user stops speaking, so the video result is a conservative estimate of
-visual-turn latency.</p>
+speaker, so the mouth-open backstop can lengthen the commit (EOU maximum
+{video['eou_ms']['max']:.1f} ms). A real webcam closes its mouth when the user stops speaking, so
+the video result is a conservative estimate of visual-turn latency. The replay tails on the previous
+page show the complementary case: a real person who does not pause.</p>
 <h2>Where the mass sits</h2>
 {table(["Series", "Turns ≥ 500 ms", "Share"], [
   ["Audio only", f"{over(audio_turns)} / {A['n']}", f"{over(audio_turns) / A['n'] * 100:.1f}%"],
@@ -1023,7 +1165,7 @@ visual-turn latency.</p>
 <div class="metric"><div class="v">{V['p50']:.0f} / {V['p90']:.0f} ms</div><div class="t">video, all turns P50 / P90</div></div>
 </div>
 """,
-            6,
+            7,
             "__TOTAL__",
         )
     )
@@ -1041,7 +1183,8 @@ visual-turn latency.</p>
 <h1>Image turns are a separate series</h1>
 <p class="lede">The camera does not slow down a turn that does not need a new image. Attaching one
 costs an encode and extra image tokens, which moves the first clause from {STAGE['text']['llm']:.0f}
-to {STAGE['image']['llm']:.0f} ms and doubles the median.</p>
+to {STAGE['image']['llm']:.0f} ms and the median from {T['p50']:.0f} to {I['p50']:.0f} ms — a
+{I['p50'] - T['p50']:.0f} ms increase, with 50% of image turns still under 500 ms.</p>
 {table(["Series", "n", "P50", "P90", "P95", "&lt; 500 ms", "LLM first clause P50"], image_rows, num_cols=(1,2,3,4,5,6), highlight_rows=(0,))}
 {figure(charts['ecdf_image'], "Figure 5 — TTFAB for with-video turns split by whether an image was attached. The 500 ms line separates the common text-only turns from most image turns.")}
 <h2>What triggers an image</h2>
@@ -1050,25 +1193,24 @@ the last image sent falls below 0.85, when that image is older than 30 s, or whe
 explicit visual question. A talking head stays at roughly 0.87–0.97 cosine; a different scene
 measured 0.23. The result is that {T['n']} of {V['n']} with-video turns send no image at all, and
 the common turn keeps the text-only distribution.</p>
+<p>Two details protect the image path. The request carries the <b>freshest</b> frame at turn time,
+not the newest kept keyframe, so a stale image cannot answer a question about what is happening now.
+And when a scene change is accepted while the user is still talking, <span class="note">prime_visual</span>
+pre-fills that frame into the session's pinned llama-server slot; the turn then prefills only its new
+text (39–49 tokens), and its first clause is 129–139 ms instead of 172 ms unprimed.</p>
 <div class="callout"><span class="k">Design consequence.</span> The image gate is a latency decision
 as much as a vision decision. Turning the camera on is not expensive; attaching an image is. The HUD
 reports <span class="note">ttfab_text_ms</span> and <span class="note">ttfab_image_ms</span>
 separately so the image cost never hides inside the text-only median.</div>
 <h2>Resolution trade-off</h2>
-<p>The keyframe is downscaled to 224 px on its longest edge before JPEG encoding. In an isolated
-engine test the 224 px frame reached its first token in 71 ms, versus 100 ms at 320 px, so the smaller
-edge protects the image path at the cost of fine detail. That is a deliberate trade: the gate keeps
-most turns image-free, and the turns that do attach an image get one compact frame rather than a
-full-resolution stream.</p>
-<p>Per-turn gating also keeps the camera from turning into a bandwidth problem. The browser sends
-frames continuously, but the server keeps a three-keyframe ring and only ever forwards one still
-frame per gated turn; static turns after the first send zero image bytes.</p>
-<div class="callout"><span class="k">What this does not measure.</span> The report measures the
-latency cost of attaching an image, not whether the answer is visually correct. The harness logs the
-attached frame and the reply, and explicit visual questions are answered from that frame, but there
-is no visual-QA accuracy score in this benchmark.</div>
+<p>The keyframe is downscaled to 224 px on its longest edge before JPEG encoding: 71 ms to first token
+versus 100 ms at 320 px in an isolated engine test. The server keeps a three-keyframe ring and forwards
+at most one still frame per gated turn, so a static turn after the first sends zero image bytes.</p>
+<p class="small">Visual correctness is not scored. The harness logs the attached frame and the reply,
+and explicit visual questions are answered from that frame, but this report measures latency and gating
+only.</p>
 """,
-            7,
+            8,
             "__TOTAL__",
         )
     )
@@ -1090,8 +1232,8 @@ is no visual-QA accuracy score in this benchmark.</div>
 <div class="eyebrow">02 · End-to-end latency</div>
 <h1>Stage medians</h1>
 <p class="lede">Stages overlap because speculation runs during the silence wait, so these medians
-are a decomposition of the path, not a sum. The commit is the floor on text turns; the first LLM
-clause is the floor on image turns.</p>
+are a decomposition of the path, not a sum. The commit binds text turns; the first generated clause
+binds image turns, whose speculative chain needs about 419 ms against a 378 ms commit.</p>
 {figure(charts['stage'], "Figure 6 — Median stage times from the turn logs. Left: stages that dominate the release path. Right: the cached TTS opener and the post-commit ASR cost, both near zero.")}
 {table(["Stage (ms)", f"Audio only (n = {A['n']})", f"Video, no image (n = {T['n']})", f"Video, image (n = {I['n']})"], stage_rows, num_cols=(1,2,3), highlight_rows=(6,))}
 <p class="small">ASR after commit is near zero because the speculative transcript is adopted; TTS
@@ -1103,20 +1245,27 @@ commit waits on Smart Turn and the silence budgets, while ASR, the LLM and TTS r
 background. TTFAB is the point where the held audio is released, so it is not
 <span class="note">EOU + ASR + LLM + TTS</span>. On an audio-only turn the gap between the commit
 median and TTFAB ({A['p50'] - STAGE['audio']['eou']:.0f} ms) is the release path, not model work.</p>
-<p>The right panel shows why the cached stages are easy to miss: a first clause synthesized from a
-pre-synthesized opener costs {STAGE['audio']['tts']:.1f} ms, and the post-commit ASR cost is
-{STAGE['audio']['asr']:.1f} ms because the speculative transcript is adopted. Those two values are
-the payoff of the architecture; they are not measurement noise.</p>
+<p>The right panel shows why the cached stages are easy to miss: playing the pre-synthesized opener
+costs {STAGE['audio']['tts']:.1f} ms, and the post-commit ASR cost is {STAGE['audio']['asr']:.1f} ms
+because the speculative transcript is adopted. Those two values are the payoff of the architecture;
+they are not measurement noise. The first generated clause ({STAGE['audio']['llm']:.0f} ms) is the
+largest stage, and it is exactly the one the opener covers at the start of the reply.</p>
 """,
-            8,
+            9,
             "__TOTAL__",
         )
     )
 
-    # 9 — components: perception + engine ---------------------------------
+    # 9 — speech recognition + perception ----------------------------------
+    wer_rows = [
+        ["<b>Parakeet TDT 0.6B v2, 320 ms segments (adopted)</b>", f"<b>{WER_SHORT['wer'] * 100:.1f}%</b>", f"{WER_SHORT_REPEAT['wer'] * 100:.1f}%", f"{WER_SHORT['decode_p50_ms']:.0f} ms", f"{WER_SHORT['decode_p90_ms']:.0f} ms"],
+        ["Parakeet TDT 0.6B v3, 160 ms segments (previous)", f"{WER_V3['wer'] * 100:.1f}%", "—", f"{WER_V3['decode_p50_ms']:.0f} ms", f"{WER_V3['decode_p90_ms']:.0f} ms"],
+        ["Canary-1B v2, 320 ms segments", f"{WER_CANARY['wer'] * 100:.1f}%", "—", f"{WER_CANARY['decode_p50_ms']:.0f} ms", f"{WER_CANARY['decode_p90_ms']:.0f} ms"],
+        ["Parakeet v2, long utterances 27–42 s, bounded decodes", f"{WER_LONG['wer'] * 100:.1f}%", "—", f"{WER_LONG['decode_p50_ms']:.0f} ms", f"{WER_LONG['decode_p90_ms']:.0f} ms"],
+    ]
     perception_rows = [
         ["Silero VAD v6, per 32 ms frame", f"<b>{VAD_L['p50']:.3f}</b>", f"{VAD_L['p95']:.3f}", str(vad["frames_tested"]), f"{vad['speech_detection_rate_pct']:.2f}% speech detection"],
-        ["Parakeet TDT 0.6B v3 finalize", f"<b>{ASR_L['p50']:.3f}</b>", f"{ASR_L['p95']:.3f}", f"{asr['runs']} runs", f"{asr['clip_seconds']:.2f} s clip"],
+        ["Parakeet finalize, 2.12 s clip", f"<b>{ASR_L['p50']:.3f}</b>", f"{ASR_L['p95']:.3f}", f"{asr['runs']} runs", "component suite"],
         ["Smart Turn v3.2 evaluation", f"<b>{TURN_L['p50']:.3f}</b>", f"{TURN_L['p95']:.3f}", str(TURN_L["count"]), "CUDA, Whisper mel front end"],
         ["Smart Turn probabilities", "<b>0.876</b> complete", "0.320 incomplete", str(turn["utterances"]), "300 ms pause"],
         ["Commit behavior", "<b>100.0%</b> open-mouth hold", "85.71% mouth-closed", str(turn["utterances"]), "71.43% incomplete hold"],
@@ -1125,42 +1274,72 @@ the payoff of the architecture; they are not measurement noise.</p>
     ]
     pages.append(
         page(
-            "Components",
+            "Speech recognition",
             f"""
 <div class="eyebrow">03 · Component benchmarks</div>
-<h1>Perception, turn decision, reply engine</h1>
-<p class="lede">Each module is measured in isolation. The perception stages are fast enough that
-the end-of-turn wait, not inference, is the floor of a text turn.</p>
+<h1>Recognition, perception, turn decision</h1>
+<p class="lede">Parakeet TDT 0.6B v2 with 320 ms segments was adopted because it is both more accurate
+than the previous model and fast enough to stay off the critical path.</p>
+<h2>Word error rate and decode time</h2>
+{table(["Model / config", "WER", "WER repeat", "Decode P50", "Decode P90"], wer_rows, num_cols=(1,2,3,4))}
+<p class="small">48 utterances of 3–15 s from four talking-head clips. One clip has manual subtitles;
+the other three use auto-generated captions, so those WER values compare two ASR systems, not a human
+transcript. The long set is 12 concatenated items of 27–42 s decoded in bounded pieces. Decode times are
+per decode; a turn may commit several decodes (0.6 per turn on the short set, 4.2 per turn on the long set).</p>
+<h2>Perception and turn decision</h2>
 {table(["Metric", "P50", "P95", "n", "Notes"], perception_rows, num_cols=(1,2,3))}
+<div class="callout"><span class="k">Bounded long-turn ASR.</span> A 320 ms pause freezes the transcript
+before it (<span class="note">asr.segment_pause_ms</span>), so the end-of-turn decode covers only the speech
+after the last pause. A continuous talker with no such pause has its uncommitted tail decoded in bounded
+pieces of at most 10 s (<span class="note">asr.max_segment_s</span>) at the longest energy pause, or a hard
+split, and the turn itself commits by force after 32 s of buffered speech so a monologue is still answered.</div>
+<p class="small">Every perception stage stays in single-digit milliseconds at P95, far below the
+{STAGE['audio']['eou']:.0f} ms end-of-turn floor. The VAD's worst single frame was {VAD_L['max']:.1f} ms.</p>
+""",
+            10,
+            "__TOTAL__",
+        )
+    )
+
+    # 10 — engine and camera ----------------------------------------------
+    pages.append(
+        page(
+            "Engine and camera",
+            f"""
+<div class="eyebrow">03 · Component benchmarks</div>
+<h1>The reply engine and the camera path</h1>
+<p class="lede">The engine benchmark isolates the reply stack; the camera benchmark isolates the
+browser-to-face-state path. Both were measured with real models and a real Chromium client.</p>
 <h2>Engine-level reply latency</h2>
 {figure(charts['engine'], f"Figure 7 — LFM3-VL-2B + Kokoro driven directly by the benchmark, TTS cache cleared before each timed turn (n = {ENG['count']}).")}
 <p>The engine reached its first audio chunk at {ENG['p50']:.1f} ms P50 / {ENG['p95']:.1f} ms P95 and
 completed a full turn at {ENG_TURN['p50']:.1f} ms P50 / {ENG_TURN['p95']:.1f} ms P95. The
 end-to-end numbers are larger because they add the capture frame, VAD, the end-of-turn wait and the
 release path; this measurement isolates the reply stack.</p>
-<h2>Worst observed</h2>
-{table(["Stage", "P95", "Max", "n"], [
-  ["Silero VAD, per frame", f"{VAD_L['p95']:.3f} ms", f"{VAD_L['max']:.3f} ms", str(VAD_L['count'])],
-  ["Parakeet finalize", f"{ASR_L['p95']:.3f} ms", f"{ASR_L['max']:.3f} ms", str(ASR_L['count'])],
-  ["Smart Turn evaluation", f"{TURN_L['p95']:.3f} ms", f"{TURN_L['max']:.3f} ms", str(TURN_L['count'])],
-  ["FaceLandmarker", f"{FACE_L['p95']:.3f} ms", f"{FACE_L['max']:.3f} ms", str(FACE_L['count'])],
-  ["Server barge-in cutoff", f"{BARG['p95']:.3f} ms", f"{BARG['max']:.3f} ms", str(BARG['count'])],
-], num_cols=(1,2,3))}
-<p class="small">Every perception stage stays in single-digit milliseconds at P95, and the VAD's
-worst single frame was {VAD_L['max']:.1f} ms. None of these stages is close to the
-{STAGE['audio']['eou']:.0f} ms end-of-turn floor, which is why the design focuses on the commit
-rather than on micro-optimizing perception.</p>
-<div class="callout"><span class="k">Warm-path discipline.</span> Every component number is
-steady-state. Startup pays llama-server launch, system-prompt prefill, every Parakeet length bucket,
-Kokoro shapes up to 64 phonemes and all 14 reply openers; a session waits for that work before it
-accepts audio. Cold-start latency is deliberately not reported as a turn result.</div>
+<h2>Camera-to-face-state latency</h2>
+{table(["Camera source", "P50"], [
+  ["Real Chromium client, before the fix (canvas toBlob)", "<b>528 ms</b>"],
+  ["Real Chromium client, video-file source, after the fix", f"<b>{65:.0f} ms</b>"],
+  ["Real Chromium client, fake webcam, after the fix", f"<b>{27:.0f} ms</b>"],
+], num_cols=(1,))}
+<p>The root cause was not the model: the browser's canvas <span class="note">toBlob</span> JPEG
+encoding ran on a background thread pool that starved for about 400 ms under model load. The frame is
+now encoded synchronously in 10–14 ms, the pose is sent before the keyframe filter, and every video
+packet carries a client capture timestamp (13-byte header, <span class="note">&lt;BId</span>). The
+session records <span class="note">vision_transport_ms</span> and <span class="note">vision_lag_ms</span>
+from it, so the HUD reports the full camera-to-overlay latency rather than only the server-side
+processing time. The VLM receives the freshest frame at turn time.</p>
+<div class="callout"><span class="k">Why this mattered.</span> A 528 ms camera path made the avatar's
+gaze and mouth feedback lag the person on screen by half a second, and it delayed the frame a visual
+question would attach. The fix moved the cost into a 10–14 ms synchronous encode on the capture side
+and left the GPU path unchanged.</div>
 """,
-            9,
+            11,
             "__TOTAL__",
         )
     )
 
-    # 10 — vision filtering and barge-in ----------------------------------
+    # 11 — filtering and barge-in -----------------------------------------
     filter_rows = [
         ["Static webcam", str(static["frames_received"]), f"<b>{static['drop_rate_pct']:.2f}%</b>", f"<b>{static['token_savings_pct']:.2f}%</b>", "n/a", "—"],
         ["Dynamic scenes, 4 scenes", str(dynamic["frames_received"]), f"<b>{dynamic['drop_rate_pct']:.1f}%</b>", f"<b>{dynamic['token_savings_pct']:.1f}%</b>", f"<b>{dynamic['scene_change_recall_pct']:.0f}%</b>", f"{DYN_L['p50']:.3f} / {DYN_L['p95']:.3f} ms"],
@@ -1172,7 +1351,7 @@ accepts audio. Cold-start latency is deliberately not reported as a turn result.
     ]
     pages.append(
         page(
-            "Vision and barge-in",
+            "Filtering and barge-in",
             f"""
 <div class="eyebrow">03 · Component benchmarks</div>
 <h1>Frame filtering and barge-in</h1>
@@ -1182,9 +1361,8 @@ operation rather than a model restart.</p>
 {figure(charts['filter'], "Figure 8 — Frame drop and estimated token savings for a static webcam and for four dynamic scenes. Dark bars are frames dropped; light bars are estimated visual tokens saved. Scene-change recall was 100% in the dynamic test.")}
 {table(["Stage", "Frames", "Dropped", "Tokens saved", "Scene recall", "P50 / P95 latency"], filter_rows, num_cols=(1,2,3,4,5))}
 <p class="small">Token savings use the configured accounting of 1,024 raw tokens per frame versus
-256 per kept keyframe. The MobileCLIP gate adds a second, semantic layer: a static talking head
-sends no image at all after the first turn, which is why the common turn keeps the text-only
-latency distribution.</p>
+256 per kept keyframe. The MobileCLIP gate adds a second, semantic layer: a static talking head sends
+no image at all after the first turn, which is why the common turn keeps the text-only distribution.</p>
 <h2>Barge-in</h2>
 {table(["Metric", "P50 (ms)", "P95 (ms)", "Max (ms)", "n"], barge_rows, num_cols=(1,2,3,4))}
 <div class="callout"><span class="k">Full budget.</span> 4 onset frames × 32 ms = 128 ms of
@@ -1195,38 +1373,87 @@ values, not a separately measured acoustic number.</div>
 <h2>What happens on an interruption</h2>
 <ul>
 <li><b>Stage 1 confirms.</b> Four consecutive 32 ms frames pass the VAD and RMS floors, with a mouth
-requirement when a face is visible. Closed-mouth triggers were rejected 100% of the time in the
-benchmark; mouth state now uses lip opening (MAR) instead of <span class="note">jawOpen</span>, which
-read 0.28 on a closed mouth in the live session.</li>
+requirement when a face is visible. Interruptions must be 2.5× the tracked speaker echo, so speaker
+bleed without headphones does not cancel the reply.</li>
 <li><b>The epoch advances.</b> The controller bumps the monotonic epoch, purges queued events for the
 old epoch, aborts the llama-server request, stops TTS and truncates the assistant text to exactly the
-audio the client reported as played. The truncation matched the played duration in 100% of the test
-trials.</li>
+audio the client reported as played; truncation matched the played duration in 100% of the trials.</li>
 <li><b>Stage 2 verifies the speaker.</b> A speaker check runs about 350 ms later and only updates the
-speaker badge and context. It never delays the cutoff, so a slow verification cannot make the agent
-talk over the user.</li>
-<li><b>Speaker echo gated.</b> Interruptions must be 2.5× the tracked echo; live cutoff 93.7 / 198.6 ms
-(n = 5), 2 false barge-ins suppressed, not yet re-measured.</li>
+speaker badge and context. It never delays the cutoff.</li>
 </ul>
 """,
-            10,
+            12,
             "__TOTAL__",
         )
     )
 
-    # 11 — design decisions ------------------------------------------------
+    # 12 — presence and robustness ----------------------------------------
+    pages.append(
+        page(
+            "Presence and recovery",
+            f"""
+<div class="eyebrow">03 · Component benchmarks</div>
+<h1>Presence and a model that can fail</h1>
+<p class="lede">Two behaviours are new in this version and neither is a model: a debounced presence
+layer that can start a turn, and recovery paths that keep a dead engine from leaving dead air.</p>
+<h2>Presence events and proactive check-ins</h2>
+{table(["Event / setting", "Default", "Behaviour"], [
+  ["<span class='note'>left_view</span>", "≥ 1.5 s out of frame", "Presence badge goes absent; the turn's live context says so"],
+  ["<span class='note'>returned</span>", "back in view", "One welcome-back turn after a 1.5 s grace period, cancelled by speech"],
+  ["<span class='note'>looked_away</span> / <span class='note'>looked_back</span>", "≥ 1.0 s off-camera", "Gaze state in the live-context sentence and per-answer away ratio"],
+  ["Proactive check-in", "8 s absent, agent idle", "One natural question whether the candidate is still there, once per absence"],
+  ["<span class='note'>presence.proactive</span>", "true", "Master switch; false disables both proactive turns"],
+], num_cols=())}
+<p>The LLM never sees raw sensor values: it gets one sentence per turn ("The candidate left the camera
+view 6 s ago.") or an <span class="note">[Event: ...]</span> message for a proactive turn. Proactive turns
+have no user speech end and are counted as <span class="note">proactive_turns</span> instead of being
+mixed into TTFAB; the replay summaries count one or two per video, which is how the check-ins are
+verified end to end.</p>
+<h2>Recovery and profiling</h2>
+{table(["Guard", "Value", "What it prevents"], [
+  ["<span class='note'>llm.first_token_timeout_s</span>", "4 s", "A dead model leaving the turn hanging"],
+  ["<span class='note'>llm.stall_timeout_s</span>", "6 s", "A stream that stops mid-reply"],
+  ["<span class='note'>llm.request_timeout_s</span>", "30 s", "A request that never completes"],
+  ["<span class='note'>llm.watchdog_interval_s</span>", "5 s", "A dead auto-started llama-server staying dead"],
+  ["<span class='note'>llm.recovery_line</span>", "spoken line", "Silence after a timeout; the user is told to repeat"],
+  ["<span class='note'>llm.stop_sequences</span> / <span class='note'>repeat_penalty</span>", "6 stops / 1.12", "List loops and repeated phrases before TTS"],
+], num_cols=(1,))}
+<p class="small">On a timeout the engine speaks the recovery line, records the failure and lets the
+watchdog restart the child process. Every completed turn logs one <span class="note">[TURN]</span> line
+with TTFAB, EOU, ASR, first generated clause, opener time, TTS, launch-to-audio and image state; proactive
+turns log their own line. That line is the profiling view used to diagnose the earlier live session.</p>
+<h2>What was removed</h2>
+<p>The system keeps one path. The cloud LLM client, the simulation engine, Piper TTS, engine profiles,
+the TEN and energy VAD implementations and every CPU inference fallback were deleted, and a missing
+CUDA runtime or model weight fails at load instead of silently degrading. There is no second engine
+with a different warmup profile, no fallback that quietly moves a stage to the CPU, and no
+configuration in which the measured pipeline is not the one that serves the request.</p>
+<ul>
+<li><b>Fewer states to measure.</b> Every reported number comes from the same engine, transport and
+telemetry path that the browser uses.</li>
+<li><b>No hidden cold path.</b> The only slow path is startup prewarm, and sessions refuse audio
+until it finishes.</li>
+</ul>
+""",
+            13,
+            "__TOTAL__",
+        )
+    )
+
+    # 13 — design decisions ------------------------------------------------
     decisions = [
-        ["GPU-only inference", "Silero VAD, Smart Turn, Parakeet and Kokoro on CUDA; ONNX sessions pinned to <span class='note'>CUDAExecutionProvider</span> with no CPU fallback; small non-spinning host pools", "Parakeet finalize 64.2 ms P50; VAD 1.3 ms per frame; the laptop CPU leaves the turn-critical path"],
+        ["GPU-only inference", "Silero VAD, Smart Turn, Parakeet and Kokoro on CUDA; ONNX sessions pinned to <span class='note'>CUDAExecutionProvider</span> with no CPU fallback; small non-spinning host pools", "VAD 1.3 ms per frame; ASR decode 99 ms P50; the laptop CPU leaves the turn-critical path"],
         ["Exact Smart Turn front end", "Port of the Whisper log-mel extractor used in training; the output is a probability, not passed through a second sigmoid", "Complete 0.876 vs incomplete 0.320; 9.8 ms per evaluation"],
-        ["Fast commit rule", "Commit at Smart Turn ≥ 0.80 after ≥ 224 ms of silence, with mouth-open and mouth-closed silence budgets as backstops", "246 ms EOU P50; 0 false endpoints over 80 timed turns"],
-        ["Speculative generation", "At 64 ms of silence: transcribe, build the request, start LLM and TTS, hold the audio, cancel on speech, release on commit", "100% of timed turns speculative; audio is ready before the commit on text turns"],
-        ["Prefix-cache discipline", "<span class='note'>--swa-full</span>, byte-stable system prompt, live context as a suffix, block trimming at 48 turns / 16k chars", "Only the new suffix is processed per turn; a rare history re-prefill costs about 130–240 ms"],
-        ["Pre-synthesized openers", "GBNF grammar restricts the first clause to one of 14 acknowledgments; their audio is synthesized at startup", "First-clause TTS 0.4 ms P50, so synthesis hides behind the commit"],
-        ["Per-turn image gate", "MobileCLIP cosine to the last image sent < 0.85, 30 s staleness refresh, explicit visual questions and the first turn; 224 px longest edge", "Static talking-head turns send zero image bytes; image turns form a 574 ms P50 series"],
-        ["Startup prewarm", "llama-server + prompt prefill, every ASR bucket, Kokoro shapes to 64 phonemes, all openers; sessions wait for it", "No cold cuDNN plan or cold prompt processing in any reported turn"],
-        ["Epoch-based cancellation", "One monotonic epoch across packets, generation and playback; epoch purge and exact <span class='note'>played_ms</span> truncation", "0.218 ms server cutoff; interrupted replies resume from the words actually heard"],
-        ["Single-flight ASR + prefix segmentation", "One GPU decode at a time with stale-skip; a pause ≥ 160 ms (<span class='note'>asr.segment_pause_ms</span>) freezes the prefix, so the end-of-turn decode covers only the new segment", "Unit test proves only the new segment is decoded; addresses the 600–1400 ms long-answer ASR seen live (not yet re-measured)"],
-        ["Echo-adaptive barge-in + MAR mouth state", "An interruption must be 2.5× the tracked speaker echo; mouth state uses lip opening (MAR) rather than the <span class='note'>jawOpen</span> blendshape", "2 false barge-ins suppressed in the live speaker session; the benchmark cutoff is unchanged"],
+        ["Fast commit rule", "Commit at Smart Turn ≥ 0.80 after ≥ 224 ms of silence, with mouth-open and mouth-closed silence budgets as backstops", f"{STAGE['audio']['eou']:.0f} ms EOU P50; 0 false endpoints over 80 scripted turns"],
+        ["Speculative generation", "At 64 ms of silence: transcribe, build the request, start LLM and TTS, hold the audio, cancel on speech, release on commit", f"100% of scripted turns speculative; the first generated clause is {STAGE['audio']['llm']:.0f} ms P50"],
+        ["Opener pre-roll", "GBNF grammar forces one configured acknowledgement; its audio is synthesized at startup and streamed while the model generates", f"First byte is the cached opener ({STAGE['audio']['tts']:.1f} ms); TTFAB {A['p50']:.0f} ms vs clause {STAGE['audio']['llm']:.0f} ms, both reported"],
+        ["Prompt diet and prefix cache", "<span class='note'>--swa-full</span>, byte-stable system prompt, live context as a suffix, block trimming at 48 turns / 16k chars, one pinned slot per session", "System prompt 211 tokens; live suffix 17 tokens; ~50 prefill tokens per turn; re-prefill ~130–240 ms and rare"],
+        ["Image pre-fill", "<span class='note'>prime_visual</span> pre-fills a scene-change frame into the pinned slot while the user talks, tracked by token", "Image turn prefills 39–49 new tokens; first clause 129–139 ms vs 172 ms unprimed"],
+        ["Per-turn image gate and freshest frame", "MobileCLIP cosine to the last image sent < 0.85, 30 s refresh, explicit visual questions, first turn; 224 px; freshest frame at turn time", f"Static turns send zero image bytes; no-image {T['p50']:.0f} ms P50 vs image {I['p50']:.0f} ms"],
+        ["Bounded long-turn ASR", "Single-flight decodes with stale-skip; 320 ms committed-prefix pauses; decodes bounded to 10 s; 32 s monologue commit", f"Long-utterance WER {WER_LONG['wer'] * 100:.1f}%, decode {WER_LONG['decode_p50_ms']:.0f} ms P50; replay medians stable at 253–266 ms"],
+        ["Presence and proactive check-ins", "Debounced <span class='note'>left_view</span>/<span class='note'>returned</span>/<span class='note'>looked_away</span>; one natural sentence per turn; one check-in after 8 s out of view; welcome-back on return", "Proactive turns are counted separately and excluded from TTFAB; one or two occurred per replay video"],
+        ["Recovery and profiling", "30 s request, 4 s first-token and 6 s stall timeouts; 5 s health watchdog; spoken recovery line; <span class='note'>[TURN]</span> log per turn", "A stalled server no longer leaves dead air; every turn is diagnosable from one line"],
+        ["Epoch-based cancellation", "One monotonic epoch across packets, generation and playback; epoch purge and exact <span class='note'>played_ms</span> truncation", f"{BARG['p50']:.3f} ms server cutoff; interrupted replies resume from the words actually heard"],
     ]
     pages.append(
         page(
@@ -1238,86 +1465,120 @@ talk over the user.</li>
 pause, not by making any single model larger or smaller.</p>
 {table(["Decision", "What changed", "Measured effect"], decisions)}
 <p class="small">Component values are medians from <span class="note">benchmark_summary.json</span>;
-end-to-end values are from the two e2e JSON files. The 130–240 ms re-prefill figure describes the
-cost when the 48-turn / 16k-character block trim invalidates the prompt prefix; it is not paid on
+end-to-end values are from the e2e and replay JSON files. The 130–240 ms re-prefill figure describes
+the cost when the 48-turn / 16k-character block trim invalidates the prompt prefix; it is not paid on
 ordinary turns.</p>
-<h2>What was removed</h2>
-<p>The system keeps one path. The cloud LLM client, the simulation engine, Piper TTS, engine
-profiles, the TEN and energy VAD implementations and every CPU inference fallback were deleted, and
-a missing CUDA runtime or model weight fails at load instead of silently degrading. That is a
-deliberate latency decision: there is no second engine with a different warmup profile, no fallback
-that quietly moves a stage to the CPU, and no configuration in which the measured pipeline is not
-the one that serves the request.</p>
-<ul>
-<li><b>Fewer states to measure.</b> Every reported number comes from the same engine, transport and
-telemetry path that the browser uses.</li>
-<li><b>No hidden cold path.</b> The only slow path is startup prewarm, and sessions refuse audio
-until it finishes.</li>
-<li><b>Clear failure modes.</b> A missing model stops the server at load rather than turning a
-latency regression into a silent quality regression.</li>
-</ul>
 """,
-            11,
+            14,
             "__TOTAL__",
         )
     )
 
-    # 12 — methodology -----------------------------------------------------
+    # 14 — what changed ----------------------------------------------------
+    pages.append(
+        page(
+            "What changed",
+            f"""
+<div class="eyebrow">04 · History</div>
+<h1>What changed since the first submission</h1>
+<p class="lede">The first measured version was slower, and its live behaviour was worse than its
+scripted benchmark. This page is the history of that gap; none of the values below are part of the
+current results.</p>
+<div class="figure" style="width:86mm;margin-left:auto;margin-right:auto"><img src="data:image/png;base64,{hud_b64}" alt="Earlier live session statistics panel"/>
+<div class="caption">The earlier live session's statistics panel, cropped and kept as history. It reports
+TTFAB P50 {HUD_STATS['p50']:.0f} ms, P90 {HUD_STATS['p90']:.0f} ms and P95 {HUD_STATS['p95']:.0f} ms over
+n = {HUD_STATS['n']} turns, and a {HUD_STATS['barge_p50']:.1f} ms P50 barge-in cutoff with
+{HUD_STATS['suppressed']} suppressed false barge-ins. It predates every fix in this report.</div></div>
+{table(["Metric", "First measured version", "Now"], [
+  ["Audio-only TTFAB P50", "336 ms", f"<b>{A['p50']:.0f} ms</b>"],
+  ["Audio-only TTFAB P90", "536 ms", f"<b>{A['p90']:.0f} ms</b>"],
+  ["Turns under 500 ms", "80.0%", f"<b>{A['under500']:.1f}%</b>"],
+  ["Image-attached P50", "574 ms (n = 13)", f"<b>{I['p50']:.0f} ms (n = {I['n']})</b>"],
+  ["Real-speech P50 (live → replay)", f"{HUD_STATS['p50']:.0f} ms (earlier live session, n = {HUD_STATS['n']})", f"<b>{R['p50']:.0f} ms (replay, n = {R['n']})</b>"],
+  ["Long-answer ASR", "600–1400 ms, whole utterance", f"<b>{WER_LONG['decode_p50_ms']:.0f} ms P50, decodes ≤ 10 s</b>"],
+], num_cols=(1,2))}
+<h2>What changed</h2>
+<ul>
+<li><b>ASR stopped decoding the whole monologue.</b> Single-flight decodes with stale-skip, 320 ms
+committed-prefix pauses, 10 s bounded decodes for a continuous tail, and a forced turn commit at 32 s
+of uninterrupted speech. The long-utterance set now scores {WER_LONG['wer'] * 100:.1f}% WER with a
+{WER_LONG['decode_p50_ms']:.0f} ms P50 decode.</li>
+<li><b>The first byte became an opener.</b> Reply openers are pre-synthesized and streamed first;
+TTFAB and the model's first generated clause are reported separately, so the faster first byte is not
+mistaken for a faster model.</li>
+<li><b>The prompt got smaller.</b> System prompt 250 → 211 tokens, live suffix 55 → 17 tokens per turn,
+prefill ~90 → ~50 tokens; each session pins its llama-server slot.</li>
+<li><b>Image turns pre-fill.</b> <span class="note">prime_visual</span> pre-fills a scene-change frame
+while the user talks; the turn's first clause is 129–139 ms instead of 172 ms, and the VLM gets the
+freshest frame rather than the last kept keyframe.</li>
+<li><b>Camera lag fell from 528 ms to 65/27 ms.</b> Synchronous JPEG encoding and a capture timestamp
+on every video packet replaced a background encoder that starved under load.</li>
+<li><b>Presence, recovery and replay became part of the system.</b> Debounced presence events drive
+proactive check-ins; timeouts and a 5 s watchdog speak a recovery line; session capture, the replay
+harness, the HUD video-file source and the <span class="note">[TURN]</span> line make a live failure
+repeatable and diagnosable.</li>
+</ul>
+""",
+            15,
+            "__TOTAL__",
+        )
+    )
+
+    # 15 — methodology -----------------------------------------------------
     pages.append(
         page(
             "Methodology",
             f"""
 <div class="eyebrow">05 · Method</div>
 <h1>How the numbers were measured</h1>
-<p class="lede"><span class="note">benchmarks/e2e_ttfab.py</span> drives the real SessionOrchestrator
-in-process with real models, over the same binary framing as the WebSocket transport.</p>
-<h2>End-to-end TTFAB</h2>
+<p class="lede">Two harnesses drive the real <span class="note">SessionOrchestrator</span> with real
+models over the browser's binary framing: a scripted, paced benchmark and a replay of real recorded
+speech and camera frames. Component and recognition benchmarks run each module in isolation.</p>
+<h2>Scripted end-to-end</h2>
 <ul>
 <li><b>Audio:</b> 16 kHz mono PCM16 in 32 ms frames, one frame per 32 ms of wall clock. Webcam
 frames are delivered at about 5 fps from a video fixture.</li>
 <li><b>Ground truth:</b> the last 10 ms window above −35 dBFS in the utterance, mapped onto the wall
 clock of the paced stream. TTFAB includes up to one 32 ms capture frame, VAD, end-of-turn, ASR, LLM
-and TTS. It excludes network transit and the playback jitter pre-buffer.</li>
+and TTS; network transit and the playback pre-buffer are excluded.</li>
 <li><b>Corpus:</b> six real human speech segments from a recorded interview, cut at pauses of at
-least 300 ms, plus synthetic answers spoken by a different Kokoro voice. Synthetic clips with
-internal pauses longer than 250 ms are excluded and logged; that leaves 8 utterances per round, and
-five rounds give 40 turns per run.</li>
-<li><b>Warmup:</b> one-time and excluded. The harness runs the same model, prompt-cache, ASR-bucket
-and Kokoro warmup as the server before timing.</li>
-<li><b>False endpoints:</b> counted separately. A turn where the agent produced audio before the
-ground-truth speech end is not a latency sample. Both runs report zero.</li>
-<li><b>Series:</b> text-only and image turns are tracked separately
-(<span class="note">ttfab_text_ms</span>, <span class="note">ttfab_image_ms</span>); the split rows
-are recomputed from <span class="note">image_attached</span> in the turn log.</li>
+least 300 ms, plus synthetic answers in a different Kokoro voice. Synthetic clips with internal pauses
+longer than 250 ms are excluded and logged; that leaves 8 utterances per round, so five rounds give
+40 turns per run.</li>
+<li><b>Warmup:</b> one-time and excluded; the harness runs the server's model, prompt-cache, ASR-bucket
+and Kokoro warmup before timing. In the scripted run a false endpoint is counted separately and never
+treated as a latency sample.</li>
 </ul>
-<h2>Statistics</h2>
-<p>Percentiles use linear interpolation over the sorted samples, matching
-<span class="note">e2e_ttfab.py</span> and the in-app <span class="note">StageProfiler</span>. With
-n = {A['n']}, P95 interpolates near the top of the sample and is a tail indicator, not a stable
-fifth percentile. Means, maxima and the under-500 ms share are stated alongside the percentiles
-because a single slow turn changes the tail more than the median.</p>
-<h2>Metric definitions</h2>
+<h2>Real-speech replay</h2>
+<ul>
+<li><b>Source:</b> a local video file (decoded with PyAV at ~4.5 fps, resized to 384×384) or a session
+capture directory. Audio and frames are sent as the same binary packets the browser sends.</li>
+<li><b>Turn-taking:</b> in polite mode the source pauses while the agent speaks and resumes 300 ms after
+the reply ends; overlap mode keeps talking and exercises barge-in. Each video is run for a fixed 240 s,
+so no turns are selected.</li>
+<li><b>False endpoint:</b> an end-of-turn commit made while the source was still mid-sentence, measured
+from the source's own 10 ms RMS VAD at the estimated commit instant, and requiring that the committed
+transcript does not read as a completed thought. Replay TTFAB uses the source's last speech sample.</li>
+<li><b>Capture:</b> <span class="note">VOICE_AGENT_CAPTURE_DIR</span> records a live session's packets
+and timestamps; the same replay command re-drives them, so a live failure becomes a repeatable benchmark.</li>
+</ul>
+<h2>Recognition, statistics and definitions</h2>
+<p><span class="note">benchmarks/asr_wer.py</span> slices four clips at caption boundaries into 48
+utterances of 3–15 s and runs the production ASR settings. One clip has manual subtitles; three use
+auto-generated captions, which compares ASR systems rather than against a human transcript. The long
+set concatenates slices into 12 items of 27–42 s to exercise bounded decodes. Percentiles use linear
+interpolation, matching both harnesses and <span class="note">StageProfiler</span>; with n = 40, P95 is
+a tail indicator, and the replay counts (9–24 per video) are smaller still.</p>
 {table(["Metric", "Definition"], [
   ["TTFAB", "Last 10 ms window above −35 dBFS in the user's speech → first agent audio byte sent, measured server-side."],
   ["End-of-turn commit", "Last user speech frame → Smart Turn commit, including the silence wait."],
-  ["VLM / LLM first clause", "LLM request → first speakable clause, not the first raw token."],
-  ["TTS first clause", "GPU synthesis time for the first clause; 0.4 ms when it is a cached reply opener."],
+  ["LLM first clause", "LLM request → first generated speakable clause, not the first raw token and not the opener."],
+  ["TTS first clause", f"GPU synthesis time for the first clause; {STAGE['audio']['tts']:.1f} ms when it is a cached reply opener."],
   ["ASR after commit", "Commit → transcript; near zero when the speculative transcript is adopted."],
   ["Speculation start", "Silence offset after the last speech frame at which held ASR + LLM + TTS begin (64 ms)."],
 ])}
-<h2>Component benchmarks</h2>
-<p>Each module is measured in isolation. VAD was sampled over {vad['frames_tested']} frames;
-Parakeet finalize over {asr['runs']} timed runs on a {asr['clip_seconds']:.2f} s clip; Smart Turn
-over {TURN_L['count']} calls and {turn['utterances']} utterances; speaker continuity over 9
-same-speaker and 9 different-speaker windows; visual filtering over {static['frames_received']}
-static frames and {dynamic['frames_received']} dynamic frames across 4 scenes; face landmarks over
-{FACE_L['count']} frames; barge-in over 10 repetitions. The TTS clip cache is cleared before each
-timed engine turn.</p>
-<div class="callout"><span class="k">One machine, one load.</span> The measurements were taken on a
-laptop with a browser and Steam running. That is a realistic desktop load and
-a source of variance; it is not an idle-machine best case.</div>
 """,
-            12,
+            16,
             "__TOTAL__",
         )
     )
@@ -1330,65 +1591,61 @@ a source of variance; it is not an idle-machine best case.</div>
 <div class="eyebrow">06 · Limitations</div>
 <h1>What the numbers do not say</h1>
 <ol>
-<li><b>Image turns are slower in the paced benchmark.</b> The image series is {I['p50'] - T['p50']:.0f} ms slower at P50 than the
-no-image series ({I['p50']:.0f} ms vs {T['p50']:.0f} ms) and only {I['under500']:.0f}% of image turns are under
-500 ms. Keyframe encoding and image-token prefill are the cost of visual grounding; gating keeps
-that cost off static turns but cannot remove it from turns that genuinely need an image.</li>
-<li><b>Real speech changes the tail.</b> In a live session with the user's real webcam, microphone and
-laptop speakers, P50/P90/P95 were 891/1645/2399 ms over n = 27 turns. Real answers were longer and full
-of short pauses, and the end-of-turn decode covered the whole utterance (600–1400 ms speculative ASR on
-long answers). The paced benchmark does not reproduce that pattern, so its {A['p95']:.0f} ms audio-only P95
-is not a real-speech tail estimate. Segmentation, single-flight ASR and mouth-state fixes are in place
-but not yet re-measured live.</li>
-<li><b>Reply openers constrain style.</b> The first clause is one of 14 short acknowledgments, which
-buys the {STAGE['audio']['tts']:.1f} ms first-clause TTS and hides synthesis behind the commit, but the model
-cannot open with arbitrary phrasing.</li>
+<li><b>Image turns are slower in the scripted benchmark.</b> The image series is
+{I['p50'] - T['p50']:.0f} ms slower at P50 than the no-image series ({I['p50']:.0f} ms vs {T['p50']:.0f} ms)
+and only {I['under500']:.0f}% of image turns are under 500 ms. Keyframe encoding and image-token prefill
+are the cost of visual grounding; gating keeps that cost off static turns but cannot remove it from
+turns that genuinely need an image.</li>
+<li><b>Monologue tails are real.</b> Continuous speech can defer the end-of-turn decision for seconds;
+the two continuous replays reach P95 {REPLAY[1][2]['ttfab_ms']['p95']:.0f} ms and
+{REPLAY[2][2]['ttfab_ms']['p95']:.0f} ms. The 32 s forced commit is deliberate — the agent must answer a
+monologue — but the 2–3 s fragment after such a reply can look like an early commit in polite replay.
+One genuine early commit occurred in ~{R['n']} replay turns.</li>
+<li><b>The WER reference is partly machine-generated.</b> Three of the four clips use auto-generated
+captions rather than a human transcript, so their WER compares two ASR systems; only one clip has
+manual subtitles.</li>
+<li><b>Reply openers constrain style.</b> The first clause is a short acknowledgement, which buys the
+cached first byte, but the model cannot open with arbitrary phrasing. TTFAB measures the opener, not
+the model's first clause; both are reported so the distinction is explicit.</li>
 <li><b>The laptop CPU is part of the system.</b> Non-spinning ONNX pools were necessary to stop the
 10-core CPU from oversubscribing; reruns on a different CPU will move the numbers, especially face
 landmarks and the vision worker.</li>
 <li><b>The local model is 2B parameters.</b> It is fast and fully local, but less capable on complex
-reasoning than a larger model. The pipeline is built to hide model latency, not to compensate for
-model quality.</li>
+reasoning than a larger model. The pipeline hides model latency; it does not compensate for model
+quality.</li>
 <li><b>TTFAB is server-side.</b> The measurement stops at the first byte leaving the server. Network
 transit and the client's playback pre-buffer add to the user-perceived delay and are not included.</li>
-<li><b>The corpus is partly synthetic.</b> Four of six synthetic utterances were excluded because
-their internal pauses exceed 250 ms. Excluding them is honest but reduces corpus diversity; the real
-human segments carry the measurement.</li>
-<li><b>The barge-in metric has a defined start point.</b> The {BARG['p50']:.2f} ms cutoff excludes the 128 ms
-onset qualification. The ~131 ms full budget is an arithmetic decomposition, and the 150 ms target
-is met under that definition, not by the {BARG['p50']:.2f} ms number alone. The live speaker session measured
-93.7 ms P50 / 198.6 ms P95 (n = 5) and suppressed 2 false barge-ins; the echo-adaptive floor and MAR
-mouth state came after that session and are not yet re-measured.</li>
-<li><b>Visual-verbal accuracy is not scored.</b> The harness logs whether a turn attached an image
-and what the model replied, and explicit visual questions are answered from the attached frame, but
-there is no quantitative visual-QA benchmark. This report claims latency and gating results only.</li>
-<li><b>Background load adds variance.</b> A browser and Steam were running
-during measurement. That is realistic for a laptop, but a clean machine would likely show lower
-tails.</li>
+<li><b>Replay is recorded speech, not a live person.</b> Polite mode pauses the source while the agent
+speaks and resumes 300 ms later, which models a cooperative user; overlapping speech is supported but
+not part of the reported replay numbers.</li>
+<li><b>The barge-in metric has a defined start point.</b> The {BARG['p50']:.3f} ms cutoff excludes the
+128 ms onset qualification. The ~131 ms full budget is an arithmetic decomposition; the 150 ms target
+is met under that definition, not by the {BARG['p50']:.3f} ms number alone.</li>
+<li><b>Visual-verbal accuracy is not scored.</b> The harness logs whether a turn attached an image and
+what the model replied, and explicit visual questions are answered from the attached frame, but there
+is no quantitative visual-QA benchmark. This report claims latency and gating results only.</li>
+<li><b>Background load adds variance.</b> A browser and Steam were running during measurement. That is
+realistic for a laptop, but a clean machine would likely show lower tails. Presence decisions are
+rule-based on face presence, not identity tracking, so a second person in frame is not modelled.</li>
 </ol>
 <h2>Next measurements</h2>
 <ul>
+<li>A live session with the current fixes, using the replay harness to compare a real human against the
+recorded corpus turn for turn.</li>
 <li>A larger, pause-annotated corpus with more unfinished-sounding endings, to characterize the
 end-of-turn tail instead of describing it from a handful of turns.</li>
-<li>A visual-QA score with ground-truth objects and scenes for explicit visual questions; this
-report only measures whether an image was attached and how long the turn took.</li>
-<li>Client-perceived latency including WebRTC transit and the playback pre-buffer, which the
-server-side TTFAB deliberately excludes.</li>
-<li>A repeat on a desktop CPU and a different GPU, to separate laptop scheduling effects from
-eGPU transfer effects.</li>
+<li>Client-perceived latency including WebRTC transit and the playback pre-buffer, and a repeat on a
+desktop CPU and a different GPU.</li>
 </ul>
 <h2>Reporting standard</h2>
 <ul>
-<li>Every latency figure is a measured warm turn, a live-session measurement, a component measurement,
-or arithmetic over measured values that is labeled as such. Nothing is extrapolated from a single
-sample.</li>
-<li>Percentiles are reported with their sample count. Intermediate tuning runs are not presented as
-results, and cold-start work is excluded by construction rather than by filtering afterward.</li>
-<li>What is not measured is named: visual-QA accuracy, network transit and playback pre-buffer are
-outside the reported TTFAB, and the report does not imply otherwise.</li>
+<li>Every latency figure is a measured warm turn, a replay turn, a component measurement, or arithmetic
+over measured values that is labeled as such. Nothing is extrapolated from a single sample.</li>
+<li>Percentiles are reported with their sample count; intermediate tuning runs and cold starts are not
+presented as results.</li>
 </ul>
 """,
-            13,
+            17,
             "__TOTAL__",
         )
     )
@@ -1397,11 +1654,12 @@ outside the reported TTFAB, and the report does not imply otherwise.</li>
     map_rows = [
         ["Transport, prewarm, session lifecycle", "<span class='note'>backend/main.py</span>, <span class='note'>backend/core/session.py</span>"],
         ["VAD, ASR, end-of-turn, speaker continuity", "<span class='note'>backend/audio/</span>"],
+        ["Presence debounce, proactive check-ins, session capture", "<span class='note'>backend/core/presence.py</span>, <span class='note'>backend/core/capture.py</span>"],
         ["Keyframe filter, MobileCLIP gate, face cues", "<span class='note'>backend/vision/</span>"],
         ["Barge-in and epoch cancellation", "<span class='note'>backend/barge_in/controller.py</span>, <span class='note'>backend/core/events.py</span>"],
-        ["Reply engine and clause-to-TTS pipeline", "<span class='note'>backend/inference/lfm3_vl.py</span>, <span class='note'>backend/inference/base.py</span>"],
+        ["Reply engine, opener pre-roll, image pre-fill", "<span class='note'>backend/inference/lfm3_vl.py</span>, <span class='note'>backend/inference/base.py</span>"],
         ["Context budget and cache-stable messages", "<span class='note'>backend/core/context.py</span>"],
-        ["Benchmarks and result JSON", "<span class='note'>benchmarks/e2e_ttfab.py</span>, <span class='note'>benchmarks/run_benchmarks.py</span>"],
+        ["Benchmarks and result JSON", "<span class='note'>benchmarks/e2e_ttfab.py</span>, <span class='note'>benchmarks/replay.py</span>, <span class='note'>benchmarks/asr_wer.py</span>, <span class='note'>benchmarks/run_benchmarks.py</span>"],
     ]
     pages.append(
         page(
@@ -1418,6 +1676,9 @@ startup.bat
 .venv\\Scripts\\python.exe -m benchmarks.run_benchmarks --mode full
 .venv\\Scripts\\python.exe -m benchmarks.e2e_ttfab --rounds 5 --no-video
 .venv\\Scripts\\python.exe -m benchmarks.e2e_ttfab --rounds 5
+.venv\\Scripts\\python.exe -m benchmarks.replay --source &lt;video file&gt; --max-seconds 240
+.venv\\Scripts\\python.exe -m benchmarks.replay --source &lt;capture directory&gt;
+.venv\\Scripts\\python.exe -m benchmarks.asr_wer
 .venv\\Scripts\\python.exe reports\\build_report.py</pre>
 <p><span class="note">setup.bat</span> provisions the virtual environment, downloads the models and
 the CUDA llama.cpp build, and verifies the GPU. <span class="note">startup.bat</span> starts the
@@ -1428,6 +1689,8 @@ server and opens the app. The test suite currently passes <b>{TEST_COUNT} tests<
 <span class="note">benchmark_report.md</span></li>
 <li><span class="note">benchmarks/results/e2e_ttfab_audio_only.json</span> and
 <span class="note">benchmarks/results/e2e_ttfab.json</span>, each with the full turn log</li>
+<li><span class="note">benchmarks/results/replay_final_*.json</span> (per-video turn logs) and
+<span class="note">benchmarks/results/asr_wer_after*.json</span></li>
 <li><span class="note">REPORT.pdf</span> at the repository root</li>
 </ul>
 <h2>Implementation map</h2>
@@ -1436,17 +1699,14 @@ server and opens the app. The test suite currently passes <b>{TEST_COUNT} tests<
 {table(["Component", "Detail"], [
   ["CPU", "Intel Core i7-1365U, 2 performance + 8 efficiency cores"],
   ["GPU", f"NVIDIA GeForce RTX 5060 Ti 16 GB eGPU, driver {components['gpu']['driver_version']}"],
-  ["Operating system", "Windows 11"],
-  ["CUDA", "13.5"],
-  ["llama.cpp", "b13171"],
-  ["Runtime", "Python 3.11, ONNX Runtime CUDA execution provider"],
+  ["Software", "Windows 11 · CUDA 13.5 · llama.cpp b13171 · Python 3.11, ONNX Runtime CUDA execution provider"],
 ])}
-<p class="small">The report generator reads the two end-to-end JSON files for every latency
-distribution and the summary JSON for component values, renders the charts as vector SVG, composes
-A4 pages with HTML/CSS and prints them with headless Chromium. No model weights or GPU are used at
-build time.</p>
+<p class="small">The report generator reads the end-to-end, replay and WER JSON files for every
+distribution and table and the summary JSON for component values, renders the charts as vector SVG,
+composes A4 pages with HTML/CSS and prints them with headless Chromium. No model weights or GPU are
+used at build time; the PDF can be rebuilt from the committed result files alone.</p>
 """,
-            14,
+            18,
             "__TOTAL__",
         )
     )
