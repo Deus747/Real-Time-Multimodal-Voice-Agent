@@ -98,7 +98,8 @@ echo.
 echo [4/4] Checking the GPU, ONNX Runtime providers, and provisioned models...
 "%VENV_PY%" "%REPO_ROOT%\scripts\check_gpu.py"
 if errorlevel 1 (
-    echo [ERROR] GPU check failed: an NVIDIA GPU with a working driver is required.
+    echo [ERROR] This machine cannot run the voice agent yet: each [PROBLEM] above says what
+    echo         failed, why, and how to fix it. Fix them and run setup.bat again.
     goto :fail
 )
 

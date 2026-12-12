@@ -93,14 +93,19 @@ All neural inference for speech, turn detection, speaker identity, reply generat
 
 ## Quick start
 
-Requirements: Windows 11, Python 3.11+, an NVIDIA GPU with a current driver, and several GB of free disk for the model download.
+Requirements:
+
+- Windows 10/11 x64, Python 3.11+ (or `uv`), and the Microsoft Visual C++ 2015-2022 x64 Redistributable.
+- An NVIDIA GPU of the RTX 20 / GTX 16 series or newer (compute capability 7.5+) with an NVIDIA driver of version 580 or newer. No CUDA toolkit is needed: the CUDA 13 and cuDNN libraries come with the pip packages and the llama.cpp download.
+- About 9.5 GB of free VRAM (measured with one live session); a 12 GB or larger GPU is recommended.
+- Several GB of free disk for the model download.
 
 ```bat
 setup.bat
 startup.bat
 ```
 
-`setup.bat` creates `.venv`, installs `requirements.txt`, downloads the models and the CUDA llama.cpp build into `models\`, and runs a GPU sanity check. It is idempotent: verified files are skipped on re-runs.
+`setup.bat` creates `.venv`, installs `requirements.txt`, downloads the models and the CUDA llama.cpp build into `models\`, and runs `scripts/check_gpu.py`. That check loads a real model on the GPU and starts the llama.cpp build; if anything is missing or unsupported (no NVIDIA driver, driver older than 580, GPU too old, too little VRAM, CPU-only ONNX Runtime, missing DLLs or model files) it prints a `[PROBLEM]` line with what failed, why, and how to fix it. Setup is idempotent: verified files are skipped on re-runs. If the server itself cannot load the GPU pipeline, the console and the HUD show the same kind of message instead of reporting the models as ready.
 
 `startup.bat` starts the server and opens `http://127.0.0.1:8000`. On the first start the backend warms the GPU models, the llama.cpp prompt cache, the ASR length buckets, the Kokoro shapes and the pre-synthesized reply openers. Wait until the HUD's "warming up" indicator clears, then press **Connect** and grant microphone and camera access. The page can be opened earlier; new sessions wait server-side for warmup to finish rather than running cold.
 

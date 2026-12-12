@@ -58,6 +58,11 @@ async def _prewarm_pipeline() -> None:
     t0 = asyncio.get_running_loop().time()
     try:
         status.update(await warm_pipeline(app_state["config"]))
+    except Exception as exc:
+        # The message already names the failed component, the cause and the fix; the HUD
+        # shows it through /api/health instead of reporting the models as ready.
+        status["error"] = str(exc)
+        logger.error("GPU startup failed: %s", exc)
     finally:
         status["done"] = True
         status["seconds"] = round(asyncio.get_running_loop().time() - t0, 1)
@@ -80,11 +85,6 @@ async def lifespan(_app: FastAPI):
     prewarm_task: asyncio.Task[None] | None = None
     if os.environ.get("VOICE_AGENT_PREWARM", "1") != "0":
         prewarm_task = asyncio.create_task(_prewarm_pipeline())
-        prewarm_task.add_done_callback(
-            lambda t: logger.warning("Pipeline prewarm failed: %s", t.exception())
-            if not t.cancelled() and t.exception() is not None
-            else None
-        )
     else:
         app_state["prewarm"]["done"] = True
         _prewarm_done.set()

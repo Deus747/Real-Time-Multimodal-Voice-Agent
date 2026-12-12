@@ -250,6 +250,13 @@
       });
       if (!resp.ok) throw new Error(`health ${resp.status}`);
       const data = await resp.json();
+      const startupError = data && data.prewarm && data.prewarm.error;
+      if (startupError) {
+        // The backend could not load the GPU pipeline; keep Connect disabled and say why.
+        setBootStatus("error", `GPU startup failed: ${startupError}`);
+        if (!connected) setConnBadge("ERROR");
+        return false;
+      }
       const ready = Boolean(data && data.prewarm && data.prewarm.done);
       if (!ready) {
         setBootStatus("warming", "Warming up GPU models…");

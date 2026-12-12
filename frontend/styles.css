@@ -188,6 +188,9 @@ button {
 
 .boot-status[data-state="error"] {
   color: var(--danger);
+  /* Startup errors carry the cause and the fix, so let them wrap instead of clipping. */
+  white-space: normal;
+  max-width: 60vw;
 }
 
 .topbar-actions {

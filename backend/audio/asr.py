@@ -39,7 +39,7 @@ from typing import Any
 import numpy as np
 
 from backend.config import resolve_repo_path
-from backend.gpu import DOWNLOAD_HINT, cuda_provider, gpu_session_options, require_cuda
+from backend.gpu import DOWNLOAD_HINT, cuda_provider, explain_gpu_failure, gpu_session_options, require_cuda
 
 DEFAULT_PARAKEET_DIR = "models/asr/parakeet-tdt-0.6b-v2-onnx"
 # The onnx-asr directory must be complete: encoder graph + external weights, decoder-joint,
@@ -113,7 +113,10 @@ def _load_shared_model(model_dir: Path) -> Any:
                 providers=[cuda_provider(cudnn_conv1d_pad_to_nc1d="1")],
             )
         except Exception as exc:
-            raise RuntimeError(f"Failed to load ASR model from {model_dir} on CUDA: {exc}") from exc
+            reason = explain_gpu_failure(str(exc)) or "ONNX Runtime could not create the CUDA session"
+            raise RuntimeError(
+                f"Loading the Parakeet ASR model from {model_dir} on the GPU failed: {reason}. Details: {exc}"
+            ) from exc
         _shared_models[key] = model
         _warmed_buckets.setdefault(key, set())
         return model

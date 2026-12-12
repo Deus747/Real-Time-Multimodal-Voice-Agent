@@ -58,11 +58,17 @@ async def warm_pipeline(config: AppConfig) -> dict[str, Any]:
     end-to-end benchmark, so both measure the same warm state.
     """
     from backend.audio.asr import StreamingASREngine
+    from backend.inference.llama_server import llama_server_failure
 
     status: dict[str, Any] = {}
     engine = create_engine(config)
     try:
         await engine.warmup()
+        # The pipeline cannot answer without either of these, so stop here with the reason.
+        if not engine.server_ready:
+            raise RuntimeError(llama_server_failure(config.llm.base_url) or "llama-server did not start")
+        if not engine.kokoro.is_loaded:
+            raise RuntimeError(f"Kokoro TTS could not load on the GPU: {engine.kokoro.load_error}")
         await engine.prime_prompt_cache(config.context.llm_system_prompt)
         asr = StreamingASREngine(
             config.asr.model_dir,

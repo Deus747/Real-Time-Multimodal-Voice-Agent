@@ -495,6 +495,8 @@ class KokoroONNXSynthesizer:
         self._lock = threading.Lock()
         self._kokoro: Any = None
         self.active_provider: str = "unloaded"
+        # Why the last load failed (missing files or a GPU error), for the startup report.
+        self.load_error: str = ""
 
     @property
     def is_available(self) -> bool:
@@ -516,6 +518,10 @@ class KokoroONNXSynthesizer:
             if self.is_loaded:
                 return True
             if not self.is_available:
+                self.load_error = (
+                    f"weights not found ({self.model_path}, {self.voices_path}); "
+                    "re-run setup.bat to download them"
+                )
                 return False
             with _KOKORO_SHARED_LOCK:
                 cached = _KOKORO_SHARED.get(self._shared_key)
@@ -562,7 +568,8 @@ class KokoroONNXSynthesizer:
             kokoro = Kokoro.from_session(sess, str(self.voices_path))
             kokoro.create("Ready.", voice=self.voice, speed=self.speed, lang=self.lang)
         except Exception as exc:
-            logging.getLogger(__name__).error("Kokoro GPU load failed: %s", exc)
+            self.load_error = str(exc)
+            logging.getLogger(__name__).error("Kokoro TTS could not load on the GPU: %s", exc)
             self._kokoro = None
             self.active_provider = "unavailable"
             return False

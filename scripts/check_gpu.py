@@ -1,4 +1,9 @@
-"""GPU, runtime provider, llama-server, and self-contained local model cache diagnostic script."""
+"""Setup-time diagnosis of the GPU, CUDA runtime, llama-server and model files.
+
+Prints one line per check and, for every problem, what failed, why, and how to fix it. The full
+machine-readable report is written to models/cache/check_gpu.json. Exits 1 when the voice agent
+cannot run on this machine.
+"""
 
 from __future__ import annotations
 
@@ -35,39 +40,56 @@ def _enforce_local_env() -> dict[str, str]:
 
 
 def check_nvidia_smi() -> dict[str, Any]:
-    """Query nvidia-smi for GPU name, VRAM, driver, and CUDA version."""
+    """Query nvidia-smi for GPU name, VRAM, driver version and compute capability."""
     nvsmi = shutil.which("nvidia-smi")
     if not nvsmi:
         return {"available": False, "error": "nvidia-smi not found in PATH"}
+    fields = ["name", "memory.total", "memory.free", "driver_version", "compute_cap"]
     try:
         proc = subprocess.run(
-            [
-                nvsmi,
-                "--query-gpu=name,memory.total,memory.free,memory.used,temperature.gpu,driver_version",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=True,
+            [nvsmi, f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10, check=False,
         )
+        if proc.returncode != 0:
+            # Drivers older than ~R510 do not know the compute_cap field.
+            fields.pop()
+            proc = subprocess.run(
+                [nvsmi, f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+        if proc.returncode != 0:
+            return {"available": False, "error": (proc.stdout + proc.stderr).strip() or f"exit {proc.returncode}"}
         gpus: list[dict[str, Any]] = []
         for line in proc.stdout.strip().splitlines():
             parts = [p.strip() for p in line.split(",")]
-            if len(parts) >= 6:
-                gpus.append(
-                    {
-                        "name": parts[0],
-                        "vram_total_mib": int(parts[1]),
-                        "vram_free_mib": int(parts[2]),
-                        "vram_used_mib": int(parts[3]),
-                        "temperature_c": int(parts[4]),
-                        "driver_version": parts[5],
-                    }
-                )
+            if len(parts) < len(fields):
+                continue
+            gpu: dict[str, Any] = {
+                "name": parts[0],
+                "vram_total_mib": int(parts[1]),
+                "vram_free_mib": int(parts[2]),
+                "driver_version": parts[3],
+            }
+            if len(fields) == 5 and re.fullmatch(r"\d+\.\d+", parts[4]):
+                gpu["compute_cap"] = parts[4]
+            gpus.append(gpu)
         return {"available": bool(gpus), "gpus": gpus}
     except Exception as exc:
         return {"available": False, "error": str(exc)}
+
+
+def check_cuda_session() -> dict[str, Any]:
+    """Create a real CUDA session on the smallest model (Silero VAD), as the server will."""
+    model = MODELS_DIR / "vad" / "silero_vad.onnx"
+    if not model.is_file():
+        return {"ok": False, "skipped": True, "error": f"{model.relative_to(REPO_ROOT)} is not downloaded yet"}
+    try:
+        from backend.gpu import create_gpu_session
+
+        session = create_gpu_session(model)
+        return {"ok": True, "providers": session.get_providers()}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def check_runtime_packages() -> dict[str, Any]:
@@ -154,20 +176,123 @@ def check_llama_server() -> dict[str, Any]:
         )
         output = f"{proc.stdout}\n{proc.stderr}".strip()
         info["version_output"] = output
+        info["exit_code"] = proc.returncode
         match = re.search(r"build\s+(\d+)", output)
         if match:
             info["build"] = int(match.group(1))
+        if proc.returncode == 0:
+            # The CUDA backend must actually see the GPU, not just load.
+            devices = subprocess.run(
+                [str(resolved), "--list-devices"], capture_output=True, text=True, timeout=60, check=False
+            )
+            listing = f"{devices.stdout}\n{devices.stderr}".strip()
+            info["devices_output"] = listing
+            info["cuda_device"] = bool(re.search(r"^\s*CUDA\d+:", listing, re.MULTILINE))
         info["ok"] = (
-            proc.returncode == 0 and info["build"] is not None and info["build"] >= MIN_LLAMA_BUILD
+            proc.returncode == 0
+            and info["build"] is not None
+            and info["build"] >= MIN_LLAMA_BUILD
+            and bool(info.get("cuda_device"))
         )
     except Exception as exc:
         info["error"] = str(exc)
     return info
 
 
+def diagnose(report: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Turn the raw report into (problems, warnings): what failed, why, and the fix."""
+    from backend.gpu import MIN_COMPUTE_CAPABILITY, MIN_DRIVER_MAJOR, PIPELINE_VRAM_MIB, explain_gpu_failure
+
+    problems: list[str] = []
+    warnings: list[str] = []
+    need_gb = PIPELINE_VRAM_MIB / 1024
+
+    gpu = report["gpu"]
+    if not gpu.get("available"):
+        problems.append(
+            f"No NVIDIA GPU detected ({gpu.get('error', 'nvidia-smi returned no GPU')}). This agent runs "
+            f"only on an NVIDIA GPU. Fix: install the NVIDIA driver {MIN_DRIVER_MAJOR} or newer and check "
+            "that `nvidia-smi` lists the GPU."
+        )
+    else:
+        first = gpu["gpus"][0]
+        name = first["name"]
+        major = int(re.match(r"\d+", first["driver_version"]).group(0))
+        if major < MIN_DRIVER_MAJOR:
+            problems.append(
+                f"NVIDIA driver {first['driver_version']} is too old: the bundled CUDA 13 libraries and "
+                f"llama-server need driver {MIN_DRIVER_MAJOR} or newer. Fix: update the NVIDIA driver."
+            )
+        cap = first.get("compute_cap")
+        if cap and tuple(int(x) for x in cap.split(".")) < MIN_COMPUTE_CAPABILITY:
+            problems.append(
+                f"{name} (compute capability {cap}) is not supported by CUDA 13, which dropped Maxwell, "
+                "Pascal and Volta GPUs. Fix: use an RTX 20 / GTX 16 series or newer NVIDIA GPU."
+            )
+        total_gb = first["vram_total_mib"] / 1024
+        free_gb = first["vram_free_mib"] / 1024
+        if first["vram_total_mib"] < PIPELINE_VRAM_MIB:
+            problems.append(
+                f"{name} has {total_gb:.1f} GB of VRAM; the pipeline needs about {need_gb:.1f} GB (all models "
+                "stay on the GPU). Fix: use a GPU with 12 GB or more."
+            )
+        elif first["vram_free_mib"] < PIPELINE_VRAM_MIB:
+            warnings.append(
+                f"Only {free_gb:.1f} GB of {total_gb:.1f} GB VRAM is free right now; the pipeline needs about "
+                f"{need_gb:.1f} GB. Close GPU-heavy applications before starting the agent."
+            )
+
+    ort_info = report["packages"].get("onnxruntime", {})
+    if "error" in ort_info:
+        problems.append(f"onnxruntime-gpu is not installed ({ort_info['error']}). Fix: re-run setup.bat.")
+    elif "CUDAExecutionProvider" not in ort_info.get("providers", []):
+        problems.append(
+            "ONNX Runtime has no CUDA provider: the CPU-only `onnxruntime` package is installed instead of "
+            "onnxruntime-gpu. Fix: delete .venv and re-run setup.bat."
+        )
+    missing_pkgs = [k for k, v in report["packages"].items() if isinstance(v, str) and v.startswith("missing")]
+    if missing_pkgs:
+        problems.append(f"Python packages missing: {', '.join(missing_pkgs)}. Fix: re-run setup.bat.")
+
+    cuda = report["cuda_session"]
+    if not cuda.get("ok") and not cuda.get("skipped"):
+        problems.append(f"A test model could not run on the GPU. {cuda['error']}")
+
+    llama = report["llama_server"]
+    if not llama.get("exists"):
+        problems.append(
+            "llama-server.exe (the LFM3-VL language model server) is missing. Fix: re-run setup.bat to "
+            "download it into models/bin."
+        )
+    elif not llama.get("ok"):
+        exit_code = llama.get("exit_code")
+        output = f"{llama.get('version_output', '')}\n{llama.get('devices_output', '')}"
+        reason = explain_gpu_failure(output, exit_code)
+        if exit_code not in (None, 0):
+            problems.append(
+                f"llama-server.exe could not start (exit code {exit_code}): "
+                f"{reason or llama.get('version_output') or 'no output'}."
+            )
+        elif llama.get("build") is None or llama["build"] < MIN_LLAMA_BUILD:
+            problems.append(
+                f"llama-server build {llama.get('build')} is older than the required b{MIN_LLAMA_BUILD}. "
+                "Fix: delete models/bin and re-run setup.bat."
+            )
+        else:
+            problems.append(
+                "llama-server starts but its CUDA backend sees no GPU: "
+                f"{reason or 'no CUDA device listed by --list-devices'}."
+            )
+
+    missing_models = [v["path"] for v in report["models"].values() if not v["exists"]]
+    if missing_models:
+        problems.append(f"Model files missing: {', '.join(missing_models)}. Fix: re-run setup.bat.")
+    return problems, warnings
+
+
 def main() -> int:
     env_map = _enforce_local_env()
-    report = {
+    report: dict[str, Any] = {
         "repo_root": str(REPO_ROOT),
         "local_env": env_map,
         "gpu": check_nvidia_smi(),
@@ -175,8 +300,36 @@ def main() -> int:
         "llama_server": check_llama_server(),
         "models": check_models_inventory(),
     }
-    print(json.dumps(report, indent=2))
-    return 0 if report["gpu"].get("available") else 1
+    report["cuda_session"] = check_cuda_session() if report["gpu"].get("available") else {"ok": False, "skipped": True}
+    problems, warnings = diagnose(report)
+    report["problems"], report["warnings"] = problems, warnings
+
+    out = MODELS_DIR / "cache" / "check_gpu.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    if report["gpu"].get("available"):
+        g = report["gpu"]["gpus"][0]
+        print(
+            f"  GPU          {g['name']}, {g['vram_total_mib'] / 1024:.1f} GB VRAM "
+            f"({g['vram_free_mib'] / 1024:.1f} GB free), compute capability {g.get('compute_cap', 'unknown')}"
+        )
+        print(f"  Driver       {g['driver_version']}")
+    print(f"  Python       {report['packages']['python']}")
+    print(f"  CUDA session {'ok' if report['cuda_session'].get('ok') else 'FAILED'}")
+    llama = report["llama_server"]
+    print(f"  llama-server {'build ' + str(llama['build']) if llama.get('build') else 'not usable'}"
+          f"{', CUDA device found' if llama.get('cuda_device') else ''}")
+    present = sum(1 for v in report["models"].values() if v["exists"])
+    print(f"  Models       {present}/{len(report['models'])} present")
+    print(f"  Full report  {out.relative_to(REPO_ROOT)}")
+    for w in warnings:
+        print(f"\n[WARNING] {w}")
+    for p in problems:
+        print(f"\n[PROBLEM] {p}")
+    if not problems:
+        print("\nAll checks passed.")
+    return 1 if problems else 0
 
 
 if __name__ == "__main__":
