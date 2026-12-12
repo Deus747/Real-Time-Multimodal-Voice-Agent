@@ -7,9 +7,8 @@ so the llama-server prompt prefix stays cacheable across turns.
 
 from __future__ import annotations
 
-import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from backend.core.events import FaceStateEvent, KeyframeEvent, SpeakerIDEvent
 from backend.core.presence import PresenceTracker
@@ -29,6 +28,8 @@ def _format_seconds(seconds: float) -> str:
 
 @dataclass(slots=True)
 class AlignmentSegment:
+    """Text spoken during one cumulative audio interval."""
+
     epoch: int
     text_segment: str
     start_ms: float
@@ -37,13 +38,12 @@ class AlignmentSegment:
 
 @dataclass(slots=True)
 class ConversationTurn:
+    """One user or assistant message in the conversation history."""
+
     role: str
     content: str
     epoch: int = 0
-    interrupted: bool = False
-    played_ms: float | None = None
     metadata_tag: str = ""
-    timestamp_ns: int = field(default_factory=time.perf_counter_ns)
 
 
 class ChunkAlignmentLedger:
@@ -59,6 +59,7 @@ class ChunkAlignmentLedger:
         start_ms: float,
         end_ms: float,
     ) -> None:
+        """Map one synthesized chunk's text to its cumulative playback interval."""
         if not text_segment and end_ms <= start_ms:
             return
         bucket = self._by_epoch.setdefault(epoch, [])
@@ -112,6 +113,7 @@ class ChunkAlignmentLedger:
         return leading_space + " ".join(words[:keep_count])
 
     def clear_epoch(self, epoch: int) -> None:
+        """Drop every alignment segment of a cancelled epoch."""
         self._by_epoch.pop(epoch, None)
 
 
@@ -144,12 +146,15 @@ class ConversationContextManager:
         return list(self._turns)
 
     def update_face_state(self, face_event: FaceStateEvent) -> None:
+        """Replace the latest frame's face state used by the live context."""
         self._latest_face = face_event
 
     def update_speaker_state(self, speaker_event: SpeakerIDEvent) -> None:
+        """Replace the latest speaker-continuity event used by the live context."""
         self._latest_speaker = speaker_event
 
     def update_keyframes(self, keyframes: list[KeyframeEvent]) -> None:
+        """Replace the keyframe ring mirrored into the live context tag."""
         self._latest_keyframes = list(keyframes)
 
     def build_live_metadata_tag(self) -> str:
@@ -247,8 +252,6 @@ class ConversationContextManager:
             self._turns.append(turn)
         else:
             turn.content = truncated
-            turn.interrupted = True
-            turn.played_ms = float(played_ms)
 
         self._enforce_bounds()
         return truncated

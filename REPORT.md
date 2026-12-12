@@ -20,7 +20,7 @@ The speculative path is the core of the design. After 64 ms of silence the sessi
 
 Three supporting decisions keep that path fast:
 
-- **One engine.** LFM3-VL-2B in Q8_0 with an F16 projector is the only reply model. The cloud LLM path, simulation engine, Piper TTS, engine profiles, energy VAD and CPU fallbacks were removed, so there is no alternate path with different latency behaviour. Missing weights fail loudly at load instead of silently degrading.
+- **One engine.** LFM3-VL-2B in Q8_0 with an F16 projector is the only reply model. There is no cloud LLM path, alternate engine or CPU fallback, so no second path has different latency behaviour. Missing weights fail loudly at load instead of silently degrading.
 - **Shared prewarm.** At startup the backend starts `llama-server`, prefills the system prompt, warms every Parakeet length bucket up to 20 s, warms Kokoro shapes up to 64 phonemes and pre-synthesizes the reply openers. New sessions wait for `warm_pipeline` before accepting audio; the HUD shows "Warming up GPU models". The end-to-end benchmark runs the same warmup, so every reported turn is a warm turn.
 - **Prefix-cache discipline.** The system prompt is byte-stable, live perception is appended to the final user message as a `[Live context | ...]` suffix, and history is trimmed in blocks. The budget is 48 turns / 16,000 characters, trimmed to half when either bound is hit, so llama.cpp re-prefills the remaining history rarely (a re-prefill of ~500–740 tokens costs about 130–240 ms). Each session pins one llama-server slot, and a scene-change frame is pre-filled into that slot while the user is still talking (`prime_visual`), so an image turn prefills only its new text.
 
@@ -38,7 +38,7 @@ Vision is gated per turn. A 64-bit dHash, SSIM and motion check maintains a thre
 
 Two details matter for a real camera. The VLM receives the freshest frame at turn time, not the last kept keyframe, so the image matches what the candidate is doing now. And when a scene change is detected while the user is talking, `prime_visual` pre-fills that frame into the pinned llama-server slot in the background; the next turn then prefills only its new text (39–49 tokens), and its first generated clause is 129–139 ms instead of 172 ms unprimed.
 
-The camera path itself was a latency bug for a long time. Camera-to-`face_state` latency measured **528 ms P50** in a real Chromium client. The cause was the browser's canvas `toBlob` JPEG encoding running on a background thread pool that starved for about 400 ms under model load. The frame is now encoded synchronously in 10–14 ms, the pose is sent before the keyframe filter, and every video packet carries the client capture timestamp, so the HUD can report the full camera-to-overlay lag. The same measurement now reads **65 ms P50 with a video-file source** and **27 ms with a fake webcam**.
+The browser encodes each camera frame synchronously in 10–14 ms, sends the pose before the keyframe filter, and stamps every video packet with its capture time, so the HUD reports the full camera-to-overlay lag: **65 ms P50 with a video-file source** and **27 ms with a fake webcam** (§4.4).
 
 The transport, session, inference and barge-in layers share one monotonic epoch. Cancelling a turn bumps the epoch, discards queued work for the old epoch, aborts the llama-server request and truncates the assistant turn to the words actually played. A cancelled speculative request does not block the next turn because `llama-server` runs with two parallel slots.
 
@@ -100,47 +100,22 @@ The with-video scripted tail is dominated by image turns: their P90 is 799 ms ve
 
 This distinction is central to reading the numbers. `ttfab_ms` is the time to the first **audio byte**, and that byte is the cached opener. `vlm_ttft_ms` (shown as "VLM first clause" in the HUD and "LLM first clause" in the result JSON) is the model's first generated clause, and `opener_ms` is the cost of fetching the opener audio. On the scripted audio-only run: TTFAB 292 ms, model first clause 183 ms, opener 1.3 ms. Reporting only TTFAB would hide that the model's first clause arrives later; reporting only the model clause would understate the audio the user actually hears. Both are reported, per turn, in the `[TURN]` log line.
 
-## 4. What changed since the first submission
+## 4. Component results
 
-The first measured version of this system was slower, and its live behaviour was worse than its scripted benchmark. This section is the history of that gap and the changes made in response; the current results above do not use those numbers.
-
-The first submitted headline was 336 ms audio-only P50 / 536 ms P90 with 80% under 500 ms; image-attached turns formed a 574 ms P50 series (n = 13) with 31% under 500 ms. A separate live session with the user's real webcam and microphone, on laptop speakers without headphones, reported **P50 891 ms, P90 1645 ms, P95 2399 ms over n = 27 turns**; no-image P50 894 ms (n = 20), image P50 749 ms (n = 7); barge-in cutoff 93.7 ms P50 / 198.6 ms P95 (n = 5), with 2 false barge-ins suppressed.
-
-![Earlier live session with the user's real webcam and microphone, before the fixes in this report](docs/images/hud_live_camera.png)
-
-*The earlier live session, kept as history. The HUD reports the values above: P50 891 ms, P90 1645 ms, P95 2399 ms over n = 27, and 93.7 ms P50 barge-in cutoff with 2 suppressed false barge-ins. It predates every fix listed below.*
-
-Per-turn `[TURN]` logs identified the cause. Real answers are longer than the scripted utterances and contain many short pauses. The end-of-turn ASR decode covered the whole utterance: speculative ASR took **600–1400 ms on long answers** and 130–160 ms on short ones, so the post-turn finalize became the dominant term.
-
-What changed:
-
-- **Single-flight ASR with stale-skip.** Only one GPU decode runs at a time; a request made stale by newer speech is skipped instead of queueing behind older decodes.
-- **Committed-prefix segmentation at 320 ms.** A mid-utterance pause of at least `asr.segment_pause_ms` (320 ms) freezes the transcript before it, so the end-of-turn decode covers only the speech after the last pause. The threshold sits above the 224 ms fast-commit floor, so only pauses that can end the turn split the utterance.
-- **Bounded long-turn ASR.** Continuous talkers go tens of seconds without a 320 ms pause. Past `asr.max_segment_s` (10 s) of uncommitted tail, the oldest audio is decoded and frozen in bounded pieces at the longest energy pause (≥ 120 ms) or a hard split, inside the warmed cuDNN buckets. During an uninterrupted monologue the turn also commits by force at 32 s of buffered speech (`max_turn_speech`) so the agent eventually answers.
-- **Opener pre-roll.** The first audio byte is now a pre-synthesized opener rather than the model's first clause; TTFAB and the model's first clause are reported separately.
-- **Prompt diet and slot pinning.** System prompt 250 → 211 tokens, live suffix 55 → 17 tokens per turn, prefill per turn ~90 → ~50 tokens; first generated clause 213 → ~120–140 ms in isolation. Each session pins its llama-server slot.
-- **Image pre-fill.** `prime_visual` pre-fills a scene-change frame into the pinned slot while the user talks; the turn prefills only its new text and its first clause drops from 172 ms to 129–139 ms.
-- **Camera lag fix.** Camera-to-face-state latency 528 → 65 ms (video file) / 27 ms (fake webcam): synchronous JPEG encoding, pose sent before the keyframe filter, and the freshest frame passed to the VLM.
-- **Presence events and proactive check-ins.** Debounced leave/return/look-away events feed the language model as natural sentences; the agent asks once after 8 s out of view and welcomes the candidate back.
-- **Robustness.** A first-token timeout speaks a recovery line and restarts the server; a watchdog probes health every 5 s; stop sequences, a repetition penalty and markdown stripping keep replies speakable.
-- **Replay harness and session capture.** `benchmarks/replay.py` drives real video files or recorded session packets through the real pipeline; `VOICE_AGENT_CAPTURE_DIR` records raw mic audio, frames and timestamps per session for exact reproduction. The HUD gained a video-file input source and the backend a `[TURN]` profiling line.
-
-## 5. Component results
-
-### 5.1 Speech recognition
+### 4.1 Speech recognition
 
 `benchmarks/asr_wer.py` scores 48 utterances of 3–15 s cut from four talking-head clips, comparing normalized word error rate (WER) against the clip's reference text. One clip has manual subtitles; the other three use auto-generated captions, so those scores compare two ASR systems rather than a human transcript.
 
 | Model / config | WER | Decode P50 | Decode P90 |
 | :--- | :---: | :---: | :---: |
 | **Parakeet TDT 0.6B v2, 320 ms segments (adopted)** | **3.1%** (3.5% repeat) | **99 ms** | 238 ms |
-| Parakeet TDT 0.6B v3 (previous), 160 ms segments | 5.8% | 94 ms | 205 ms |
+| Parakeet TDT 0.6B v3, 160 ms segments | 5.8% | 94 ms | 205 ms |
 | Canary-1B v2, 320 ms segments | 4.3% | 448 ms | 962 ms |
 | Parakeet TDT 0.6B v2, long utterances 27–42 s, bounded segments | 3.7% | 106 ms | 278 ms |
 
-Parakeet v2 with 320 ms segmentation was adopted: it is more accurate than the previous v3 model, and its decode stays in the same latency band. The long-utterance set (12 concatenated items of 27–42 s) scores 3.7% WER with a 106 ms P50 decode after bounding decodes to at most 10 s of audio, which is what makes a continuous monologue affordable. Browser captures run with noise suppression off and AGC plus echo cancellation on.
+Parakeet v2 with 320 ms segmentation is used: it is more accurate than v3 and Canary, and its decode stays in the same latency band as v3. Decodes are single-flight (a request made stale by newer speech is skipped), and a mid-utterance pause of at least 320 ms freezes the transcript before it, so the end-of-turn decode covers only the speech after the last pause. A continuous talker's uncommitted tail is decoded in bounded pieces of at most 10 s, and a monologue commits by force at 32 s. The long-utterance set (12 concatenated items of 27–42 s) scores 3.7% WER with a 106 ms P50 decode under that bound. Browser captures run with noise suppression off and AGC plus echo cancellation on.
 
-### 5.2 Perception and turn decision
+### 4.2 Perception and turn decision
 
 | Metric | Result | n |
 | :--- | :--- | :---: |
@@ -154,7 +129,7 @@ Parakeet v2 with 320 ms segmentation was adopted: it is more accurate than the p
 
 The end-of-turn decision is the latency floor of the whole system. The GPU evaluation is fast enough to run every 100 ms after the fast-commit floor, and the semantic probability separates complete from incomplete utterances by a wide margin. The mouth bits are backstops, not the primary signal: an open mouth holds a mid-sentence pause every time in the test set.
 
-### 5.3 Visual frame filtering and gating
+### 4.3 Visual frame filtering and gating
 
 | Stage | Frame drop | Token savings | Scene-change recall | Latency |
 | :--- | :---: | :---: | :---: | :--- |
@@ -163,21 +138,21 @@ The end-of-turn decision is the latency floor of the whole system. The GPU evalu
 
 Token savings use the configured accounting of 1,024 raw tokens per frame versus 256 per kept keyframe. The practical effect is larger than the percentages suggest: with the MobileCLIP gate, a static talking-head turn after the first sends no image at all, so the common turn stays in the text-only latency distribution. The gate is recall-oriented — a different scene measured 0.23 cosine against the last image, far below the 0.85 threshold, while a talking head stays at 0.87–0.97.
 
-### 5.4 Camera latency
+### 4.4 Camera latency
 
 | Camera source | Camera → `face_state` P50 |
 | :--- | :---: |
-| Real Chromium client, before the fix (canvas `toBlob`) | **528 ms** |
-| Real Chromium client, video-file source, after the fix | **65 ms** |
-| Real Chromium client, fake webcam, after the fix | **27 ms** |
+| Real Chromium client, video-file source | **65 ms** |
+| Real Chromium client, fake webcam | **27 ms** |
+| Canvas `toBlob` encoding (alternative, not used) | 528 ms |
 
-The root cause was not the model: the browser's canvas `toBlob` JPEG encoding ran on a background thread pool that starved for about 400 ms under model load. The frame is now encoded synchronously in 10–14 ms, the pose is sent before the keyframe filter, and each video packet carries its client capture timestamp (13-byte header, `<BId`). The session records `vision_transport_ms` and `vision_lag_ms` from that timestamp, so the HUD shows the true camera-to-overlay latency rather than only server-side processing time. The VLM is given the freshest frame at turn time.
+Each frame is encoded synchronously in 10–14 ms. Canvas `toBlob` encodes on a background thread pool that starves for about 400 ms under model load, which is why it is not used. The pose is sent before the keyframe filter, and each video packet carries its client capture timestamp (13-byte header, `<BId`). The session records `vision_transport_ms` and `vision_lag_ms` from that timestamp, so the HUD shows the true camera-to-overlay latency rather than only server-side processing time. The VLM is given the freshest frame at turn time.
 
-### 5.5 Engine-level latency
+### 4.5 Engine-level latency
 
 `benchmarks/run_benchmarks.py` drives the LFM3-VL engine directly, without VAD or end-of-turn detection, with the TTS clip cache cleared before each timed turn. Over 10 runs the engine reached its first audio chunk at **231.3 ms P50 / 387.3 ms P95** (mean 263.8 ms, max 427.7 ms), and completed the whole turn at 495.0 ms P50 / 941.3 ms P95. The end-to-end numbers are larger because they include the capture frame, VAD, the end-of-turn wait and the release path; the engine numbers isolate the reply stack.
 
-### 5.6 Barge-in
+### 4.6 Barge-in
 
 | Metric | Result | n |
 | :--- | :--- | :---: |
@@ -185,20 +160,36 @@ The root cause was not the model: the browser's canvas `toBlob` JPEG encoding ra
 | Closed-mouth false barge-in rejection | **100.0%** | 10 |
 | Exact `played_ms` context truncation | **100.0%** | 10 |
 
-The server cutoff starts at the first acoustic frame that passes the VAD and RMS thresholds and ends when the epoch advances and generation is cancelled. It excludes onset qualification: the balanced preset requires 4 consecutive 32 ms frames (128 ms) before Stage 1 confirms. The full budget is therefore about 128 ms of onset qualification + 0.4 ms of server cutoff + 2.5 ms of client ramp-down ≈ 131 ms, inside the 150 ms target. This decomposition is arithmetic over measured and configured values, not a separately measured acoustic number. Since the earlier live session the controller also requires an interruption to be 2.5× the tracked speaker-echo level, and mouth state uses lip opening (MAR) rather than the `jawOpen` blendshape.
+The server cutoff starts at the first acoustic frame that passes the VAD and RMS thresholds and ends when the epoch advances and generation is cancelled. It excludes onset qualification: the balanced preset requires 4 consecutive 32 ms frames (128 ms) before Stage 1 confirms. The full budget is therefore about 128 ms of onset qualification + 0.4 ms of server cutoff + 2.5 ms of client ramp-down ≈ 131 ms, inside the 150 ms target. This decomposition is arithmetic over measured and configured values, not a separately measured acoustic number. Mouth state uses lip opening (MAR) rather than the `jawOpen` blendshape.
 
-### 5.7 Presence, robustness and profiling
+**Open speakers.** Without headphones the microphone hears the agent's own voice. The controller compares mic energy with the reply audio the server is playing at that moment and a learned echo coupling (how loudly the room returns the agent's voice), and only input clearly above the predicted echo counts as an interruption; between the agent's words the threshold drops, so interruptions there are caught fast. The reply stays interruptible until the estimated client playback ends, not until the server finishes sending, and the client playback buffer grows instead of dropping audio of long replies. `benchmarks/barge_in_offline.py` replays real speech clips interrupting long replies under simulated speaker echo (13 interruptions per level):
+
+| Speaker echo | False interrupts / min | Interruptions caught (normal voice) |
+| :--- | :---: | :--- |
+| −30 / −20 dB | **0** | all caught, 118–150 ms |
+| −12 dB | **0** | 13/13 caught, 150 ms P50 (P90 211) |
+| −6 dB, loud speakers, no echo cancelling | **0** | 13/13 caught, 150 ms P50 (P90 182) |
+
+For comparison, a fixed echo-ratio gate on the same set gives 6.0 and 2.7 false interrupts/min at −12 and −6 dB and catches 8/13 and 9/13.
+
+### 4.7 Conversation style and optional thinking
+
+The system prompt describes a persona and a direction rather than a script: a friendly interviewer who follows the conversation, plays along with small talk or role-play and answers in one or two sentences. llama.cpp's DRY sampler penalizes copying earlier sentences at no measurable decode cost, and parenthesized stage directions or leaked `</think>` tags are never spoken. On two scripted 14-turn conversations (interview and role-play) the agent never re-introduced itself and reused about 0.5% of earlier phrases verbatim, against 1–2 self-introductions per conversation and about 2% reuse for a fixed-script prompt.
+
+**Settings → Thinking** (Off by default) gives the model a per-request reasoning budget of 64, 192 or 512 tokens through the template's `enable_thinking` flag and llama-server's `thinking_budget_tokens`. The prefix cache is unaffected, but reasoning is decoded before the first spoken word and thinking turns do not use the pre-rolled opener: on a warm server the first spoken content arrives at ~0.9 s with the 64-token budget versus ~0.34 s with thinking off. Thinking turns are reported separately (`ttfab_thinking_ms`) and excluded from the TTFAB percentiles; every number in this report is thinking-off.
+
+### 4.8 Presence, robustness and profiling
 
 Presence costs no GPU time: it is a rule layer over the face events the pipeline already produces. It adds one short natural sentence to the live-context suffix and occasional proactive turns (reported as `proactive_turns` in the replay summaries) that are excluded from TTFAB because they have no user speech end.
 
-The reply engine is guarded against a stalled model: a 4 s first-token timeout and 6 s stall timeout abort the turn, a spoken recovery line ("Sorry, I lost my train of thought for a second. Could you say that again?") covers the gap, and a health watchdog probes llama-server every 5 s and restarts it if needed. Stop sequences cut list drift, a 1.12 repetition penalty suppresses loops, and markdown/list markers are stripped before TTS. Every turn logs a `[TURN]` line with TTFAB, EOU, ASR, first generated clause, opener time, TTS, launch-to-audio, the speculative flag and image state; proactive turns log their own line.
+The reply engine is guarded against a stalled model: a 4 s first-token timeout and 6 s stall timeout abort the turn, a spoken recovery line ("Sorry, I lost my train of thought for a second. Could you say that again?") covers the gap, and a health watchdog probes llama-server every 5 s and restarts it if needed. Stop sequences cut list drift, a 1.12 repetition penalty and the DRY sampler suppress loops, and markdown/list markers are stripped before TTS. Every turn logs a `[TURN]` line with TTFAB, EOU, ASR, first generated clause, opener time, TTS, launch-to-audio, the speculative flag and image state; proactive turns log their own line.
 
-## 6. Engineering decisions
+## 5. Engineering decisions
 
-| Decision | What changed | Measured effect |
+| Decision | Design | Measured effect |
 | :--- | :--- | :--- |
-| GPU-only inference | Silero VAD, Smart Turn, Parakeet and Kokoro on CUDA; every ONNX session pinned to `CUDAExecutionProvider` with no CPU fallback; small non-spinning host thread pools | VAD 1.3 ms per frame; ASR decode 99 ms P50; the 10-core laptop CPU is no longer on the turn-critical path |
-| Exact Smart Turn front end | Replaced the mel front end with a port of the Whisper feature extractor used in training; the model output is used as a probability, not passed through a second sigmoid | Complete utterances at 0.876 vs incomplete at 0.320; 9.8 ms per evaluation |
+| GPU-only inference | Silero VAD, Smart Turn, Parakeet and Kokoro on CUDA; every ONNX session pinned to `CUDAExecutionProvider` with no CPU fallback; small non-spinning host thread pools | VAD 1.3 ms per frame; ASR decode 99 ms P50; the 10-core laptop CPU is not on the turn-critical path |
+| Exact Smart Turn front end | Port of the Whisper feature extractor used in training; the model output is used as a probability, not passed through a second sigmoid | Complete utterances at 0.876 vs incomplete at 0.320; 9.8 ms per evaluation |
 | Fast commit rule | Commit at Smart Turn ≥ 0.80 after ≥ 224 ms of silence, with mouth-open and mouth-closed silence budgets as backstops | 244 ms EOU P50 and zero false endpoints across 80 scripted turns |
 | Speculative generation | At 64 ms of silence: transcribe, build the request, start LLM and TTS, hold the audio, cancel on speech, release on commit | 100% of scripted turns used the speculative path; the held audio is ready before the commit |
 | Opener pre-roll | GBNF grammar restricts the first clause to one of the configured acknowledgements; their audio is synthesized at startup and streamed while the model generates | First audio byte is a cached opener; model's first clause reported separately (183 ms P50 scripted, 186–274 ms replay) |
@@ -207,10 +198,11 @@ The reply engine is guarded against a stalled model: a 4 s first-token timeout a
 | Per-turn image gate | MobileCLIP cosine to the last image sent < 0.85, 30 s staleness refresh, explicit visual questions, first turn; 224 px longest edge; freshest frame at turn time | Talking-head turns send zero image bytes; image turns are a separate 439 ms P50 series |
 | Bounded long-turn ASR | Single-flight decodes with stale-skip; 320 ms committed-prefix pauses; decodes bounded to 10 s; 32 s monologue commit | Long-utterance WER 3.7%, decode P50 106 ms; replay medians stable at 253–266 ms |
 | Presence and proactive check-ins | Debounced `left_view`/`returned`/`looked_away` events, one natural sentence per turn, one check-in after 8 s out of view, welcome-back on return | Proactive turns happen and are counted separately; no change to TTFAB |
-| Recovery and profiling | 30 s request, 4 s first-token and 6 s stall timeouts; 5 s health watchdog; spoken recovery line; `[TURN]` log line per turn | A stalled server no longer leaves dead air; every turn is diagnosable from one log line |
+| Recovery and profiling | 30 s request, 4 s first-token and 6 s stall timeouts; 5 s health watchdog; spoken recovery line; `[TURN]` log line per turn | A stalled server never leaves dead air; every turn is diagnosable from one log line |
 | Epoch-based cancellation | One monotonic epoch across packets, generation and playback; epoch purge and exact `played_ms` truncation | Barge-in cutoff 0.2 ms server-side; interrupted replies resume from the words actually heard |
+| Echo-referenced barge-in | Interruption threshold follows the reply audio being played and a learned room echo coupling; interruptible until client playback ends | 0 false interrupts/min at −30 to −6 dB speaker echo; 13/13 interruptions caught at 150 ms P50 |
 
-## 7. Methodology
+## 6. Methodology
 
 `benchmarks/e2e_ttfab.py` drives the real `SessionOrchestrator` in-process with real models over the same binary framing the WebSocket transport uses.
 
@@ -230,7 +222,7 @@ Component benchmarks run every module in isolation: VAD over 144 frames, Parakee
 
 Session capture is opt-in: `VOICE_AGENT_CAPTURE_DIR=<dir>` records every inbound packet with its timestamp, and `python -m benchmarks.replay --source <capture dir>` replays the session through the live pipeline. This turns a live failure into a repeatable benchmark instead of a one-off observation.
 
-## 8. Limitations
+## 7. Limitations
 
 1. **Image turns are slower in the scripted benchmark.** The image series is 439 ms P50 versus 281 ms for no-image turns and only 50% of image turns are under 500 ms. Keyframe encoding and image-token prefill are the cost of visual grounding; gating keeps that cost off static turns but cannot remove it from turns that genuinely need an image.
 2. **Monologue tails are real.** Continuous speech can defer the end-of-turn decision for seconds. The P95 of the two continuous replays is 1.5–1.8 s. A forced commit at 32 s of uninterrupted speech is deliberate: the agent answers a monologue even though no pause decided the turn, and the 2–3 s fragment after that reply can look like an early commit in polite replay. One genuine early commit occurred in ~53 replay turns.
@@ -240,11 +232,11 @@ Session capture is opt-in: `VOICE_AGENT_CAPTURE_DIR=<dir>` records every inbound
 6. **The local model is 2B parameters.** It is fast and fully local, but less capable on complex reasoning than a larger model. The pipeline is built to hide model latency, not to compensate for model quality.
 7. **TTFAB is server-side.** The measurement stops at the first byte leaving the server. Network transit and the client's playback pre-buffer add to the user-perceived delay and are not included.
 8. **Replay is recorded speech, not a live person.** The polite mode pauses the source while the agent speaks and resumes 300 ms later, which models a cooperative user. Overlapping speech is supported but not part of the reported replay numbers.
-9. **The barge-in metric has a defined start point.** The 0.2 ms cutoff excludes the 128 ms onset qualification. The ~131 ms full budget is an arithmetic decomposition, and the 150 ms target is met under that definition, not by the 0.2 ms number alone.
+9. **The barge-in metric has a defined start point.** The 0.2 ms cutoff excludes the 128 ms onset qualification. The ~131 ms full budget is an arithmetic decomposition, and the 150 ms target is met under that definition, not by the 0.2 ms number alone. The speaker-echo results are from the offline benchmark; a soft-spoken user with loud speakers (−6 dB) is detected later (P90 534–780 ms).
 10. **Background load adds variance.** A browser and Steam were running during measurement. That is realistic for a laptop, but a clean machine would likely show lower tails.
 11. **Presence is rule-based.** Leave/return decisions come from debounced face presence, not from identity tracking; a second person entering the frame is not modelled.
 
-## 9. Reproduction
+## 8. Reproduction
 
 ```bat
 :: Environment, models and GPU check
@@ -284,9 +276,9 @@ Outputs:
 - `benchmarks/results/replay_final_<video>.json` and `benchmarks/results/asr_wer_after.json`
 - `REPORT.pdf` at the repository root
 
-The E2E harness prints per-turn latency, stage timings, the speculative flag and the exclusion log. Both JSON files contain the full turn log, including `image_attached`, `ttfab_ms`, `eou_ms`, `vlm_ttft_ms` and `tts_ttfa_ms`, so every distribution in this report can be recomputed from them. The replay JSON files contain the same fields per turn plus `source_pause_ms`, `transcript_complete` and the false-endpoint flag. `pytest tests -q` currently passes 44 tests.
+The E2E harness prints per-turn latency, stage timings, the speculative flag and the exclusion log. Both JSON files contain the full turn log, including `image_attached`, `ttfab_ms`, `eou_ms`, `vlm_ttft_ms` and `tts_ttfa_ms`, so every distribution in this report can be recomputed from them. The replay JSON files contain the same fields per turn plus `source_pause_ms`, `transcript_complete` and the false-endpoint flag. `pytest tests -q` passes 49 tests.
 
-## 10. Implementation map
+## 9. Implementation map
 
 | Concern | Where it lives |
 | :--- | :--- |

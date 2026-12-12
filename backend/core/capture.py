@@ -6,8 +6,7 @@ Enabled by `VOICE_AGENT_CAPTURE_DIR`; each session then writes
 - `audio.pcm`: every inbound 16 kHz PCM16 mono payload, concatenated in arrival order
 - `frames/<seq>.jpg`: every inbound camera frame, one file per packet
 - `events.jsonl`: one line per inbound packet with a monotonic timestamp, type, epoch and
-  either the audio byte offset/size or the frame file (plus the client capture timestamp
-  when the packet carries one)
+  either the audio byte offset/size or the frame file plus its client capture timestamp
 
 Packet parsing happens on the event loop (a couple of struct reads), all file writes happen on
 a daemon thread fed by a queue, and a disabled capture is a no-op object so a session that does
@@ -33,7 +32,6 @@ logger = logging.getLogger(__name__)
 ENV_VAR = "VOICE_AGENT_CAPTURE_DIR"
 MSG_AUDIO_IN = 0x01
 MSG_VIDEO_IN = 0x02
-_JPEG_MAGIC = b"\xff\xd8"
 _EVENT_MAX_BATCH = 64
 
 
@@ -90,17 +88,11 @@ class SessionCapture:
             self._queue.put_nowait(_Write("audio", payload, _json_line(event)))
             return
 
-        # The video header is type+epoch today and type+epoch+float64 capture timestamp under
-        # the newer contract. Detect it from the JPEG SOI marker instead of a build-time flag so
-        # captures stay readable when the browser and server headers evolve independently.
-        capture_ts_ms: float | None = None
-        if payload[:2] == _JPEG_MAGIC:
-            frame = payload
-        elif len(payload) >= 10 and payload[8:10] == _JPEG_MAGIC:
-            (capture_ts_ms,) = struct.unpack_from("<d", payload, 0)
-            frame = payload[8:]
-        else:
-            frame = payload  # not a decodable JPEG; keep the bytes so the packet can be inspected
+        # Video packets are type + epoch + float64 capture timestamp + JPEG.
+        if len(payload) < 8:
+            return
+        (capture_ts_ms,) = struct.unpack_from("<d", payload, 0)
+        frame = payload[8:]
         frame_name = f"frames/{self._frame_seq:06d}.jpg"
         self._frame_seq += 1
         event = {
@@ -109,9 +101,8 @@ class SessionCapture:
             "epoch": epoch,
             "frame": frame_name,
             "size": len(frame),
+            "capture_ts_ms": round(capture_ts_ms, 3),
         }
-        if capture_ts_ms is not None:
-            event["capture_ts_ms"] = round(capture_ts_ms, 3)
         self._queue.put_nowait(
             _Write("video", frame, _json_line(event), frame_name=frame_name)
         )

@@ -6,9 +6,9 @@ are therefore committed only after they persist for `absent_after_s` / `away_aft
 timestamps count from the last confirmed observation, so "left 6 s ago" matches when the user
 actually left the frame rather than when the debounce expired.
 
-Intervals (present / looking / absent) are kept for a short window so a turn can report what
-fraction of the user's last utterance they spent looking away or out of view. `PresenceEvent`s
-(left_view, returned, looked_away, looked_back) drive the proactive absent-prompt and the HUD.
+Present and looking intervals are kept for a short window so a turn can report what fraction
+of the user's last utterance they spent looking away. `PresenceEvent`s (left_view, returned,
+looked_away, looked_back) drive the proactive absent-prompt and the HUD.
 """
 
 from __future__ import annotations
@@ -29,6 +29,8 @@ _INTERVAL_RETENTION_S = 60.0
 
 @dataclass(slots=True)
 class PresenceEvent:
+    """A debounced presence or gaze transition."""
+
     kind: PresenceEventKind
     at_ns: int
     duration_s: float = 0.0  # returned: time spent away; looked_back: time spent away
@@ -36,16 +38,17 @@ class PresenceEvent:
 
 @dataclass(slots=True)
 class UtteranceAttention:
-    """Share of the user's last utterance spent looking away / out of view."""
+    """Share of the user's last utterance spent looking away."""
 
     duration_s: float
     away_ratio: float
-    absent_ratio: float
     finished_ns: int
 
 
 @dataclass(slots=True)
 class PresenceSnapshot:
+    """Current debounced presence, gaze, and last-utterance attention."""
+
     present: bool
     looking_at_camera: bool
     ever_seen: bool
@@ -81,7 +84,6 @@ class PresenceTracker:
 
         self._present_intervals: deque[tuple[int, int]] = deque(maxlen=256)
         self._looking_intervals: deque[tuple[int, int]] = deque(maxlen=256)
-        self._absent_intervals: deque[tuple[int, int]] = deque(maxlen=256)
         self._events: deque[PresenceEvent] = deque(maxlen=64)
 
         self._utterance_start_ns = 0
@@ -90,10 +92,6 @@ class PresenceTracker:
     @property
     def ever_seen(self) -> bool:
         return self._ever_seen
-
-    @property
-    def last_event(self) -> PresenceEvent | None:
-        return self._events[-1] if self._events else None
 
     def observe(self, face_event: FaceStateEvent, *, now_ns: int | None = None) -> list[PresenceEvent]:
         """Consume one FaceStateEvent; return the debounced transitions it caused."""
@@ -112,7 +110,6 @@ class PresenceTracker:
                 away_s = 0.0
                 if self._absent_since_ns:
                     away_s = (now - self._absent_since_ns) / 1e9
-                    self._append_interval(self._absent_intervals, self._absent_since_ns, now)
                     self._absent_since_ns = 0
                 if not first_ever:
                     events.append(self._emit("returned", now, away_s))
@@ -155,6 +152,7 @@ class PresenceTracker:
         return events
 
     def begin_utterance(self, now_ns: int | None = None) -> None:
+        """Open the attention window at the first speech frame."""
         self._utterance_start_ns = self._clock(now_ns)
 
     def end_utterance(self, now_ns: int | None = None) -> UtteranceAttention | None:
@@ -170,6 +168,7 @@ class PresenceTracker:
         return self._last_utterance
 
     def snapshot(self, now_ns: int | None = None) -> PresenceSnapshot:
+        """Return the current debounced state and the last utterance's attention."""
         now = self._clock(now_ns)
         last = self._events[-1] if self._events else None
         utterance = self._last_utterance
@@ -228,19 +227,15 @@ class PresenceTracker:
         now = max(end_ns, self._last_observe_ns)
         duration_s = max(1e-3, (end_ns - start_ns) / 1e9)
         present_ns = self._overlap(self._present_intervals, start_ns, end_ns)
-        absent_ns = self._overlap(self._absent_intervals, start_ns, end_ns)
         looking_ns = self._overlap(self._looking_intervals, start_ns, end_ns)
         if self._present:
             present_ns += self._overlap_open(self._present_since_ns, now, start_ns, end_ns)
-        else:
-            absent_ns += self._overlap_open(self._absent_since_ns, now, start_ns, end_ns)
         if self._looking:
             looking_ns += self._overlap_open(self._looking_start_ns, now, start_ns, end_ns)
         away_ns = max(0, present_ns - looking_ns)
         return UtteranceAttention(
             duration_s=duration_s,
             away_ratio=min(1.0, away_ns / (duration_s * 1e9)),
-            absent_ratio=min(1.0, absent_ns / (duration_s * 1e9)),
             finished_ns=end_ns,
         )
 
@@ -264,6 +259,6 @@ class PresenceTracker:
 
     def _trim(self, now_ns: int) -> None:
         cutoff_ns = now_ns - int(_INTERVAL_RETENTION_S * 1e9)
-        for intervals in (self._present_intervals, self._looking_intervals, self._absent_intervals):
+        for intervals in (self._present_intervals, self._looking_intervals):
             while intervals and intervals[0][1] < cutoff_ns:
                 intervals.popleft()

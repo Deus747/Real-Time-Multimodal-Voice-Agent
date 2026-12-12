@@ -69,7 +69,6 @@ class LFM3VLEngine(InferenceEngine):
         reply_openers: list[str] | None = None,
         system_prompt: str = "",
         id_slot: int | None = None,
-        request_timeout_s: float | None = None,
     ) -> None:
         super().__init__()
         self.llm = llm or LLMConfig()
@@ -80,7 +79,6 @@ class LFM3VLEngine(InferenceEngine):
         self.system_prompt = system_prompt.strip()
         # Pinned llama-server slot: all requests of this session share one KV cache.
         self.id_slot = int(id_slot) if id_slot is not None else None
-        self.request_timeout_s = float(request_timeout_s or self.llm.request_timeout_s)
         self.server_ready = False
         self._http: httpx.AsyncClient | None = None
         # Per-epoch stage timings in ms since stream start: llm_first_token_ms, opener_ms,
@@ -259,21 +257,8 @@ class LFM3VLEngine(InferenceEngine):
         except Exception as exc:  # noqa: BLE001 - priming is an optimization, never an error
             logger.debug("prime_visual failed: %s", exc)
 
-    async def health(self) -> dict[str, Any]:
-        reachable = await llama_server_healthy(self.base_url)
-        return {
-            "engine": self.name,
-            "status": "ready" if reachable else "llama_server_unreachable",
-            "llm": self.llm.model,
-            "llm_base_url": self.base_url,
-            "llm_slot": self.id_slot,
-            "vision_enabled": self.llm.vision_enabled,
-            "tts_voice": self.tts.voice,
-            "tts_loaded": self.kokoro.is_loaded,
-            "tts_provider": self.kokoro.active_provider,
-        }
-
     async def close(self) -> None:
+        """Stop the watchdog and release the HTTP client and engine state."""
         self._watchdog_stop = True
         for task in (self._prime_task, self._watchdog_task, self._recovery_task):
             if task is not None and not task.done():
@@ -292,6 +277,7 @@ class LFM3VLEngine(InferenceEngine):
         stream: bool = True,
         grammar: bool = True,
         forced_opener: str | None = None,
+        thinking_budget: int = 0,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": self.llm.model,
@@ -303,7 +289,15 @@ class LFM3VLEngine(InferenceEngine):
             "cache_prompt": True,
             "repeat_penalty": self.llm.repeat_penalty,
             "repeat_last_n": self.llm.repeat_last_n,
+            # The template's generation prompt differs only after the cached prefix, so
+            # switching thinking on or off never invalidates the slot's KV cache.
+            "chat_template_kwargs": {"enable_thinking": thinking_budget > 0},
         }
+        if thinking_budget > 0:
+            # llama-server streams the <think> block as `reasoning_content` and force-closes it
+            # after the budget; the spoken reply still gets its full max_tokens afterwards.
+            body["thinking_budget_tokens"] = thinking_budget
+            body["max_tokens"] = max_tokens + thinking_budget
         if self.llm.dry_multiplier > 0.0:
             body["dry_multiplier"] = self.llm.dry_multiplier
             body["dry_base"] = self.llm.dry_base
@@ -311,15 +305,23 @@ class LFM3VLEngine(InferenceEngine):
             body["dry_penalty_last_n"] = self.llm.dry_penalty_last_n
         if self.id_slot is not None:
             body["id_slot"] = self.id_slot
-        if self.llm.stop_sequences:
+        # llama-server matches stop strings against the reasoning text too, and a <think> block
+        # routinely contains blank lines and list markers, so thinking turns rely on max_tokens.
+        if self.llm.stop_sequences and thinking_budget == 0:
             body["stop"] = list(self.llm.stop_sequences)
         if stream:
             # The final SSE chunk then carries usage and llama-server timings, so per-turn
             # prefill reuse is observable without polling /slots.
             body["stream_options"] = {"include_usage": True}
-        if grammar and self.reply_openers:
+        # The opener grammar would also constrain the <think> block, so it is thinking-off only.
+        if grammar and self.reply_openers and thinking_budget == 0:
             body["grammar"] = self._opener_grammar(messages, forced_opener)
         return body
+
+    def thinking_budget(self, request: InferenceRequest) -> int:
+        """Reasoning token budget for this turn: the session's level, else the configured one."""
+        level = str(request.metadata.get("thinking_level") or self.llm.thinking_level)
+        return max(0, int(self.llm.thinking_budgets.get(level, 0)))
 
     def _opener_grammar(
         self, messages: list[dict[str, Any]], forced_opener: str | None = None
@@ -387,19 +389,8 @@ class LFM3VLEngine(InferenceEngine):
         visual = self._visual_for_turn(request) if attach_image else None
 
         scene_note = str(request.metadata.get("visual_summary") or "").strip()
-        effective = InferenceRequest(
-            epoch=request.epoch,
-            user_transcript=request.user_transcript,
-            # Images are a separate message; keep the text builder image-free.
-            keyframes_jpeg=[],
-            face_state_summary=request.face_state_summary,
-            speaker_state_summary=request.speaker_state_summary,
-            conversation_history=request.conversation_history,
-            system_prompt=request.system_prompt,
-            metadata=request.metadata,
-        )
         request.metadata["image_attached"] = visual is not None
-        messages = build_multimodal_messages(effective, scene_note=scene_note, include_images=False)
+        messages = build_multimodal_messages(request, scene_note=scene_note)
         if visual is not None:
             # A stable position for the image: after the whole history, immediately before the
             # new spoken turn. `prime_visual` prefills exactly this prefix.
@@ -487,9 +478,12 @@ class LFM3VLEngine(InferenceEngine):
         tts_task: asyncio.Task[None] | None = None
         cancel_task: asyncio.Task[bool] | None = None
         get_task: asyncio.Task[Any] | None = None
+        thinking_budget = self.thinking_budget(request)
+        # A pre-rolled opener needs the grammar to make the reply start with it, and the grammar
+        # cannot run alongside thinking, so thinking turns start with the model's own words.
         forced_opener = (
             self._next_opener(request.conversation_history)
-            if (self.llm.pre_roll_openers and self.reply_openers)
+            if (self.llm.pre_roll_openers and self.reply_openers and thinking_budget == 0)
             else ""
         )
         strip_text = ""
@@ -500,12 +494,16 @@ class LFM3VLEngine(InferenceEngine):
                 self._build_messages(request),
                 int(request.metadata.get("max_tokens", self.llm.max_tokens)),
                 forced_opener=forced_opener or None,
+                thinking_budget=thinking_budget,
             )
 
             async def _llm_producer() -> None:
                 """SSE token deltas -> spoken-text filter -> clause queue."""
                 nonlocal emitted_clause, strip_text, strip_buf
                 attempt_started = time.perf_counter()
+                # Whole-request deadline: a token trickle that never stalls long enough to
+                # trip the per-token timeout must still end the turn.
+                request_deadline = attempt_started + self.llm.request_timeout_s
                 # The pre-rolled opener's audio has already been queued; the grammar forces the
                 # model to emit exactly those words, so drop them from the generated text.
                 strip_text = f"{forced_opener} " if forced_opener else ""
@@ -539,7 +537,9 @@ class LFM3VLEngine(InferenceEngine):
                 try:
                     # Bound the header wait too: a wedged server can accept the connection and
                     # never answer, and the first-token timeout must cover that case.
-                    async with asyncio.timeout(self.llm.first_token_timeout_s):
+                    async with asyncio.timeout(
+                        min(self.llm.first_token_timeout_s, self.llm.request_timeout_s)
+                    ):
                         resp = await stream_cm.__aenter__()
                         resp.raise_for_status()
                     self._register_abort(request.epoch, resp.aclose)
@@ -547,7 +547,12 @@ class LFM3VLEngine(InferenceEngine):
                     timeout_s = self.llm.first_token_timeout_s
                     while not cancel_event.is_set():
                         try:
-                            line = await asyncio.wait_for(anext(lines), timeout=timeout_s)
+                            remaining_s = request_deadline - time.perf_counter()
+                            if remaining_s <= 0:
+                                raise TimeoutError("llama-server request deadline exceeded")
+                            line = await asyncio.wait_for(
+                                anext(lines), timeout=min(timeout_s, remaining_s)
+                            )
                         except StopAsyncIteration:
                             break
                         if not line.startswith("data:"):
@@ -557,7 +562,12 @@ class LFM3VLEngine(InferenceEngine):
                             break
                         data = json.loads(payload)
                         choices = data.get("choices") or []
-                        token = (choices[0].get("delta") or {}).get("content") if choices else None
+                        delta = (choices[0].get("delta") or {}) if choices else {}
+                        token = delta.get("content")
+                        if delta.get("reasoning_content"):
+                            # Thinking tokens are never spoken, but they prove the stream is
+                            # alive: switch from the first-token to the stall timeout.
+                            timeout_s = self.llm.stall_timeout_s
                         server_timings = data.get("timings")
                         if server_timings:
                             # llama-server reports per-request KV reuse: prompt_n newly

@@ -354,8 +354,6 @@ class Harness:
         self.session = SessionOrchestrator(
             config=config, send_json=self.client.on_json, send_binary=self.client.on_binary
         )
-        self.clips = clips
-        self.echo_db = echo_db
         self.echo = SpeakerEchoPath(echo_db, echo_delay_ms) if echo_db is not None else None
         self.noise_rng = np.random.default_rng(1000 + rng.randrange(1 << 20))
         self.rng = rng

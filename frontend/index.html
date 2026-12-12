@@ -78,6 +78,15 @@
             </p>
           </div>
           <label class="field">
+            <span>Thinking</span>
+            <select id="thinking-select">
+              <option value="off" selected>Off · fastest replies</option>
+              <option value="low">Low · up to +0.6 s</option>
+              <option value="medium">Medium · up to +2 s</option>
+              <option value="high">High · up to +5 s</option>
+            </select>
+          </label>
+          <label class="field">
             <span>Transport</span>
             <select id="transport-select">
               <option value="ws" selected>WebSocket</option>
@@ -230,6 +239,7 @@
           <div class="card-header-meta">
             <span class="chip">Last turn</span>
             <span id="waterfall-image-tag" class="chip chip-accent hidden">image</span>
+            <span id="waterfall-thinking-tag" class="chip chip-accent hidden">thinking</span>
           </div>
         </header>
         <div class="card-body latency-body">
@@ -296,6 +306,8 @@
               <div class="stat-splitline">
                 <span id="stat-ttfab-text">Voice-only P50 — · n = 0</span>
                 <span id="stat-ttfab-image">With image P50 — · n = 0</span>
+                <!-- Thinking turns are excluded from the percentiles above -->
+                <span id="stat-ttfab-thinking" class="hidden">Thinking P50 — · n = 0</span>
               </div>
             </div>
 

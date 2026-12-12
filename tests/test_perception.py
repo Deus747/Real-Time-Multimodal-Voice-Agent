@@ -613,7 +613,7 @@ async def test_barge_in_reference_gate_rejects_echo_but_catches_user() -> None:
     user = _rms_frame(0.12, seed=2)
 
     # Three seconds of echo: the coupling is learned, and none of it ever fires even though
-    # the VAD calls the echo speech (which the legacy blind floor could not fully reject).
+    # the VAD calls the echo speech (which the blind echo floor could not fully reject).
     for _ in range(100):
         assert (
             await controller.process_step(

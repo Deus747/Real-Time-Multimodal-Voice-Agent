@@ -77,12 +77,13 @@ import httpx  # noqa: E402
 
 @dataclass(frozen=True)
 class ModelSpec:
+    """One downloadable model artifact and the verifier that proves it loads."""
+
     name: str
     tier: str  # "edge" (runtime pipeline) or "lfm3" (llama.cpp LLM weights)
     rel_path: str
     url: str
     min_bytes: int
-    description: str
     required: bool = True
     verifier: str = "nonempty"
     archive_rel_path: str = ""  # when set, `url` is an archive extracted into rel_path's directory
@@ -97,7 +98,6 @@ MODEL_SPECS: list[ModelSpec] = [
         archive_rel_path=LLAMA_SERVER_ARCHIVE,
         url=LLAMA_SERVER_URL,
         min_bytes=0,
-        description="llama.cpp b13171 Windows CUDA 13.5 server + CUDA backend (repo-local llama-server.exe)",
         verifier="llama_server",
         windows_only=True,
     ),
@@ -108,7 +108,6 @@ MODEL_SPECS: list[ModelSpec] = [
         archive_rel_path=LLAMA_CUDART_ARCHIVE,
         url=LLAMA_CUDART_URL,
         min_bytes=0,
-        description="CUDA 13.5 cuBLAS/cuDART runtime DLLs for the repo-local llama-server",
         verifier="llama_cudart",
         windows_only=True,
     ),
@@ -118,7 +117,6 @@ MODEL_SPECS: list[ModelSpec] = [
         rel_path="lfm3/LFM3-VL-2B-Q8_0.gguf",
         url="https://huggingface.co/LiquidAI/LFM3-VL-2B-GGUF/resolve/main/LFM3-VL-2B-Q8_0.gguf",
         min_bytes=1_800_000_000,
-        description="LFM3-VL-2B Q8_0 GGUF main weights for llama.cpp llama-server",
         verifier="gguf",
     ),
     ModelSpec(
@@ -127,7 +125,6 @@ MODEL_SPECS: list[ModelSpec] = [
         rel_path="lfm3/mmproj-LFM3-VL-2B-F16.gguf",
         url="https://huggingface.co/LiquidAI/LFM3-VL-2B-GGUF/resolve/main/mmproj-LFM3-VL-2B-F16.gguf",
         min_bytes=350_000_000,
-        description="LFM3-VL-2B F16 multimodal projector GGUF (vision tower bridge)",
         verifier="gguf",
     ),
     ModelSpec(
@@ -136,7 +133,6 @@ MODEL_SPECS: list[ModelSpec] = [
         rel_path="vad/silero_vad.onnx",
         url="https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx",
         min_bytes=1_000_000,
-        description="Silero VAD ONNX (16kHz 512-sample frame acoustic VAD)",
         verifier="onnx",
     ),
     ModelSpec(
@@ -145,7 +141,6 @@ MODEL_SPECS: list[ModelSpec] = [
         rel_path="vision/face_landmarker.task",
         url="https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
         min_bytes=2_500_000,
-        description="MediaPipe FaceLandmarker FP16 (478 landmarks + 52 blendshapes + pose)",
         verifier="zip_or_task",
     ),
     ModelSpec(
@@ -154,7 +149,6 @@ MODEL_SPECS: list[ModelSpec] = [
         rel_path="speaker/3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx",
         url="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx",
         min_bytes=50_000_000,
-        description="3D-Speaker ERes2NetV2 ONNX (192-D embedding, CUDAExecutionProvider)",
         verifier="gpu_speaker",
     ),
     ModelSpec(
@@ -163,7 +157,6 @@ MODEL_SPECS: list[ModelSpec] = [
         rel_path="vision/mobileclip2_s0.onnx",
         url="https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx/resolve/main/vision_model.onnx",
         min_bytes=40_000_000,
-        description="MobileCLIP2-S0 vision encoder ONNX (256x256 -> 512-D semantic keyframe embedding)",
         verifier="gpu_clip",
     ),
     ModelSpec(
@@ -172,7 +165,6 @@ MODEL_SPECS: list[ModelSpec] = [
         rel_path="turn/smart_turn_v3_gpu.onnx",
         url="https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/main/smart-turn-v3.2-gpu.onnx",
         min_bytes=30_000_000,
-        description="Pipecat Smart Turn v3.2 FP32 ONNX semantic EOU model (CUDA)",
         verifier="gpu_smart_turn",
     ),
     ModelSpec(
@@ -181,7 +173,6 @@ MODEL_SPECS: list[ModelSpec] = [
         rel_path="tts/kokoro-v1.0.onnx",
         url="https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.onnx",
         min_bytes=250_000_000,
-        description="Kokoro-82M v1.0 ONNX neural TTS model",
         verifier="onnx",
     ),
     ModelSpec(
@@ -190,7 +181,6 @@ MODEL_SPECS: list[ModelSpec] = [
         rel_path="tts/voices-v1.0.bin",
         url="https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin",
         min_bytes=20_000_000,
-        description="Kokoro v1.0 multi-speaker voice embeddings",
         verifier="nonempty",
     ),
     ModelSpec(
@@ -199,7 +189,6 @@ MODEL_SPECS: list[ModelSpec] = [
         rel_path=f"{PARAKEET_DIR}/config.json",
         url=f"{PARAKEET_URL}/config.json",
         min_bytes=50,
-        description="onnx-asr Parakeet TDT 0.6B v2 model config",
         verifier="json",
     ),
     ModelSpec(
@@ -208,7 +197,6 @@ MODEL_SPECS: list[ModelSpec] = [
         rel_path=f"{PARAKEET_DIR}/vocab.txt",
         url=f"{PARAKEET_URL}/vocab.txt",
         min_bytes=5_000,
-        description="Parakeet TDT 0.6B v2 sentencepiece vocabulary",
         verifier="nonempty",
     ),
     ModelSpec(
@@ -217,7 +205,6 @@ MODEL_SPECS: list[ModelSpec] = [
         rel_path=f"{PARAKEET_DIR}/nemo128.onnx",
         url=f"{PARAKEET_URL}/nemo128.onnx",
         min_bytes=100_000,
-        description="Parakeet frontend 128-bin mel filterbank ONNX",
         verifier="onnx",
     ),
     ModelSpec(
@@ -226,7 +213,6 @@ MODEL_SPECS: list[ModelSpec] = [
         rel_path=f"{PARAKEET_DIR}/decoder_joint-model.onnx",
         url=f"{PARAKEET_URL}/decoder_joint-model.onnx",
         min_bytes=30_000_000,
-        description="Parakeet TDT decoder + joint network ONNX",
         verifier="onnx",
     ),
     ModelSpec(
@@ -235,7 +221,6 @@ MODEL_SPECS: list[ModelSpec] = [
         rel_path=f"{PARAKEET_DIR}/encoder-model.onnx.data",
         url=f"{PARAKEET_URL}/encoder-model.onnx.data",
         min_bytes=2_000_000_000,
-        description="Parakeet encoder external FP32 weights (~2.4 GiB)",
         verifier="nonempty",
     ),
     ModelSpec(
@@ -244,7 +229,6 @@ MODEL_SPECS: list[ModelSpec] = [
         rel_path=f"{PARAKEET_DIR}/encoder-model.onnx",
         url=f"{PARAKEET_URL}/encoder-model.onnx",
         min_bytes=35_000_000,
-        description="Parakeet encoder graph (weights in encoder-model.onnx.data)",
         verifier="onnx_external",
     ),
 ]

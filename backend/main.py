@@ -75,6 +75,7 @@ async def _create_session(**kwargs: Any) -> SessionOrchestrator:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    """Start the GPU prewarm and close peer connections and sessions on shutdown."""
     ensure_local_model_env()
     prewarm_task: asyncio.Task[None] | None = None
     if os.environ.get("VOICE_AGENT_PREWARM", "1") != "0":
@@ -146,11 +147,13 @@ app.add_middleware(
 
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon() -> Response:
+    """Answer the browser favicon request without a body."""
     return Response(status_code=204)
 
 
 @app.get("/api/health")
 async def api_health() -> dict[str, Any]:
+    """Report prewarm progress, llama-server reachability, and active sessions."""
     llm = app_state["config"].llm
     return {
         "status": "ok",
@@ -340,6 +343,7 @@ async def _webrtc_offer_impl(
 
 @app.websocket("/ws/stream")
 async def websocket_stream(websocket: WebSocket) -> None:
+    """Binary WebSocket transport: one session per connection."""
     await websocket.accept()
     send_lock = asyncio.Lock()
     ws_closed = False

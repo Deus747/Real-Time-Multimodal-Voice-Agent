@@ -22,7 +22,6 @@ from backend.gpu import create_gpu_session
 ensure_local_model_env()
 
 OUTPUT_SAMPLE_RATE = 24000
-INPUT_SAMPLE_RATE = 16000
 BYTES_PER_SAMPLE_INT16 = 2
 
 
@@ -31,7 +30,6 @@ class InferenceRequest:
     """Normalized multimodal turn input passed to any pluggable InferenceEngine."""
 
     epoch: int
-    user_audio_pcm16: bytes = b""
     user_transcript: str = ""
     keyframes_jpeg: list[bytes] = field(default_factory=list)
     face_state_summary: str = ""
@@ -41,7 +39,6 @@ class InferenceRequest:
         "You are a fast, helpful, real-time multimodal voice assistant. "
         "Keep responses concise, natural for spoken audio, and grounded in live visual cues."
     )
-    sample_rate: int = INPUT_SAMPLE_RATE
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -176,16 +173,14 @@ def build_multimodal_messages(
     request: InferenceRequest,
     *,
     scene_note: str = "",
-    include_images: bool = True,
 ) -> list[dict[str, Any]]:
     """Build OpenAI-compatible chat messages from an InferenceRequest.
 
     The system prompt and history stay byte-identical across turns so llama-server's prefix
     cache (`cache_prompt`) hits. Per-turn live perception is appended after the transcript in
     the final user message only, so the next turn's history (which stores the exact text sent
-    this turn) shares the prefix up to that point. Images are placed by the engine in their
-    own message (see `build_visual_message`); `include_images` remains for callers that want
-    the legacy in-message layout.
+    this turn) shares the prefix up to that point. Camera images are added by the engine in a
+    separate message (see `build_visual_message`).
     """
     messages: list[dict[str, Any]] = []
     if request.system_prompt:
@@ -213,21 +208,7 @@ def build_multimodal_messages(
     if live_parts:
         user_text = f"{user_text}\n[Live: {' | '.join(live_parts)}]"
 
-    if include_images and request.keyframes_jpeg:
-        parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
-        for frame_jpeg in request.keyframes_jpeg:
-            if not frame_jpeg:
-                continue
-            b64 = base64.b64encode(frame_jpeg).decode("ascii")
-            parts.append(
-                {
-                    "type": "image_url",
-                    "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
-                }
-            )
-        messages.append({"role": "user", "content": parts})
-    else:
-        messages.append({"role": "user", "content": user_text})
+    messages.append({"role": "user", "content": user_text})
     return messages
 
 
@@ -312,6 +293,7 @@ class StreamingBracketFilter:
         self._limit = 0
 
     def push(self, delta: str) -> str:
+        """Feed one token delta; return the text safe to speak now."""
         out: list[str] = []
         for ch in delta:
             if self._close:
@@ -331,6 +313,7 @@ class StreamingBracketFilter:
         return "".join(out)
 
     def flush(self) -> str:
+        """Release any held span at end-of-stream."""
         rem = "".join(self._held)
         self._held.clear()
         self._close = ""
@@ -357,6 +340,9 @@ class ClauseSplitter:
         self.first_clause_words = max(0, int(first_clause_words))
         self._buf: str = ""
         self._clauses_emitted: int = 0
+        # A delimiter right after a digit may be inside a number ("2.5", "5:30", "1,000");
+        # the split is decided on the next character.
+        self._held_delimiter = False
 
     def push(self, token: str) -> list[str]:
         """Push a streaming VLM token delta and return zero or more completed clauses."""
@@ -364,38 +350,44 @@ class ClauseSplitter:
             return []
         out: list[str] = []
         for ch in token:
+            if self._held_delimiter:
+                self._held_delimiter = False
+                if not ch.isdigit():
+                    # The delimiter ended a clause ("... at 5.") rather than continuing a number.
+                    self._emit(out)
             self._buf += ch
             stripped = self._buf.strip()
             if not stripped:
                 continue
 
-            if ch in self.HARD_DELIMITERS and len(stripped) >= self.min_clause_chars:
-                out.append(stripped)
-                self._buf = ""
-                self._clauses_emitted += 1
-            elif ch in self.SOFT_DELIMITERS and len(stripped) >= self.min_comma_chars:
-                out.append(stripped)
-                self._buf = ""
-                self._clauses_emitted += 1
+            if (ch in self.HARD_DELIMITERS and len(stripped) >= self.min_clause_chars) or (
+                ch in self.SOFT_DELIMITERS and len(stripped) >= self.min_comma_chars
+            ):
+                if ch != "\n" and len(stripped) >= 2 and stripped[-2].isdigit():
+                    self._held_delimiter = True
+                else:
+                    self._emit(out)
             elif (
                 self._clauses_emitted == 0
                 and self.first_clause_words > 0
                 and ch.isspace()
                 and len(stripped.split()) >= self.first_clause_words
-            ):
-                out.append(stripped)
-                self._buf = ""
-                self._clauses_emitted += 1
-            elif len(stripped) >= self.max_clause_chars and ch.isspace():
-                out.append(stripped)
-                self._buf = ""
-                self._clauses_emitted += 1
+            ) or (len(stripped) >= self.max_clause_chars and ch.isspace()):
+                self._emit(out)
         return out
+
+    def _emit(self, out: list[str]) -> None:
+        stripped = self._buf.strip()
+        if stripped:
+            out.append(stripped)
+            self._clauses_emitted += 1
+        self._buf = ""
 
     def flush(self) -> str | None:
         """Flush any remaining buffered text at end-of-stream."""
         rem = self._buf.strip()
         self._buf = ""
+        self._held_delimiter = False
         return rem or None
 
 
@@ -506,10 +498,12 @@ class KokoroONNXSynthesizer:
 
     @property
     def is_available(self) -> bool:
+        """Whether both Kokoro weight files exist on disk."""
         return self.model_path.is_file() and self.voices_path.is_file()
 
     @property
     def is_loaded(self) -> bool:
+        """Whether the shared ONNX session has been initialized."""
         return self._kokoro is not None
 
     @property
@@ -517,6 +511,7 @@ class KokoroONNXSynthesizer:
         return (str(self.model_path), str(self.voices_path))
 
     def load(self) -> bool:
+        """Load the shared Kokoro session on CUDA (idempotent)."""
         with self._lock:
             if self.is_loaded:
                 return True
@@ -576,6 +571,7 @@ class KokoroONNXSynthesizer:
         return True
 
     def synthesize_pcm24k(self, text: str, *, voice: str | None = None) -> bytes:
+        """Synthesize text as prepared 24 kHz PCM16, reusing the clip cache."""
         if not self.is_loaded or not text.strip():
             return b""
         chosen_voice = (voice or self.voice or "am_michael").strip()
@@ -639,6 +635,7 @@ class InferenceEngine(ABC):
         self._active_abort_callbacks.pop(epoch, None)
 
     def is_epoch_cancelled(self, epoch: int) -> bool:
+        """Whether `cancel(epoch)` has landed, including before the stream started."""
         ev = self._cancel_events.get(epoch)
         return epoch in self._cancelled_epochs or (ev is not None and ev.is_set())
 
@@ -671,10 +668,6 @@ class InferenceEngine(ABC):
                     await res
             except Exception:
                 pass
-
-    @abstractmethod
-    async def health(self) -> dict[str, Any]:
-        """Return engine readiness, active endpoint, and local cache info."""
 
     async def prime_visual(self, jpeg: bytes) -> None:
         """Pre-fill a camera frame into the engine's prompt cache while the user is still talking.

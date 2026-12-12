@@ -27,7 +27,7 @@ from backend.core.telemetry import StageProfiler
 
 logger = logging.getLogger(__name__)
 
-# Legacy echo floor (used only when the caller has no render reference, e.g. a bare VAD-only
+# Blind echo floor (used only when the caller has no render reference, e.g. a bare VAD-only
 # client): mic RMS tracked while the agent speaks. It rises slowly (time constant ~1.6 s at
 # 32 ms frames) so sustained echo raises it but a short burst of the user's own voice barely
 # does. It falls slowly too (~3 s): a syllabic pause in the agent's own speech is not a quiet
@@ -300,6 +300,7 @@ class BargeInController:
 
     @property
     def agent_speaking(self) -> bool:
+        """Whether reply audio is playing and barge-in is armed."""
         return self._agent_speaking
 
     @property
@@ -308,6 +309,7 @@ class BargeInController:
         return self._echo_coupling
 
     def set_agent_speaking(self, speaking: bool) -> None:
+        """Arm or disarm the onset gate when playback starts or ends."""
         was_speaking = self._agent_speaking
         self._agent_speaking = bool(speaking)
         if self._agent_speaking:
@@ -367,8 +369,8 @@ class BargeInController:
         `reference_rms` is the reply level the server believes explains this frame's echo (from
         `EchoReferenceTracker`): a finite level when the reply is playing, 0.0 in a reply gap,
         `+inf` while the render is active but its echo cannot be in the mic yet. When it is
-        supplied the controller gates candidates against the predicted echo instead of the
-        legacy blind echo floor; omit it to keep the old VAD-only behaviour.
+        supplied the controller gates candidates against the predicted echo; omit it to fall
+        back to the blind echo floor.
         """
         if self._collecting_stage2 and audio_pcm16:
             self._stage2_audio_chunks.append(audio_pcm16)
@@ -664,6 +666,7 @@ class BargeInController:
         return await self._stage2_task
 
     async def close(self) -> None:
+        """Cancel a pending Stage 2 verification task."""
         self._collecting_stage2 = False
         if self._stage2_task is not None and not self._stage2_task.done():
             self._stage2_task.cancel()

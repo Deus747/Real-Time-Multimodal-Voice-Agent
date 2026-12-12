@@ -78,11 +78,13 @@ class StageProfiler:
         self._turn_waterfalls: deque[dict[str, Any]] = deque(maxlen=100)
 
     def start_span(self, span_key: str) -> int:
+        """Start a named span and return its start timestamp in nanoseconds."""
         ts = time.perf_counter_ns()
         self._active_spans[span_key] = ts
         return ts
 
     def end_span(self, span_key: str, metric_name: str | None = None) -> float:
+        """Close a span, record its duration in ms, and return that duration."""
         end_ns = time.perf_counter_ns()
         start_ns = self._active_spans.pop(span_key, None)
         if start_ns is None:
@@ -92,9 +94,11 @@ class StageProfiler:
         return elapsed_ms
 
     def record(self, metric_name: str, value: float) -> None:
+        """Append one latency sample in milliseconds."""
         self._samples[metric_name].append(float(value))
 
     def increment(self, counter_name: str, delta: int = 1) -> int:
+        """Add to an event counter and return its new value."""
         self._counters[counter_name] += delta
         return self._counters[counter_name]
 
@@ -131,6 +135,7 @@ class StageProfiler:
         return entry
 
     def stats(self, metric_name: str) -> LatencySummary:
+        """Return count/mean/min/max/percentiles for one metric."""
         values = sorted(self._samples.get(metric_name, ()))
         if not values:
             return LatencySummary(count=0, mean=0.0, min=0.0, max=0.0, p50=0.0, p90=0.0, p95=0.0, p99=0.0)
@@ -146,6 +151,7 @@ class StageProfiler:
         )
 
     def summary(self) -> dict[str, Any]:
+        """Snapshot every metric, counter, and the last turn waterfalls."""
         metrics = {
             name: self.stats(name).to_dict()
             for name in sorted(set(self.CORE_METRICS) | set(self._samples.keys()))

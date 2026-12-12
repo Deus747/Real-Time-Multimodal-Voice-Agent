@@ -328,6 +328,7 @@ class FaceFeatureExtractor:
         mar: float,
         lip_motion_variance: float,
     ) -> MouthState:
+        """Classify mouth activity from lip motion, aperture ratio, and jaw openness."""
         if lip_motion_variance >= self.config.lip_motion_var_threshold:
             return "actively_speaking"
         # jawOpen alone is not trusted (see above): it counts only when the lips are visibly
@@ -344,6 +345,7 @@ class FaceFeatureExtractor:
         pitch: float,
         blendshapes: dict[str, float],
     ) -> GazeDirection:
+        """Classify gaze from head pose and eye-look blendshapes."""
         if abs(yaw) > 35.0 or abs(pitch) > 28.0:
             return "user_away"
 

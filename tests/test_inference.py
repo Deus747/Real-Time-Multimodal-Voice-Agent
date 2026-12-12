@@ -151,6 +151,15 @@ def test_clause_splitter_punctuation_and_comma_flushing() -> None:
     assert "Hi there Alex," in emitted[0]
     assert emitted[-1].endswith("?")
 
+    # Decimals, clock times and thousands separators stay inside one clause, whatever the token
+    # boundaries, while a sentence that ends on a number still splits there.
+    splitter = ClauseSplitter(min_clause_chars=4, min_comma_chars=12, max_clause_chars=80)
+    emitted = []
+    for tok in ["That takes 2", ".", "5 hours, so about 1,", "000 miles by 5:", "30 pm. It left at 3.", " Fine."]:
+        emitted.extend(splitter.push(tok))
+    assert emitted == ["That takes 2.5 hours,", "so about 1,000 miles by 5:30 pm.", "It left at 3.", "Fine."]
+    assert splitter.flush() is None
+
 
 def test_bracket_filter_drops_markers_across_token_splits() -> None:
     """Echoed context markers are never spoken; an unclosed long bracket is released as text."""
@@ -215,6 +224,19 @@ async def test_lfm3_vl_prompt_cache_contract_and_opener_grammar() -> None:
     )
     assert 'opener ::= "I see."' in body["grammar"]
     assert "Got it." not in body["grammar"]
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+
+    # Thinking: the turn's level maps to a reasoning budget added on top of the reply cap,
+    # and the opener grammar (which would also constrain the <think> block) is dropped.
+    budget = openers.thinking_budget(InferenceRequest(epoch=1, metadata={"thinking_level": "low"}))
+    assert budget == LLMConfig().thinking_budgets["low"] > 0
+    thinking = openers._build_body([{"role": "user", "content": "Why?"}], 60, thinking_budget=budget)
+    assert thinking["chat_template_kwargs"] == {"enable_thinking": True}
+    assert thinking["thinking_budget_tokens"] == budget
+    assert thinking["max_tokens"] == 60 + budget
+    assert "grammar" not in thinking
+    assert "stop" not in thinking
+    assert openers.thinking_budget(InferenceRequest(epoch=2, metadata={"thinking_level": "bogus"})) == 0
     await openers.close()
 
 

@@ -240,6 +240,8 @@ class SessionOrchestrator:
         self._turn_index: int = 0
         self._speaker_safe_mode: bool = False
         self._base_barge_in_mode: str = self.barge_in.sensitivity_mode
+        # Reasoning level for the LLM ("off" | a key of llm.thinking_budgets), set from the UI.
+        self._thinking_level: str = config.llm.thinking_level
         # Proactive presence turns: one absence prompt per absence, then one welcome-back.
         self._presence_hud_state: str = ""
         self._presence_watch_task: asyncio.Task[None] | None = None
@@ -268,10 +270,12 @@ class SessionOrchestrator:
         return task
 
     def set_senders(self, send_json: JsonSender, send_binary: BinarySender) -> None:
+        """Install the transport's JSON and binary senders."""
         self._send_json = send_json
         self._send_binary = send_binary
 
     async def start(self) -> None:
+        """Warm the engine, start the workers, and announce the initial state."""
         if not self._warmed_up:
             await self.engine.warmup()
             self._warmed_up = True
@@ -285,6 +289,7 @@ class SessionOrchestrator:
         await self._send_json({"type": "agent_state", "state": "IDLE"})
 
     async def handle_binary_packet(self, data: bytes) -> None:
+        """Dispatch one inbound binary WebSocket/DataChannel packet."""
         self._capture.record(data)
         if len(data) < 5:
             return
@@ -303,6 +308,7 @@ class SessionOrchestrator:
             await self.handle_audio_frame(data[5:], epoch=pkt_epoch)
 
     async def handle_json_message(self, msg: dict[str, Any]) -> None:
+        """Dispatch one inbound JSON control message."""
         msg_type = msg.get("type")
         if msg_type == "barge_in":
             epoch = int(msg.get("epoch", self.epoch_counter.current))
@@ -345,6 +351,17 @@ class SessionOrchestrator:
                     "type": "speaker_safe",
                     "enabled": self._speaker_safe_mode,
                     "barge_in": applied,
+                }
+            )
+        elif msg_type == "set_thinking_level":
+            level = str(msg.get("level", "off")).strip().lower()
+            if level in self.config.llm.thinking_budgets:
+                self._thinking_level = level
+            await self._send_json(
+                {
+                    "type": "thinking_level",
+                    "level": self._thinking_level,
+                    "budget_tokens": self.config.llm.thinking_budgets.get(self._thinking_level, 0),
                 }
             )
         elif msg_type == "start_interview":
@@ -416,9 +433,9 @@ class SessionOrchestrator:
         self._spec_epoch = max(self._spec_epoch, self.epoch_counter.current) + 1
         spec = _Speculation(epoch=self._spec_epoch, started_ns=time.perf_counter_ns())
         self._spec = spec
-        spec.task = self._spawn_task(self._run_speculation(spec, b"".join(self._speech_chunks)))
+        spec.task = self._spawn_task(self._run_speculation(spec))
 
-    async def _run_speculation(self, spec: _Speculation, audio: bytes) -> None:
+    async def _run_speculation(self, spec: _Speculation) -> None:
         try:
             # Skipped if the user resumed speaking (or a newer pause took over) while queued
             transcript, spec.extent = await asyncio.to_thread(self.asr.transcribe_extent, lambda: spec.cancelled)
@@ -426,7 +443,6 @@ class SessionOrchestrator:
                 spec.request = self._build_turn_request(
                     epoch=spec.epoch,
                     user_transcript=transcript,
-                    user_audio_pcm16=audio,
                 )
             spec.transcript = transcript
         finally:
@@ -474,6 +490,7 @@ class SessionOrchestrator:
         self._pre_roll_pcm.clear()
 
     async def handle_audio_frame(self, pcm16_bytes: bytes, *, epoch: int = 0) -> None:
+        """Run one 32 ms mic frame through VAD, barge-in, turn buffering, and ASR."""
         if self._closed or not pcm16_bytes:
             return
 
@@ -846,6 +863,7 @@ class SessionOrchestrator:
         is_rgb: bool = False,
         capture_ts_ms: float | None = None,
     ) -> None:
+        """Queue the freshest camera frame for the vision worker (latest frame wins)."""
         if self._closed:
             return
         received_ns = time.perf_counter_ns()
@@ -1028,9 +1046,8 @@ class SessionOrchestrator:
     ) -> tuple[np.ndarray | None, bool, FaceStateEvent | None, dict[str, float]]:
         """Decode the JPEG once and run MediaPipe landmarks on the decoded frame.
 
-        The frame filter used to run first and both consumers shared the decode; the decode is
-        still shared, but landmarks now go out before the slower filter so the pose the camera
-        overlay draws is not held back by keyframe selection.
+        The decoded frame is reused by the keyframe filter, which runs afterwards so the pose
+        the camera overlay draws is not held back by keyframe selection.
         """
         timings: dict[str, float] = {"decode": 0.0, "face": 0.0}
         bgr = frame_data
@@ -1373,7 +1390,6 @@ class SessionOrchestrator:
             request = self._build_turn_request(
                 epoch=epoch,
                 user_transcript=user_transcript,
-                user_audio_pcm16=user_audio_pcm16,
             )
         request.metadata["proactive"] = proactive
         if not proactive:
@@ -1423,7 +1439,6 @@ class SessionOrchestrator:
         *,
         epoch: int,
         user_transcript: str,
-        user_audio_pcm16: bytes,
     ) -> InferenceRequest:
         """Snapshot context into a request without mutating turn state (safe for speculation).
 
@@ -1441,14 +1456,12 @@ class SessionOrchestrator:
             keyframes = (keyframes + [freshest])[-self.config.vision.max_keyframes :]
         return InferenceRequest(
             epoch=epoch,
-            user_audio_pcm16=user_audio_pcm16,
             user_transcript=user_transcript,
             keyframes_jpeg=keyframes,
             face_state_summary=self.context.get_face_state_summary(),
             speaker_state_summary=self.context.get_speaker_state_summary(),
             conversation_history=history[1:],
             system_prompt=history[0]["content"],
-            sample_rate=self.config.audio.input_sample_rate,
             metadata={
                 "visual_changed": visual_changed,
                 "turn_index": turn_index,
@@ -1458,6 +1471,7 @@ class SessionOrchestrator:
                 "keyframe_ns": time.perf_counter_ns(),
                 # Client capture time of the image in keyframes_jpeg[-1] (None without a stamp).
                 "frame_ts_ms": self._latest_frame_ts_ms or None,
+                "thinking_level": self._thinking_level,
             },
         )
 
@@ -1724,6 +1738,7 @@ class SessionOrchestrator:
                         speculation=speculation,
                         image_attached=bool(request.metadata.get("image_attached")),
                         proactive=bool(request.metadata.get("proactive")),
+                        thinking=self._thinking_turn(request),
                         first_audio_ns=first_audio_ns,
                     )
 
@@ -1764,11 +1779,17 @@ class SessionOrchestrator:
                     speculation=speculation,
                     image_attached=bool(request.metadata.get("image_attached")),
                     proactive=bool(request.metadata.get("proactive")),
+                    thinking=self._thinking_turn(request),
                     first_audio_ns=first_audio_ns,
                 )
             if self.epoch_counter.is_valid(epoch):
                 await self._send_json({"type": "stream_end", "epoch": epoch})
                 self._spawn_task(self._finish_after_playback(epoch))
+
+    def _thinking_turn(self, request: InferenceRequest) -> bool:
+        """True when the turn's request carried a non-zero reasoning budget."""
+        level = request.metadata.get("thinking_level", "off")
+        return self.config.llm.thinking_budgets.get(level, 0) > 0
 
     async def _report_turn_latency(
         self,
@@ -1782,6 +1803,7 @@ class SessionOrchestrator:
         speculation: _Speculation | None,
         image_attached: bool = False,
         proactive: bool = False,
+        thinking: bool = False,
         first_audio_ns: int | None = None,
     ) -> None:
         """Record TTFAB = last user speech frame -> first agent audio byte sent.
@@ -1789,7 +1811,9 @@ class SessionOrchestrator:
         Turns that sent a camera image to the LLM are also tracked separately
         (`ttfab_image_ms` / `ttfab_text_ms`): image encoding adds a fixed cost that a single
         mixed percentile would hide. Proactive (agent-initiated) turns have no user speech
-        end, so they are reported with `proactive: true` and excluded from TTFAB.
+        end, so they are reported with `proactive: true` and excluded from TTFAB. Turns with
+        thinking enabled spend a user-chosen reasoning budget before speaking, so they go to
+        `ttfab_thinking_ms` instead of the pipeline's TTFAB percentiles.
 
         `vlm_ttft_ms` is the model's own first generated clause (`llm_text_first_clause_ms`);
         the pre-rolled opener's audio latency is reported separately as `opener_ms`, so the
@@ -1847,7 +1871,8 @@ class SessionOrchestrator:
             return
         logger.info(
             "[TURN] ttfab=%.1fms eou=%.1fms asr=%.1fms llm_first_clause=%.1fms "
-            "opener=%.1fms tts_first=%.1fms launch_to_audio=%.1fms speculative=%s image=%s spec=%s",
+            "opener=%.1fms tts_first=%.1fms launch_to_audio=%.1fms speculative=%s image=%s "
+            "thinking=%s spec=%s",
             ttfab_ms,
             eou_ms,
             asr_ms,
@@ -1857,19 +1882,23 @@ class SessionOrchestrator:
             launch_to_audio_ms,
             speculative,
             image_attached,
+            thinking,
             spec_fields,
         )
-        self.profiler.record("ttfab_image_ms" if image_attached else "ttfab_text_ms", ttfab_ms)
         self.profiler.record("asr_ms", asr_ms)
-        self.profiler.record("launch_to_audio_ms", launch_to_audio_ms)
-        self.profiler.record_turn_waterfall(
-            epoch=epoch,
-            vad_ms=vad_ms,
-            eou_ms=eou_ms,
-            vlm_ttft_ms=vlm_ms,
-            tts_ttfa_ms=tts_ms,
-            ttfab_ms=ttfab_ms,
-        )
+        if thinking:
+            self.profiler.record("ttfab_thinking_ms", ttfab_ms)
+        else:
+            self.profiler.record("ttfab_image_ms" if image_attached else "ttfab_text_ms", ttfab_ms)
+            self.profiler.record("launch_to_audio_ms", launch_to_audio_ms)
+            self.profiler.record_turn_waterfall(
+                epoch=epoch,
+                vad_ms=vad_ms,
+                eou_ms=eou_ms,
+                vlm_ttft_ms=vlm_ms,
+                tts_ttfa_ms=tts_ms,
+                ttfab_ms=ttfab_ms,
+            )
         await self._send_json(
             {
                 "type": "telemetry",
@@ -1884,6 +1913,7 @@ class SessionOrchestrator:
                 "ttfab_ms": round(ttfab_ms, 2),
                 "speculative": speculative,
                 "image_attached": image_attached,
+                "thinking": thinking,
                 "proactive": proactive,
                 **spec_fields,
                 "summary": self.profiler.summary(),
@@ -1909,6 +1939,7 @@ class SessionOrchestrator:
         self._active_inference_epoch = None
 
     async def close(self) -> None:
+        """Cancel every background task and release the capture and engine resources."""
         self._closed = True
         self._video_event.set()
         spec_task = self._cancel_speculation()

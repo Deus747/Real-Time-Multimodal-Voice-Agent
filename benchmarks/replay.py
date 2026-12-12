@@ -2,7 +2,8 @@
 
 Feeds packets into `SessionOrchestrator.handle_binary_packet` exactly as the browser does: audio
 is 16 kHz PCM16 mono in 32 ms frames paced on the wall clock, camera JPEGs are 384x384 at
-~4.5 fps with the binary video header from the wire contract. Two sources are supported:
+~4.5 fps with the timestamped binary video header from the wire contract. Two sources are
+supported:
 
 - a local video file (e.g. a YouTube download): audio and video are decoded with PyAV, the video
   is sampled at 4.5 fps and resized to 384x384
@@ -32,7 +33,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import inspect
 import json
 import re
 import struct
@@ -91,18 +91,7 @@ _SILENCE_FRAME = bytes(FRAME_SAMPLES * 2)
 _AUDIO_HEADER = struct.Struct("<BI")
 
 
-def _video_header() -> tuple[struct.Struct, bool]:
-    """The video wire header the running session parses (`<BId` once VisionLag lands it)."""
-    try:
-        params = inspect.signature(SessionOrchestrator.handle_video_frame).parameters
-    except (TypeError, ValueError):
-        return struct.Struct("<BI"), False
-    if "capture_ts_ms" in params:
-        return struct.Struct("<BId"), True
-    return struct.Struct("<BI"), False
-
-
-_VIDEO_HEADER, _VIDEO_HAS_TIMESTAMP = _video_header()
+_VIDEO_HEADER = struct.Struct("<BId")
 
 
 def audio_packet(pcm16: bytes, epoch: int) -> bytes:
@@ -110,9 +99,8 @@ def audio_packet(pcm16: bytes, epoch: int) -> bytes:
 
 
 def video_packet(jpeg: bytes, epoch: int) -> bytes:
-    if _VIDEO_HAS_TIMESTAMP:
-        return _VIDEO_HEADER.pack(MSG_VIDEO_IN, epoch, time.time() * 1000.0) + jpeg
-    return _VIDEO_HEADER.pack(MSG_VIDEO_IN, epoch) + jpeg
+    """Pack a timestamped camera packet exactly as the browser sends it."""
+    return _VIDEO_HEADER.pack(MSG_VIDEO_IN, epoch, time.time() * 1000.0) + jpeg
 
 
 @dataclass(slots=True)

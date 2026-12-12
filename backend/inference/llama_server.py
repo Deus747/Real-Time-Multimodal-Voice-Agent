@@ -46,6 +46,7 @@ def server_root(base_url: str) -> str:
 
 
 async def llama_server_healthy(base_url: str, timeout_s: float = 1.0) -> bool:
+    """Return whether the server's /health endpoint answers 200 within the timeout."""
     try:
         async with httpx.AsyncClient(timeout=timeout_s) as client:
             resp = await client.get(f"{server_root(base_url)}/health")
@@ -78,7 +79,9 @@ def server_args(bin_path: Path, cfg: LLMConfig) -> list[str]:
         "--parallel", str(cfg.parallel),
         "--n-gpu-layers", str(cfg.n_gpu_layers),
         "--flash-attn", "on",
-        "--reasoning", "off",
+        # Thinking is decided per request (chat_template_kwargs.enable_thinking plus
+        # thinking_budget_tokens), so the server keeps the template's reasoning support.
+        "--reasoning", "auto",
         "--jinja",
         # All layers live on the GPU: two non-polling CPU threads leave the cores to VAD,
         # Smart Turn, ASR decoding and TTS in the voice-agent process.

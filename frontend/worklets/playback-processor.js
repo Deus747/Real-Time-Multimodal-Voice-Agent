@@ -1,7 +1,7 @@
 /**
  * 24kHz PCM ring-buffer playback AudioWorkletProcessor.
  * - Continuous fractional-phase linear resampling from 24000 Hz -> globalThis.sampleRate.
- * - 60ms jitter pre-buffer per epoch to eliminate inter-clause choppiness.
+ * - 24ms jitter pre-buffer per epoch to eliminate inter-clause choppiness.
  * - Tracks exact played_samples -> played_ms per active epoch.
  * - Drops zombie chunks whose epoch !== activeEpoch.
  * - Supports <3ms soft linear ramp-down flush on barge-in.
@@ -47,9 +47,7 @@ class PlaybackProcessor extends AudioWorkletProcessor {
       if (!msg) return;
 
       if (msg.type === "flush") {
-        const prevEpoch = this._activeEpoch;
-        const playedMs = (this._playedSourceSamples / this._sourceRate) * 1000.0;
-        const newEpoch = typeof msg.epoch === "number" ? msg.epoch : prevEpoch + 1;
+        const newEpoch = typeof msg.epoch === "number" ? msg.epoch : this._activeEpoch + 1;
 
         this._activeEpoch = newEpoch;
         this._readPtr = 0;
@@ -62,12 +60,6 @@ class PlaybackProcessor extends AudioWorkletProcessor {
         this._fadeInRemaining = 0;
         this._rampRemaining = Math.abs(this._lastOutSample) > 1e-4 ? this._rampSamplesTotal : 0;
 
-        this.port.postMessage({
-          type: "flushed",
-          previousEpoch: prevEpoch,
-          epoch: newEpoch,
-          playedMs,
-        });
         return;
       }
 
@@ -173,7 +165,7 @@ class PlaybackProcessor extends AudioWorkletProcessor {
         this._lastOutSample = sample;
 
         if (this._available === 0 && !this._streamEnded) {
-          // Soft ramp on mid-stream underrun and re-engage 60ms jitter buffer
+          // Soft ramp on mid-stream underrun and re-engage the 24ms jitter buffer
           this._buffering = true;
           this._fracPos = 0;
           if (Math.abs(this._lastOutSample) > 1e-4) {
@@ -195,13 +187,7 @@ class PlaybackProcessor extends AudioWorkletProcessor {
       if (this._rmsCount >= this._rmsWindowSamples) {
         const rms = Math.min(1.0, Math.sqrt(this._rmsAccum / this._rmsCount) * 2.5);
         const playedMs = (this._playedSourceSamples / this._sourceRate) * 1000.0;
-        this.port.postMessage({
-          type: "rms",
-          rms,
-          epoch: this._activeEpoch,
-          playedMs,
-          bufferedSamples: this._available,
-        });
+        this.port.postMessage({ type: "rms", rms });
         this._rmsAccum = 0;
         this._rmsCount = 0;
         this._ackCounter++;

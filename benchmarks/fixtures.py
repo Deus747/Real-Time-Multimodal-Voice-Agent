@@ -6,7 +6,6 @@ import asyncio
 import io
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any
 
 import cv2
 import numpy as np
@@ -30,14 +29,7 @@ class SpeakerClipSet:
     speaker_a_enroll: bytes
     speaker_a_test: bytes
     speaker_b_test: bytes
-    silence_500ms: bytes
     source: str
-
-
-def generate_silence_pcm16(duration_ms: int, sample_rate: int = 16000) -> bytes:
-    """Return mono Int16 silence bytes of exact duration."""
-    n = max(1, int(round(sample_rate * (duration_ms / 1000.0))))
-    return np.zeros(n, dtype="<i2").tobytes()
 
 
 def _synthetic_voice_16k(text: str, f0_hz: float) -> bytes:
@@ -59,7 +51,6 @@ def generate_speaker_clips() -> SpeakerClipSet:
     """Generate 16kHz speech clips using local Kokoro TTS (two distinct voices) or fallback."""
     model_path = MODELS_DIR / "tts" / "kokoro-v1.0.onnx"
     voices_path = MODELS_DIR / "tts" / "voices-v1.0.bin"
-    silence = generate_silence_pcm16(500, 16000)
 
     if model_path.is_file() and voices_path.is_file():
         try:
@@ -85,7 +76,6 @@ def generate_speaker_clips() -> SpeakerClipSet:
                     "Excuse me, someone else in the room is talking in the background right now.",
                     "am_michael",
                 ),
-                silence_500ms=silence,
                 source="kokoro_onnx",
             )
         except Exception:
@@ -95,7 +85,6 @@ def generate_speaker_clips() -> SpeakerClipSet:
         speaker_a_enroll=_synthetic_voice_16k("hello assistant testing continuity", f0_hz=185.0),
         speaker_a_test=_synthetic_voice_16k("what object am i holding now", f0_hz=188.0),
         speaker_b_test=_synthetic_voice_16k("someone else talking background", f0_hz=105.0),
-        silence_500ms=silence,
         source="synthetic_harmonic",
     )
 
@@ -155,7 +144,7 @@ def generate_scene_change_sequence(
 
     frames: list[np.ndarray] = []
     change_indices: list[int] = []
-    for scene_idx, base in enumerate(scenes):
+    for base in scenes:
         change_indices.append(len(frames))
         for _ in range(n_static_per_scene):
             noise = rng.integers(-1, 2, size=base.shape, dtype=np.int16)
@@ -222,14 +211,6 @@ class ScriptedEngine(InferenceEngine):
 
     async def warmup(self) -> None:
         return None
-
-    async def health(self) -> dict[str, Any]:
-        return {
-            "engine": self.name,
-            "ready": True,
-            "chunk_duration_ms": self.chunk_duration_ms,
-            "duration_ms": self.duration_ms,
-        }
 
     async def synthesize_greeting(self, text: str, epoch: int = 0) -> AsyncIterator[AudioOutputChunk]:
         async for chunk in self.stream_response(InferenceRequest(epoch=epoch, user_transcript=text)):

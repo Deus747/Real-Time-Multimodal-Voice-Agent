@@ -6,9 +6,6 @@ Drives the real `SessionOrchestrator` video path in-process with browser-like JP
     client capture -> receive (queue) -> JPEG decode -> MediaPipe (face_state) -> frame filter -> send
 
 The wire format is the browser one: `<BId` (type 0x02, epoch, client capture ts in ms) + JPEG.
-`--legacy-header` sends the old 5-byte `<BI` header so the same script can measure a checkout
-that predates the timestamped header (the timestamp is then approximated from the send clock).
-
 Run from the repo root, wrapped in the GPU lock because the session loads Parakeet/MediaPipe:
 
     flock .scratch/gpu.lock .venv/Scripts/python.exe -m benchmarks.vision_lag --frames 60
@@ -43,15 +40,6 @@ SEND_INTERVAL_S = 0.22  # matches the browser's 220 ms frame pump
 FRAME_SIDE = 384
 JPEG_QUALITY = 68
 
-MODEL_PATHS = (
-    ("vad", "silero_model"),
-    ("speaker_id", "model_path"),
-    ("turn_detector", "model_path"),
-    ("asr", "model_dir"),
-    ("vision", "mobileclip_model"),
-    ("vision", "face_landmarker_model"),
-)
-
 
 class _NullEngine(InferenceEngine):
     """No-op inference engine: this benchmark only exercises the vision path."""
@@ -71,15 +59,6 @@ class _NullEngine(InferenceEngine):
                 yield AudioOutputChunk(epoch=request.epoch)
 
         return _empty()
-
-    async def health(self) -> dict[str, Any]:
-        return {"ready": True}
-
-
-def _remap_models(config: Any, models_root: Path) -> None:
-    """Point model paths at another checkout's weights (ovnfs checkouts start without them)."""
-    for section, attr in MODEL_PATHS:
-        setattr(getattr(config, section), attr, str(models_root / getattr(getattr(config, section), attr).split("models/")[-1]))
 
 
 def load_frames(max_frames: int) -> list[bytes]:
@@ -255,9 +234,6 @@ class Recorder:
 
 async def measure(args: argparse.Namespace) -> None:
     config = load_config()
-    if args.models_root:
-        _remap_models(config, Path(args.models_root))
-
     recorder = Recorder()
 
     async def send_json(msg: dict[str, Any]) -> None:
@@ -280,7 +256,7 @@ async def measure(args: argparse.Namespace) -> None:
         await session.handle_json_message({"type": "set_overlay", "geometry": False})
     await asyncio.sleep(0.2)  # let the video worker enter its wait loop
 
-    header_fmt = "<BI" if args.legacy_header else "<BId"
+    header_fmt = "<BId"
     start = time.perf_counter()
     for idx, jpeg in enumerate(frames):
         due = start + idx * SEND_INTERVAL_S
@@ -289,10 +265,7 @@ async def measure(args: argparse.Namespace) -> None:
             await asyncio.sleep(delay)
         capture_wall_ms = time.time() * 1000.0
         recorder.received_perf_ns = time.perf_counter_ns()
-        if args.legacy_header:
-            packet = struct.pack(header_fmt, MSG_VIDEO_IN, 0) + jpeg
-        else:
-            packet = struct.pack(header_fmt, MSG_VIDEO_IN, 0, capture_wall_ms) + jpeg
+        packet = struct.pack(header_fmt, MSG_VIDEO_IN, 0, capture_wall_ms) + jpeg
         recorder.on_sent(capture_wall_ms)
         await session.handle_binary_packet(packet)
         if idx + 1 == args.warmup:
@@ -300,16 +273,14 @@ async def measure(args: argparse.Namespace) -> None:
             session.profiler._samples.clear()  # type: ignore[attr-defined]
     await asyncio.sleep(1.0)  # drain the last frame
 
-    request = session._build_turn_request(
-        epoch=0, user_transcript="freshest frame check", user_audio_pcm16=b""
-    )
+    request = session._build_turn_request(epoch=0, user_transcript="freshest frame check")
     freshest_ok = bool(request.keyframes_jpeg) and request.keyframes_jpeg[-1] == frames[-1]
     summary = session.profiler.summary()["metrics"]
     await session.close()
 
     measured = args.frames
     print(f"\nvision lag breakdown — {measured} frames at {SEND_INTERVAL_S * 1000:.0f} ms spacing")
-    print(f"wire header: {'legacy <BI (5 B)' if args.legacy_header else 'timestamped <BId (13 B)'}")
+    print("wire header: timestamped <BId (13 B)")
     print("-" * 78)
     for label, values in (
         ("camera -> face_state (echo)", recorder.lag_echo_ms),
@@ -339,8 +310,6 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--frames", type=int, default=60, help="measured frames (default 60)")
     parser.add_argument("--warmup", type=int, default=10, help="warm-up frames (default 10)")
-    parser.add_argument("--models-root", default="", help="models/ directory of another checkout")
-    parser.add_argument("--legacy-header", action="store_true", help="send the old 5-byte video header")
     parser.add_argument(
         "--no-overlay-geometry",
         action="store_true",

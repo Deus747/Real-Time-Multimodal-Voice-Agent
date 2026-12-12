@@ -92,7 +92,7 @@ Presence is a per-session rule layer over the face events. `PresenceTracker.obse
 
 ### 3.1 Camera path and capture timestamp
 
-The browser encodes each camera frame synchronously (10–14 ms) before sending it; the previous canvas `toBlob` path used a background encoder pool that starved for about 400 ms under model load and put camera → `face_state` at 528 ms P50. The pose is now sent before the keyframe filter, so presence and overlay do not wait on vision gating. Video packets carry the client capture timestamp, and the session records `vision_transport_ms` and `vision_lag_ms` from it, which makes the full camera-to-overlay latency observable in the HUD instead of only the server-side processing time.
+The browser encodes each camera frame synchronously (10–14 ms) before sending it; canvas `toBlob` would use a background encoder pool that starves for about 400 ms under model load and put camera → `face_state` at 528 ms P50. The pose is sent before the keyframe filter, so presence and overlay do not wait on vision gating. Video packets carry the client capture timestamp, and the session records `vision_transport_ms` and `vision_lag_ms` from it, which makes the full camera-to-overlay latency observable in the HUD instead of only the server-side processing time.
 
 ## 4. Barge-in
 
@@ -180,6 +180,7 @@ Client → server:
 | `playback_ack` | `epoch`, `played_ms` | Playback cursor used for exact truncation |
 | `set_barge_in_sensitivity` | `mode`: `strict`, `balanced`, `fast` | Applies an onset/threshold preset live |
 | `set_speaker_safe` | `enabled` | Forces the strict preset and suppresses acoustic-only triggers when no face is visible |
+| `set_thinking_level` | `level`: `off`, `low`, `medium`, `high` | Sets the per-request reasoning budget for the session's next turns |
 
 Server → client:
 
@@ -194,11 +195,12 @@ Server → client:
 | `face_state` | `face_present`, `gaze_direction`, `yaw`, `pitch`, `roll`, `mouth_state`, `jaw_open`, `mar`, `lip_motion_energy`, `context_tag`, `bbox`, eye/iris/nose/mouth geometry | Face overlay, gaze tracking and mouth cues |
 | `keyframe` | `frame_id`, `jpeg_b64`, `dhash_distance`, `ssim_score`, `drop_rate_pct`, `token_savings_pct`, `frames_kept`, `frames_received` | Keyframe strip and filter KPIs |
 | `barge_in` | Stage 1: `stage`, `epoch`, `previous_epoch`, `played_ms`, `reason`, `cutoff_latency_ms`, `suppressed_false_barge_in`. Stage 2 adds `speaker_status`, `speaker_score` | Cutoff and verification |
-| `telemetry` | `vad_ms`, `eou_ms`, `asr_ms`, `vlm_ttft_ms`, `opener_ms`, `llm_first_token_ms`, `tts_ttfa_ms`, `launch_to_audio_ms`, `ttfab_ms`, `speculative`, `image_attached`, optional `spec_start_ms`/`spec_asr_ms`, `summary`; proactive turns set `proactive: true` and omit `ttfab_ms` | Per-turn waterfall plus rolling summary |
+| `telemetry` | `vad_ms`, `eou_ms`, `asr_ms`, `vlm_ttft_ms`, `opener_ms`, `llm_first_token_ms`, `tts_ttfa_ms`, `launch_to_audio_ms`, `ttfab_ms`, `speculative`, `image_attached`, `thinking`, optional `spec_start_ms`/`spec_asr_ms`, `summary`; proactive turns set `proactive: true` and omit `ttfab_ms`; thinking turns go to `ttfab_thinking_ms` instead of the TTFAB percentiles | Per-turn waterfall plus rolling summary |
 | `presence` | `state`: `looking`, `looking_away`, `absent`; `event`, `present`, `looking_at_camera`, `absent_for_s`, `away_for_s` | Presence badge and proactive-turn state |
 | `stream_end` | `epoch` | No more audio for this epoch |
 | `barge_in_sensitivity` | `mode`, `onset_frames_required`, `barge_in_vad_threshold`, `barge_in_rms_threshold`, `speaker_safe` | Confirms the applied preset |
 | `speaker_safe` | `enabled`, `barge_in` | Confirms speaker-safe state |
+| `thinking_level` | `level`, `budget_tokens` | Confirms the applied thinking level |
 
 `telemetry.summary` is the `StageProfiler` snapshot: `metrics.<name>` contains `count`, `mean`, `min`, `max`, `p50`, `p90`, `p95`, `p99`; `counters` holds event counts; `recent_waterfalls` holds the last ten per-turn entries. `ttfab_ms` is recorded in `ttfab_text_ms` or `ttfab_image_ms` as well, so the HUD can show the two series separately. `opener_ms` is the cost of the pre-synthesized opener that supplied the first audio byte; `vlm_ttft_ms` is the model's first generated clause, so the two are never conflated. `vision_lag_ms` and `vision_transport_ms` come from the video packet's capture timestamp. `counters` include `presence_left_view`, `presence_returned`, `presence_looked_away`, `presence_looked_back` and `proactive_turns`.
 
@@ -229,6 +231,7 @@ Server → client:
 | `vision.max_keyframes` | `3` | Keyframe ring-buffer bound |
 | `vision.scene_change_similarity` / `vision.image_refresh_s` | `0.85` / `30.0` | Re-attach an image when its MobileCLIP cosine to the last image sent falls below 0.85, or the sent image is older than 30 s |
 | `barge_in.onset_frames_required` / `stage2_verify_delay_ms` | `4` / `350` | Balanced preset timing; presets override the onset count |
+| `llm.thinking_level` / `thinking_budgets` | `off` / `64`, `192`, `512` tokens | Optional reasoning before the reply; switchable per session from the UI |
 | `context.reply_openers` | 5 phrases | Pre-synthesized at startup; the grammar forces one, and the previous opener is excluded when the model chooses |
 | `context.max_turns` / `max_context_chars` | `48` / `16000` | Trimmed in blocks to half to preserve prompt-prefix reuse |
 | `asr.segment_pause_ms` / `asr.max_segment_s` | `320` / `10.0` | Freeze the transcript at a turn-ending pause; bound every decode for continuous talkers |

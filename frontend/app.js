@@ -5,6 +5,8 @@
  *   camera panel whose frames and audio are fed through the same capture paths.
  * - 16 kHz capture AudioWorklet, 24 kHz playback AudioWorklet with epoch-aware
  *   barge-in flush and playback acknowledgements.
+ * - Settings: transport, input source, barge-in sensitivity, speaker-safe mode and the
+ *   per-session thinking level.
  * - Telemetry HUD: face/gaze/mouth chips, frame filter, per-turn waterfall and
  *   session percentiles from the backend `telemetry` summaries.
  */
@@ -40,6 +42,7 @@
   const btnClearLog = $("btn-clear-log");
   const transportSelect = $("transport-select");
   const bargeInSelect = $("barge-in-select");
+  const thinkingSelect = $("thinking-select");
   const speakerSafeToggle = $("speaker-safe-toggle");
   const settingsDetails = $("settings");
   const sourceSelect = $("source-select");
@@ -109,6 +112,8 @@
   const statTtfabN = $("stat-ttfab-n");
   const statTtfabText = $("stat-ttfab-text");
   const statTtfabImage = $("stat-ttfab-image");
+  const statTtfabThinking = $("stat-ttfab-thinking");
+  const waterfallThinkingTag = $("waterfall-thinking-tag");
   const statBargeN = $("stat-barge-n");
   const kpiSuppressed = $("kpi-suppressed");
   const kpiLastCutoff = $("kpi-last-cutoff");
@@ -1438,12 +1443,14 @@
     valTtfab.classList.toggle("is-warn", hasTtfab && ttfab >= TTFAB_TARGET_MS);
 
     waterfallImageTag.classList.toggle("hidden", !data.image_attached);
+    waterfallThinkingTag.classList.toggle("hidden", !data.thinking);
 
     const metrics = data.summary && data.summary.metrics;
     const ttfabEntry = statEntry(metrics, "ttfab_ms");
     const bargeEntry = statEntry(metrics, "barge_in_cutoff_ms");
     const textEntry = statEntry(metrics, "ttfab_text_ms");
     const imageEntry = statEntry(metrics, "ttfab_image_ms");
+    const thinkingEntry = statEntry(metrics, "ttfab_thinking_ms");
 
     statTtfabN.textContent = `n = ${ttfabEntry.count}`;
     setStat("stat-ttfab-p50", ttfabEntry, "p50", true);
@@ -1451,6 +1458,8 @@
     setStat("stat-ttfab-p95", ttfabEntry, "p95");
     statTtfabText.textContent = formatSplit("Voice-only", textEntry);
     statTtfabImage.textContent = formatSplit("With image", imageEntry);
+    statTtfabThinking.textContent = formatSplit("Thinking", thinkingEntry);
+    statTtfabThinking.classList.toggle("hidden", !thinkingEntry.count);
 
     statBargeN.textContent = `n = ${bargeEntry.count}`;
     setStat("stat-barge-p50", bargeEntry, "p50");
@@ -1483,6 +1492,7 @@
 
       sendJsonControl({ type: "set_barge_in_sensitivity", mode: bargeInSelect.value });
       sendJsonControl({ type: "set_speaker_safe", enabled: Boolean(speakerSafeToggle.checked) });
+      sendJsonControl({ type: "set_thinking_level", level: thinkingSelect.value });
       sendJsonControl({ type: "set_overlay", geometry: document.visibilityState === "visible" });
       startVideoFramePump();
       sendJsonControl({ type: "start_interview" }); // agent greets automatically
@@ -1661,6 +1671,10 @@
 
   bargeInSelect.addEventListener("change", () => {
     if (connected) sendJsonControl({ type: "set_barge_in_sensitivity", mode: bargeInSelect.value });
+  });
+
+  thinkingSelect.addEventListener("change", () => {
+    if (connected) sendJsonControl({ type: "set_thinking_level", level: thinkingSelect.value });
   });
 
   speakerSafeToggle.addEventListener("change", () => {

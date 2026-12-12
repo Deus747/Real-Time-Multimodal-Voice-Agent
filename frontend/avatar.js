@@ -321,6 +321,5 @@
     requestAnimationFrame(drawFrame);
   }
 
-  window.AvatarRigActive = true;
   requestAnimationFrame(drawFrame);
 })();

@@ -128,8 +128,6 @@ telemetry:
   history_size: 500
 
 server:
-  host: "127.0.0.1"
-  port: 8000
   cors_origins:
     - "*"
 
@@ -159,6 +157,10 @@ llm:
   # Speak the pre-synthesized opener audio immediately while the model generates the rest;
   # the grammar forces that opener, so the words heard match the transcript exactly.
   pre_roll_openers: true
+  # Reasoning before the reply ("thinking"): token budget per level, 0 = off. Switchable from
+  # the UI per session; every budget token is decoded before the first spoken word.
+  thinking_level: "off"
+  thinking_budgets: { "off": 0, low: 64, medium: 192, high: 512 }
   # A dead or stalled auto-started llama-server is restarted by the engine watchdog.
   request_timeout_s: 30.0
   first_token_timeout_s: 4.0

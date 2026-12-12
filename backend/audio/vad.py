@@ -41,10 +41,8 @@ class VoiceActivityDetector:
         self.state: VADState = "IDLE"
         self._agent_speaking: bool = False
         self._consecutive_speech_frames: int = 0
-        self._speech_start_ms: float = 0.0
         self._speech_duration_ms: float = 0.0
         self._silence_duration_ms: float = 0.0
-        self._elapsed_ms: float = 0.0
 
         self._load_model()
 
@@ -63,6 +61,7 @@ class VoiceActivityDetector:
         self.reset_states()
 
     def reset_states(self) -> None:
+        """Reset the hysteresis state and Silero's recurrent state."""
         self.state = "AGENT_SPEAKING" if self._agent_speaking else "IDLE"
         self._consecutive_speech_frames = 0
         self._speech_duration_ms = 0.0
@@ -71,6 +70,7 @@ class VoiceActivityDetector:
         self._context = np.zeros((1, self._context_size), dtype=np.float32)
 
     def set_agent_speaking(self, speaking: bool) -> None:
+        """Tell the detector whether reply audio is playing."""
         self._agent_speaking = bool(speaking)
         if speaking and self.state == "IDLE":
             self.state = "AGENT_SPEAKING"
@@ -78,6 +78,7 @@ class VoiceActivityDetector:
             self.state = "IDLE"
 
     def mark_interrupted(self) -> None:
+        """Mark a barge-in: the agent is no longer speaking."""
         self._agent_speaking = False
         self.state = "INTERRUPTED"
 
@@ -94,10 +95,8 @@ class VoiceActivityDetector:
             is_speech=is_speech,
             probability=round(float(prob), 4),
             state=self.state,
-            speech_start_ms=self._speech_start_ms,
             speech_duration_ms=self._speech_duration_ms,
             silence_duration_ms=self._silence_duration_ms,
-            backend=self.backend,
             latency_ms=latency_ms,
         )
 
@@ -139,7 +138,6 @@ class VoiceActivityDetector:
         return max(0.0, min(1.0, prob))
 
     def _update_state_machine(self, prob: float) -> bool:
-        self._elapsed_ms += self.frame_duration_ms
         is_active = prob >= self.config.threshold
         # A lower release threshold bridges the low-confidence dips inside natural speech, so
         # the utterance does not fragment into alternating speech/silence frames.
@@ -152,9 +150,6 @@ class VoiceActivityDetector:
                 # Require a couple of consecutive active frames to reject single-frame transients
                 if self._consecutive_speech_frames >= self.config.min_speech_frames:
                     self.state = "USER_SPEAKING"
-                    self._speech_start_ms = self._elapsed_ms - (
-                        self._consecutive_speech_frames * self.frame_duration_ms
-                    )
                     self._speech_duration_ms = self._consecutive_speech_frames * self.frame_duration_ms
                     return True
                 return False

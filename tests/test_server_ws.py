@@ -133,7 +133,7 @@ def test_websocket_stream_av_and_barge_in_truncation() -> None:
                 if "bytes" in raw and raw["bytes"]:
                     buf = raw["bytes"]
                     assert buf[0] == 0x11
-                    ep, start_ms, end_ms = struct.unpack("<Iff", buf[1:13])
+                    ep, _start_ms, end_ms = struct.unpack("<Iff", buf[1:13])
                     turn_epoch = ep
                     last_end_ms = end_ms
                     audio_chunks += 1

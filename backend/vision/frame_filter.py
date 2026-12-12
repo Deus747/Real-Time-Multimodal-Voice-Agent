@@ -142,7 +142,6 @@ class DynamicVisualBuffer:
         start_ns = time.perf_counter_ns()
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         dhash_int = self.compute_dhash(gray)
-        dhash_hex = f"{dhash_int:016x}"
         timings["triage"] = (time.perf_counter_ns() - start_ns) / 1e6
 
         if self._last_kept_gray is None or self._last_kept_dhash is None:
@@ -150,11 +149,8 @@ class DynamicVisualBuffer:
                 bgr=bgr,
                 gray=gray,
                 dhash_int=dhash_int,
-                dhash_hex=dhash_hex,
                 dhash_dist=64,
                 ssim_score=0.0,
-                motion_energy=1.0,
-                semantic_sim=None,
                 epoch=epoch,
             )
 
@@ -192,11 +188,8 @@ class DynamicVisualBuffer:
             bgr=bgr,
             gray=gray,
             dhash_int=dhash_int,
-            dhash_hex=dhash_hex,
             dhash_dist=dhash_dist,
             ssim_score=ssim_score,
-            motion_energy=motion_energy,
-            semantic_sim=semantic_sim,
             semantic_emb=curr_emb,
             epoch=epoch,
         )
@@ -207,11 +200,8 @@ class DynamicVisualBuffer:
         bgr: np.ndarray,
         gray: np.ndarray,
         dhash_int: int,
-        dhash_hex: str,
         dhash_dist: int,
         ssim_score: float,
-        motion_energy: float,
-        semantic_sim: float | None,
         epoch: int,
         semantic_emb: np.ndarray | None = None,
     ) -> KeyframeEvent:
@@ -240,13 +230,9 @@ class DynamicVisualBuffer:
             jpeg_bytes=jpeg_bytes,
             width=self.config.frame_width,
             height=self.config.frame_height,
-            dhash_hex=dhash_hex,
             dhash_distance=dhash_dist,
             ssim_score=round(float(ssim_score), 4),
-            motion_energy=round(float(motion_energy), 4),
-            semantic_similarity=(round(float(semantic_sim), 4) if semantic_sim is not None else None),
             embedding=self._last_kept_embedding,
-            estimated_tokens=self.config.kept_tokens_per_frame,
             drop_rate_pct=round(self.drop_rate_pct, 2),
             token_savings_pct=round(self.token_savings_pct, 2),
             timestamp_ns=time.perf_counter_ns(),

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from typing import Any
 
 import numpy as np
 
@@ -43,9 +42,6 @@ class ScriptedEngine(InferenceEngine):
 
     async def warmup(self) -> None:
         return None
-
-    async def health(self) -> dict[str, Any]:
-        return {"engine": self.name, "status": "ready"}
 
     async def _stream_text(self, epoch: int, text: str) -> AsyncIterator[AudioOutputChunk]:
         cancel_event = self._ensure_epoch_state(epoch)

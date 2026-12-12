@@ -43,11 +43,15 @@ def resolve_repo_path(path_str: str | Path) -> Path:
 
 
 class AudioConfig(BaseModel):
+    """Input audio format."""
+
     input_sample_rate: int = 16000
     frame_samples: int = 512
 
 
 class VADConfig(BaseModel):
+    """Silero VAD thresholds and hysteresis."""
+
     silero_model: str = "models/vad/silero_vad.onnx"
     threshold: float = 0.50
     neg_threshold: float = 0.35
@@ -56,6 +60,8 @@ class VADConfig(BaseModel):
 
 
 class SpeakerIDConfig(BaseModel):
+    """Voiceprint continuity model and thresholds."""
+
     enabled: bool = True
     model_path: str = "models/speaker/3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx"
     enroll_min_ms: int = 600
@@ -66,6 +72,8 @@ class SpeakerIDConfig(BaseModel):
 
 
 class TurnDetectorConfig(BaseModel):
+    """Smart Turn end-of-turn model and visual silence thresholds."""
+
     enabled: bool = True
     model_path: str = "models/turn/smart_turn_v3_gpu.onnx"
     eou_threshold: float = 0.50
@@ -81,6 +89,8 @@ class TurnDetectorConfig(BaseModel):
 
 
 class ASRConfig(BaseModel):
+    """Parakeet streaming ASR and bounded-decode settings."""
+
     model_dir: str = "models/asr/parakeet-tdt-0.6b-v2-onnx"
     bucket_s: float = 1.0
     warmup_max_s: float = 20.0
@@ -102,6 +112,8 @@ class SpeculationConfig(BaseModel):
 
 
 class VisionConfig(BaseModel):
+    """Camera keyframe filtering and face-feature thresholds."""
+
     frame_width: int = 384
     frame_height: int = 384
     dhash_threshold: int = 6
@@ -123,6 +135,8 @@ class VisionConfig(BaseModel):
 
 
 class BargeInConfig(BaseModel):
+    """Two-stage barge-in onset gate."""
+
     enabled: bool = True
     # Balanced-preset onset gate: 3 qualifying frames within the last 5. Strict/fast presets
     # override it at runtime; this is the only configured default.
@@ -150,6 +164,8 @@ class PresenceConfig(BaseModel):
 
 
 class ContextConfig(BaseModel):
+    """Conversation history bounds and the agent persona."""
+
     max_turns: int = 48
     max_context_chars: int = 16000
     # A persona and a direction, not a script (see config/default.yaml, which overrides this).
@@ -227,7 +243,15 @@ class LLMConfig(BaseModel):
     # Play the pre-synthesized opener audio immediately instead of waiting for the model to
     # generate the same words; the grammar still forces that opener so the transcript matches.
     pre_roll_openers: bool = True
-    # Per-request robustness: connect + first token, then the maximum gap between tokens.
+    # Optional reasoning before the spoken reply. Each level is a per-request token budget for
+    # the model's <think> block (0 = off); the UI can switch levels live. Thinking happens
+    # before the first spoken word, so a budget of N tokens adds up to ~N x 10 ms to TTFAB.
+    thinking_level: str = "off"
+    thinking_budgets: dict[str, int] = Field(
+        default_factory=lambda: {"off": 0, "low": 64, "medium": 192, "high": 512}
+    )
+    # Per-request robustness: whole-request deadline, first token, then the maximum gap
+    # between tokens.
     request_timeout_s: float = 30.0
     first_token_timeout_s: float = 4.0
     stall_timeout_s: float = 6.0
@@ -251,16 +275,20 @@ class TTSConfig(BaseModel):
 
 
 class TelemetryConfig(BaseModel):
+    """In-app latency history size."""
+
     history_size: int = 500
 
 
 class ServerConfig(BaseModel):
-    host: str = "127.0.0.1"
-    port: int = 8000
+    """CORS policy for the FastAPI app."""
+
     cors_origins: list[str] = Field(default_factory=lambda: ["*"])
 
 
 class AppConfig(BaseModel):
+    """Root configuration loaded from config/default.yaml."""
+
     audio: AudioConfig = Field(default_factory=AudioConfig)
     vad: VADConfig = Field(default_factory=VADConfig)
     speaker_id: SpeakerIDConfig = Field(default_factory=SpeakerIDConfig)
@@ -277,6 +305,7 @@ class AppConfig(BaseModel):
     server: ServerConfig = Field(default_factory=ServerConfig)
 
     def resolve_path(self, relative_path: str | Path) -> Path:
+        """Resolve a repo-relative path against REPO_ROOT."""
         return resolve_repo_path(relative_path)
 
 

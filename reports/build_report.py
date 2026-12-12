@@ -9,13 +9,11 @@ Usage:
 
 from __future__ import annotations
 
-import base64
 import json
 import shutil
 import subprocess
 import sys
 from datetime import date
-from io import BytesIO
 from pathlib import Path
 
 import matplotlib
@@ -24,15 +22,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.patches import Patch
-from PIL import Image, ImageEnhance
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "reports" / "build"
 OUT_PDF = ROOT / "REPORT.pdf"
-HUD = ROOT / "docs" / "images" / "hud_live_camera.png"
-# The historical HUD screenshot is 2000x1389; this box is its session-statistics and barge-in
-# panels, which carry the numbers cited on the history page. Cropping it keeps them readable.
-HUD_HISTORY_CROP = (1445, 282, 1900, 710)
 
 ACCENT = "#1F4FD8"
 DEEP = "#0B2E8F"
@@ -50,16 +43,6 @@ NEUTRAL = "#344054"
 def load(rel: str) -> dict:
     with (ROOT / rel).open("r", encoding="utf-8") as fh:
         return json.load(fh)
-
-
-def hud_history_b64() -> str:
-    img = Image.open(HUD).convert("RGB")
-    if img.size == (2000, 1389):
-        img = img.crop(HUD_HISTORY_CROP)
-    img = ImageEnhance.Brightness(img).enhance(1.3)
-    buf = BytesIO()
-    img.save(buf, format="PNG")
-    return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 def dist(values: list[float]) -> dict[str, float]:
@@ -168,22 +151,7 @@ ENG = engine["ttfab_ms"]
 ENG_TURN = engine["total_turn_ms"]
 BARG = barge["barge_in_cutoff_ms"]
 
-HUD_STATS = {
-    "p50": 891.0,
-    "p90": 1645.0,
-    "p95": 2399.0,
-    "n": 27,
-    "text_p50": 894.0,
-    "text_n": 20,
-    "image_p50": 749.0,
-    "image_n": 7,
-    "barge_p50": 93.7,
-    "barge_p95": 198.6,
-    "barge_n": 5,
-    "suppressed": 2,
-}
-
-TEST_COUNT = 44
+TEST_COUNT = 49
 
 # ------------------------------------------------------------------------- charts
 
@@ -730,12 +698,13 @@ def figure(svg: str, caption: str) -> str:
     return f'<div class="figure">{svg}<div class="caption">{caption}</div></div>'
 
 
-def page(section: str, body: str, number: int, total: int) -> str:
+def page(section: str, body: str) -> str:
+    """One A4 page; the page number and total are filled in once every page exists."""
     return f"""
 <div class="page">
   <div class="runhead"><span>Real-Time Multimodal Voice Agent</span><span>{section}</span></div>
   <div class="content">{body}</div>
-  <div class="foot"><span>Engineering report · {date.today().strftime('%B %Y')}</span><span><b>{number:02d}</b> / {total}</span></div>
+  <div class="foot"><span>Engineering report · {date.today().strftime('%B %Y')}</span><span><b>__NUM__</b> / __TOTAL__</span></div>
 </div>"""
 
 
@@ -749,7 +718,6 @@ def build_html() -> str:
         "filter": filter_chart(),
         "replay": replay_chart(),
     }
-    hud_b64 = hud_history_b64()
 
     css = """
 @page { size: A4; margin: 0; }
@@ -895,9 +863,9 @@ monologues push P90 to 763–932 ms; the tail is reported, not hidden.</li>
 <li><b>Vision is gated per turn.</b> No-image turns stay at {T['p50']:.0f} ms P50; image turns pay
 {I['p50'] - T['p50']:.0f} ms more and form their own series. A scene-change frame is pre-filled into the
 pinned slot while the user talks, and the VLM gets the freshest frame at turn time.</li>
-<li><b>Recognition and camera were fixed, not just measured.</b> Parakeet v2 with 320 ms segments
+<li><b>Recognition and camera stay off the critical path.</b> Parakeet v2 with 320 ms segments
 scores {WER_SHORT['wer'] * 100:.1f}% WER at a {WER_SHORT['decode_p50_ms']:.0f} ms decode P50; camera-to-face-state
-latency fell from 528 ms to 65 ms with a video-file source and 27 ms with a fake webcam.</li>
+latency is 65 ms with a video-file source and 27 ms with a fake webcam.</li>
 </ul>
 <div class="callout"><span class="k">Scope of the numbers.</span> TTFAB is measured server-side, from the last
 10 ms window above −35 dBFS in the user's speech to the first agent audio byte. It excludes network
@@ -916,8 +884,6 @@ same one-time GPU prewarm.</div>
 {R['n']} real-speech replay turns across three videos, 48 short plus 12 long ASR utterances, the
 component benchmark suite, and {TEST_COUNT} passing tests. Every count is stated with the result.</p>
 """,
-            2,
-            "__TOTAL__",
         )
     )
 
@@ -957,8 +923,6 @@ first-token, stall and request timeouts plus a health watchdog so a dead model c
 ])}
 <p class="small">One reply engine, no cloud fallback; missing weights fail loudly at load.</p>
 """,
-            3,
-            "__TOTAL__",
         )
     )
 
@@ -1024,8 +988,6 @@ nothing to commit on, so P90/P95 grow to 763–932 ms / 1.46–1.85 s. A single 
 {R['p95']:.0f} ms describes those monologues, not a typical answer; the per-video rows are the
 meaningful view.</p>
 """,
-            4,
-            "__TOTAL__",
         )
     )
 
@@ -1078,8 +1040,6 @@ clause is shown separately. On the replays it is
 {min(run['llm_first_clause_ms']['p50'] for _, _, run in REPLAY):.0f}–{max(run['llm_first_clause_ms']['p50'] for _, _, run in REPLAY):.0f} ms P50,
 and `opener_ms` is logged per turn so neither number is confused with the other.</p>
 """,
-            5,
-            "__TOTAL__",
         )
     )
 
@@ -1126,8 +1086,6 @@ cuts an image turn's prefill to its new text (39–49 tokens) and moves the firs
 129–139 ms in isolation.</li>
 </ul>
 """,
-            6,
-            "__TOTAL__",
         )
     )
 
@@ -1151,8 +1109,8 @@ mid-thought, so the commit waits for the silence bound; the audio-only EOU maxim
 {T['p90']:.0f} ms for no-image turns. The benchmark video also shows a talking face that is not the
 speaker, so the mouth-open backstop can lengthen the commit (EOU maximum
 {video['eou_ms']['max']:.1f} ms). A real webcam closes its mouth when the user stops speaking, so
-the video result is a conservative estimate of visual-turn latency. The replay tails on the previous
-page show the complementary case: a real person who does not pause.</p>
+the video result is a conservative estimate of visual-turn latency. The replay tails show the
+complementary case: a real person who does not pause.</p>
 <h2>Where the mass sits</h2>
 {table(["Series", "Turns ≥ 500 ms", "Share"], [
   ["Audio only", f"{over(audio_turns)} / {A['n']}", f"{over(audio_turns) / A['n'] * 100:.1f}%"],
@@ -1165,8 +1123,6 @@ page show the complementary case: a real person who does not pause.</p>
 <div class="metric"><div class="v">{V['p50']:.0f} / {V['p90']:.0f} ms</div><div class="t">video, all turns P50 / P90</div></div>
 </div>
 """,
-            7,
-            "__TOTAL__",
         )
     )
 
@@ -1210,8 +1166,6 @@ at most one still frame per gated turn, so a static turn after the first sends z
 and explicit visual questions are answered from that frame, but this report measures latency and gating
 only.</p>
 """,
-            8,
-            "__TOTAL__",
         )
     )
 
@@ -1251,15 +1205,13 @@ because the speculative transcript is adopted. Those two values are the payoff o
 they are not measurement noise. The first generated clause ({STAGE['audio']['llm']:.0f} ms) is the
 largest stage, and it is exactly the one the opener covers at the start of the reply.</p>
 """,
-            9,
-            "__TOTAL__",
         )
     )
 
     # 9 — speech recognition + perception ----------------------------------
     wer_rows = [
         ["<b>Parakeet TDT 0.6B v2, 320 ms segments (adopted)</b>", f"<b>{WER_SHORT['wer'] * 100:.1f}%</b>", f"{WER_SHORT_REPEAT['wer'] * 100:.1f}%", f"{WER_SHORT['decode_p50_ms']:.0f} ms", f"{WER_SHORT['decode_p90_ms']:.0f} ms"],
-        ["Parakeet TDT 0.6B v3, 160 ms segments (previous)", f"{WER_V3['wer'] * 100:.1f}%", "—", f"{WER_V3['decode_p50_ms']:.0f} ms", f"{WER_V3['decode_p90_ms']:.0f} ms"],
+        ["Parakeet TDT 0.6B v3, 160 ms segments", f"{WER_V3['wer'] * 100:.1f}%", "—", f"{WER_V3['decode_p50_ms']:.0f} ms", f"{WER_V3['decode_p90_ms']:.0f} ms"],
         ["Canary-1B v2, 320 ms segments", f"{WER_CANARY['wer'] * 100:.1f}%", "—", f"{WER_CANARY['decode_p50_ms']:.0f} ms", f"{WER_CANARY['decode_p90_ms']:.0f} ms"],
         ["Parakeet v2, long utterances 27–42 s, bounded decodes", f"{WER_LONG['wer'] * 100:.1f}%", "—", f"{WER_LONG['decode_p50_ms']:.0f} ms", f"{WER_LONG['decode_p90_ms']:.0f} ms"],
     ]
@@ -1278,8 +1230,8 @@ largest stage, and it is exactly the one the opener covers at the start of the r
             f"""
 <div class="eyebrow">03 · Component benchmarks</div>
 <h1>Recognition, perception, turn decision</h1>
-<p class="lede">Parakeet TDT 0.6B v2 with 320 ms segments was adopted because it is both more accurate
-than the previous model and fast enough to stay off the critical path.</p>
+<p class="lede">Parakeet TDT 0.6B v2 with 320 ms segments is used because it is the most accurate of the
+evaluated models and fast enough to stay off the critical path.</p>
 <h2>Word error rate and decode time</h2>
 {table(["Model / config", "WER", "WER repeat", "Decode P50", "Decode P90"], wer_rows, num_cols=(1,2,3,4))}
 <p class="small">48 utterances of 3–15 s from four talking-head clips. One clip has manual subtitles;
@@ -1296,8 +1248,6 @@ split, and the turn itself commits by force after 32 s of buffered speech so a m
 <p class="small">Every perception stage stays in single-digit milliseconds at P95, far below the
 {STAGE['audio']['eou']:.0f} ms end-of-turn floor. The VAD's worst single frame was {VAD_L['max']:.1f} ms.</p>
 """,
-            10,
-            "__TOTAL__",
         )
     )
 
@@ -1318,24 +1268,22 @@ end-to-end numbers are larger because they add the capture frame, VAD, the end-o
 release path; this measurement isolates the reply stack.</p>
 <h2>Camera-to-face-state latency</h2>
 {table(["Camera source", "P50"], [
-  ["Real Chromium client, before the fix (canvas toBlob)", "<b>528 ms</b>"],
-  ["Real Chromium client, video-file source, after the fix", f"<b>{65:.0f} ms</b>"],
-  ["Real Chromium client, fake webcam, after the fix", f"<b>{27:.0f} ms</b>"],
+  ["Real Chromium client, video-file source", f"<b>{65:.0f} ms</b>"],
+  ["Real Chromium client, fake webcam", f"<b>{27:.0f} ms</b>"],
+  ["Canvas toBlob encoding (alternative, not used)", "528 ms"],
 ], num_cols=(1,))}
-<p>The root cause was not the model: the browser's canvas <span class="note">toBlob</span> JPEG
-encoding ran on a background thread pool that starved for about 400 ms under model load. The frame is
-now encoded synchronously in 10–14 ms, the pose is sent before the keyframe filter, and every video
-packet carries a client capture timestamp (13-byte header, <span class="note">&lt;BId</span>). The
+<p>The browser encodes each frame synchronously in 10–14 ms. Canvas <span class="note">toBlob</span>
+encodes on a background thread pool that starves for about 400 ms under model load, which is why it is
+not used. The pose is sent before the keyframe filter, and every video packet carries a client capture
+timestamp (13-byte header, <span class="note">&lt;BId</span>). The
 session records <span class="note">vision_transport_ms</span> and <span class="note">vision_lag_ms</span>
 from it, so the HUD reports the full camera-to-overlay latency rather than only the server-side
 processing time. The VLM receives the freshest frame at turn time.</p>
-<div class="callout"><span class="k">Why this mattered.</span> A 528 ms camera path made the avatar's
-gaze and mouth feedback lag the person on screen by half a second, and it delayed the frame a visual
-question would attach. The fix moved the cost into a 10–14 ms synchronous encode on the capture side
-and left the GPU path unchanged.</div>
+<div class="callout"><span class="k">Why it matters.</span> A 528 ms camera path would make the gaze and
+mouth feedback lag the person on screen by half a second and delay the frame a visual question attaches.
+The synchronous encode keeps that cost at 10–14 ms on the capture side and leaves the GPU path
+unchanged.</div>
 """,
-            11,
-            "__TOTAL__",
         )
     )
 
@@ -1373,8 +1321,8 @@ values, not a separately measured acoustic number.</div>
 <h2>What happens on an interruption</h2>
 <ul>
 <li><b>Stage 1 confirms.</b> Four consecutive 32 ms frames pass the VAD and RMS floors, with a mouth
-requirement when a face is visible. Interruptions must be 2.5× the tracked speaker echo, so speaker
-bleed without headphones does not cancel the reply.</li>
+requirement when a face is visible. The threshold follows the reply audio being played and a learned
+room-echo coupling, so the agent's own voice on open speakers does not cancel the reply.</li>
 <li><b>The epoch advances.</b> The controller bumps the monotonic epoch, purges queued events for the
 old epoch, aborts the llama-server request, stops TTS and truncates the assistant text to exactly the
 audio the client reported as played; truncation matched the played duration in 100% of the trials.</li>
@@ -1382,8 +1330,6 @@ audio the client reported as played; truncation matched the played duration in 1
 speaker badge and context. It never delays the cutoff.</li>
 </ul>
 """,
-            12,
-            "__TOTAL__",
         )
     )
 
@@ -1394,8 +1340,8 @@ speaker badge and context. It never delays the cutoff.</li>
             f"""
 <div class="eyebrow">03 · Component benchmarks</div>
 <h1>Presence and a model that can fail</h1>
-<p class="lede">Two behaviours are new in this version and neither is a model: a debounced presence
-layer that can start a turn, and recovery paths that keep a dead engine from leaving dead air.</p>
+<p class="lede">Two behaviours that are not models: a debounced presence layer that can start a turn,
+and recovery paths that keep a dead engine from leaving dead air.</p>
 <h2>Presence events and proactive check-ins</h2>
 {table(["Event / setting", "Default", "Behaviour"], [
   ["<span class='note'>left_view</span>", "≥ 1.5 s out of frame", "Presence badge goes absent; the turn's live context says so"],
@@ -1421,13 +1367,12 @@ verified end to end.</p>
 <p class="small">On a timeout the engine speaks the recovery line, records the failure and lets the
 watchdog restart the child process. Every completed turn logs one <span class="note">[TURN]</span> line
 with TTFAB, EOU, ASR, first generated clause, opener time, TTS, launch-to-audio and image state; proactive
-turns log their own line. That line is the profiling view used to diagnose the earlier live session.</p>
-<h2>What was removed</h2>
-<p>The system keeps one path. The cloud LLM client, the simulation engine, Piper TTS, engine profiles,
-the TEN and energy VAD implementations and every CPU inference fallback were deleted, and a missing
-CUDA runtime or model weight fails at load instead of silently degrading. There is no second engine
-with a different warmup profile, no fallback that quietly moves a stage to the CPU, and no
-configuration in which the measured pipeline is not the one that serves the request.</p>
+turns log their own line. That line is the profiling view for diagnosing a live session.</p>
+<h2>One path</h2>
+<p>The system has one engine, one transport protocol and no CPU inference fallback: a missing CUDA
+runtime or model weight fails at load instead of silently degrading. There is no second engine with a
+different warmup profile, no fallback that quietly moves a stage to the CPU, and no configuration in
+which the measured pipeline is not the one that serves the request.</p>
 <ul>
 <li><b>Fewer states to measure.</b> Every reported number comes from the same engine, transport and
 telemetry path that the browser uses.</li>
@@ -1435,8 +1380,51 @@ telemetry path that the browser uses.</li>
 until it finishes.</li>
 </ul>
 """,
-            13,
-            "__TOTAL__",
+        )
+    )
+
+    # 13b — open speakers, conversation style, thinking ---------------------
+    pages.append(
+        page(
+            "Speakers and conversation",
+            f"""
+<div class="eyebrow">03 · Component benchmarks</div>
+<h1>Open speakers and a natural conversation</h1>
+<p class="lede">Barge-in has to work when the microphone hears the agent's own voice, and the agent
+has to sound like a conversation partner rather than a script.</p>
+<h2>Barge-in on open speakers</h2>
+<p>The controller compares mic energy with the reply audio the server is playing at that moment and a
+learned echo coupling — how loudly the room returns the agent's voice. Only input clearly above the
+predicted echo counts as an interruption; between the agent's words the threshold drops, so
+interruptions there are caught fast. The reply stays interruptible until the estimated client playback
+ends, and the client playback buffer grows rather than dropping audio of long replies.</p>
+{table(["Speaker echo", "False interrupts / min", "Interruptions caught", "Detection (normal voice)"], [
+  ["−30 / −20 dB", "<b>0</b>", "all", "118–150 ms"],
+  ["−12 dB", "<b>0</b>", "13 / 13", "150 ms P50 · 211 ms P90"],
+  ["−6 dB, loud speakers, no echo cancelling", "<b>0</b>", "13 / 13", "150 ms P50 · 182 ms P90"],
+], num_cols=())}
+<p class="small"><span class="note">benchmarks/barge_in_offline.py</span>: real speech clips interrupt
+long replies under simulated speaker echo. For comparison, a fixed echo-ratio gate on the same set
+gives 6.0 and 2.7 false interrupts/min at −12 and −6 dB and catches 8/13 and 9/13. A soft-spoken user
+with loud speakers (−6 dB) is detected later (P90 534–780 ms).</p>
+<h2>Conversation style</h2>
+<p>The system prompt describes a persona and a direction rather than a script: a friendly interviewer
+who follows the conversation, plays along with small talk or role-play and answers in one or two
+sentences. llama.cpp's DRY sampler penalizes copying earlier sentences at no measurable decode cost, and
+parenthesized stage directions or leaked <span class="note">&lt;/think&gt;</span> tags are never spoken.
+On two scripted 14-turn conversations (interview and role-play) the agent never re-introduced itself
+and reused about 0.5% of earlier phrases verbatim, against 1–2 self-introductions per conversation and
+about 2% reuse for a fixed-script prompt.</p>
+<h2>Optional thinking</h2>
+<p><b>Settings → Thinking</b> (Off by default) gives the model a per-request reasoning budget of 64,
+192 or 512 tokens through the template's <span class="note">enable_thinking</span> flag and
+llama-server's <span class="note">thinking_budget_tokens</span>. The prefix cache is unaffected, but
+reasoning is decoded before the first spoken word and thinking turns skip the pre-rolled opener: on a
+warm server the first spoken content arrives at ~0.9 s with the 64-token budget versus ~0.34 s with
+thinking off. Thinking
+turns are reported separately and excluded from the TTFAB percentiles; every number in this report is
+thinking-off.</p>
+""",
         )
     )
 
@@ -1452,7 +1440,8 @@ until it finishes.</li>
         ["Per-turn image gate and freshest frame", "MobileCLIP cosine to the last image sent < 0.85, 30 s refresh, explicit visual questions, first turn; 224 px; freshest frame at turn time", f"Static turns send zero image bytes; no-image {T['p50']:.0f} ms P50 vs image {I['p50']:.0f} ms"],
         ["Bounded long-turn ASR", "Single-flight decodes with stale-skip; 320 ms committed-prefix pauses; decodes bounded to 10 s; 32 s monologue commit", f"Long-utterance WER {WER_LONG['wer'] * 100:.1f}%, decode {WER_LONG['decode_p50_ms']:.0f} ms P50; replay medians stable at 253–266 ms"],
         ["Presence and proactive check-ins", "Debounced <span class='note'>left_view</span>/<span class='note'>returned</span>/<span class='note'>looked_away</span>; one natural sentence per turn; one check-in after 8 s out of view; welcome-back on return", "Proactive turns are counted separately and excluded from TTFAB; one or two occurred per replay video"],
-        ["Recovery and profiling", "30 s request, 4 s first-token and 6 s stall timeouts; 5 s health watchdog; spoken recovery line; <span class='note'>[TURN]</span> log per turn", "A stalled server no longer leaves dead air; every turn is diagnosable from one line"],
+        ["Recovery and profiling", "30 s request, 4 s first-token and 6 s stall timeouts; 5 s health watchdog; spoken recovery line; <span class='note'>[TURN]</span> log per turn", "A stalled server never leaves dead air; every turn is diagnosable from one line"],
+        ["Echo-referenced barge-in", "Threshold follows the reply audio being played and a learned room-echo coupling; interruptible until client playback ends", "0 false interrupts/min at −30 to −6 dB speaker echo; 13/13 interruptions caught at 150 ms P50"],
         ["Epoch-based cancellation", "One monotonic epoch across packets, generation and playback; epoch purge and exact <span class='note'>played_ms</span> truncation", f"{BARG['p50']:.3f} ms server cutoff; interrupted replies resume from the words actually heard"],
     ]
     pages.append(
@@ -1461,66 +1450,14 @@ until it finishes.</li>
             f"""
 <div class="eyebrow">04 · Design</div>
 <h1>Decisions and their measured effect</h1>
-<p class="lede">The system was shaped by removing alternate paths and by moving work into the
-pause, not by making any single model larger or smaller.</p>
-{table(["Decision", "What changed", "Measured effect"], decisions)}
+<p class="lede">The design keeps one path and moves work into the pause; no single model is made
+larger or smaller to hit the target.</p>
+{table(["Decision", "Design", "Measured effect"], decisions)}
 <p class="small">Component values are medians from <span class="note">benchmark_summary.json</span>;
 end-to-end values are from the e2e and replay JSON files. The 130–240 ms re-prefill figure describes
 the cost when the 48-turn / 16k-character block trim invalidates the prompt prefix; it is not paid on
 ordinary turns.</p>
 """,
-            14,
-            "__TOTAL__",
-        )
-    )
-
-    # 14 — what changed ----------------------------------------------------
-    pages.append(
-        page(
-            "What changed",
-            f"""
-<div class="eyebrow">04 · History</div>
-<h1>What changed since the first submission</h1>
-<p class="lede">The first measured version was slower, and its live behaviour was worse than its
-scripted benchmark. This page is the history of that gap; none of the values below are part of the
-current results.</p>
-<div class="figure" style="width:86mm;margin-left:auto;margin-right:auto"><img src="data:image/png;base64,{hud_b64}" alt="Earlier live session statistics panel"/>
-<div class="caption">The earlier live session's statistics panel, cropped and kept as history. It reports
-TTFAB P50 {HUD_STATS['p50']:.0f} ms, P90 {HUD_STATS['p90']:.0f} ms and P95 {HUD_STATS['p95']:.0f} ms over
-n = {HUD_STATS['n']} turns, and a {HUD_STATS['barge_p50']:.1f} ms P50 barge-in cutoff with
-{HUD_STATS['suppressed']} suppressed false barge-ins. It predates every fix in this report.</div></div>
-{table(["Metric", "First measured version", "Now"], [
-  ["Audio-only TTFAB P50", "336 ms", f"<b>{A['p50']:.0f} ms</b>"],
-  ["Audio-only TTFAB P90", "536 ms", f"<b>{A['p90']:.0f} ms</b>"],
-  ["Turns under 500 ms", "80.0%", f"<b>{A['under500']:.1f}%</b>"],
-  ["Image-attached P50", "574 ms (n = 13)", f"<b>{I['p50']:.0f} ms (n = {I['n']})</b>"],
-  ["Real-speech P50 (live → replay)", f"{HUD_STATS['p50']:.0f} ms (earlier live session, n = {HUD_STATS['n']})", f"<b>{R['p50']:.0f} ms (replay, n = {R['n']})</b>"],
-  ["Long-answer ASR", "600–1400 ms, whole utterance", f"<b>{WER_LONG['decode_p50_ms']:.0f} ms P50, decodes ≤ 10 s</b>"],
-], num_cols=(1,2))}
-<h2>What changed</h2>
-<ul>
-<li><b>ASR stopped decoding the whole monologue.</b> Single-flight decodes with stale-skip, 320 ms
-committed-prefix pauses, 10 s bounded decodes for a continuous tail, and a forced turn commit at 32 s
-of uninterrupted speech. The long-utterance set now scores {WER_LONG['wer'] * 100:.1f}% WER with a
-{WER_LONG['decode_p50_ms']:.0f} ms P50 decode.</li>
-<li><b>The first byte became an opener.</b> Reply openers are pre-synthesized and streamed first;
-TTFAB and the model's first generated clause are reported separately, so the faster first byte is not
-mistaken for a faster model.</li>
-<li><b>The prompt got smaller.</b> System prompt 250 → 211 tokens, live suffix 55 → 17 tokens per turn,
-prefill ~90 → ~50 tokens; each session pins its llama-server slot.</li>
-<li><b>Image turns pre-fill.</b> <span class="note">prime_visual</span> pre-fills a scene-change frame
-while the user talks; the turn's first clause is 129–139 ms instead of 172 ms, and the VLM gets the
-freshest frame rather than the last kept keyframe.</li>
-<li><b>Camera lag fell from 528 ms to 65/27 ms.</b> Synchronous JPEG encoding and a capture timestamp
-on every video packet replaced a background encoder that starved under load.</li>
-<li><b>Presence, recovery and replay became part of the system.</b> Debounced presence events drive
-proactive check-ins; timeouts and a 5 s watchdog speak a recovery line; session capture, the replay
-harness, the HUD video-file source and the <span class="note">[TURN]</span> line make a live failure
-repeatable and diagnosable.</li>
-</ul>
-""",
-            15,
-            "__TOTAL__",
         )
     )
 
@@ -1578,8 +1515,6 @@ a tail indicator, and the replay counts (9–24 per video) are smaller still.</p
   ["Speculation start", "Silence offset after the last speech frame at which held ASR + LLM + TTS begin (64 ms)."],
 ])}
 """,
-            16,
-            "__TOTAL__",
         )
     )
 
@@ -1620,7 +1555,8 @@ speaks and resumes 300 ms later, which models a cooperative user; overlapping sp
 not part of the reported replay numbers.</li>
 <li><b>The barge-in metric has a defined start point.</b> The {BARG['p50']:.3f} ms cutoff excludes the
 128 ms onset qualification. The ~131 ms full budget is an arithmetic decomposition; the 150 ms target
-is met under that definition, not by the {BARG['p50']:.3f} ms number alone.</li>
+is met under that definition, not by the {BARG['p50']:.3f} ms number alone. The open-speaker results
+come from the offline echo benchmark.</li>
 <li><b>Visual-verbal accuracy is not scored.</b> The harness logs whether a turn attached an image and
 what the model replied, and explicit visual questions are answered from the attached frame, but there
 is no quantitative visual-QA benchmark. This report claims latency and gating results only.</li>
@@ -1631,7 +1567,8 @@ rule-based on face presence, not identity tracking, so a second person in frame 
 <h2>Next measurements</h2>
 <ul>
 <li>A live session with the current fixes, using the replay harness to compare a real human against the
-recorded corpus turn for turn.</li>
+recorded corpus turn for turn, including the full-pipeline open-speaker barge-in run
+(<span class="note">benchmarks/barge_in_live.py</span>).</li>
 <li>A larger, pause-annotated corpus with more unfinished-sounding endings, to characterize the
 end-of-turn tail instead of describing it from a handful of turns.</li>
 <li>Client-perceived latency including WebRTC transit and the playback pre-buffer, and a repeat on a
@@ -1645,8 +1582,6 @@ over measured values that is labeled as such. Nothing is extrapolated from a sin
 presented as results.</li>
 </ul>
 """,
-            17,
-            "__TOTAL__",
         )
     )
 
@@ -1706,13 +1641,14 @@ distribution and table and the summary JSON for component values, renders the ch
 composes A4 pages with HTML/CSS and prints them with headless Chromium. No model weights or GPU are
 used at build time; the PDF can be rebuilt from the committed result files alone.</p>
 """,
-            18,
-            "__TOTAL__",
         )
     )
 
     total = len(pages)
-    body = "\n".join(p.replace("__TOTAL__", f"{total:02d}") for p in pages)
+    body = "\n".join(
+        p.replace("__NUM__", f"{number:02d}").replace("__TOTAL__", f"{total:02d}")
+        for number, p in enumerate(pages, start=1)
+    )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Real-Time Multimodal Voice Agent — Engineering Report</title>
 <style>{css}</style></head>

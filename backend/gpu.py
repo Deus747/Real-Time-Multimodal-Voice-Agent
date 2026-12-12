@@ -49,6 +49,7 @@ def gpu_session_options(*, host_threads: int = 1) -> Any:
 
 
 def require_cuda() -> None:
+    """Raise when onnxruntime cannot provide the CUDA execution provider."""
     import onnxruntime as ort
 
     if "CUDAExecutionProvider" not in ort.get_available_providers():

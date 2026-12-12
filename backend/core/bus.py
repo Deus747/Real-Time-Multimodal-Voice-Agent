@@ -17,7 +17,6 @@ class AsyncEventBus:
     # Topics used by the running pipeline. Any other topic is created on demand by get_queue().
     STANDARD_TOPICS = (
         "audio_out",
-        "inference_out",
         "barge_in",
         "speaker_id",
     )
@@ -31,6 +30,7 @@ class AsyncEventBus:
         self._closed = False
 
     def get_queue(self, topic: str, maxsize: int | None = None) -> asyncio.Queue[Any]:
+        """Return the queue for a topic, creating it on first use."""
         if topic not in self._queues:
             self._queues[topic] = asyncio.Queue(maxsize=maxsize or self._default_maxsize)
         return self._queues[topic]
@@ -53,7 +53,7 @@ class AsyncEventBus:
             return False
 
     def purge_stale_epoch(
-        self, active_epoch: int, topics: tuple[str, ...] = ("audio_out", "inference_out")
+        self, active_epoch: int, topics: tuple[str, ...] = ("audio_out",)
     ) -> int:
         """Drop queued items whose `.epoch` differs from active_epoch."""
         dropped = 0
@@ -84,6 +84,7 @@ class AsyncEventBus:
         return dropped
 
     def close(self) -> None:
+        """Reject new publishes and drain every queue."""
         self._closed = True
         for q in self._queues.values():
             while True:
