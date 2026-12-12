@@ -1,0 +1,334 @@
+{
+  "echo_controls": {
+    "-30dB": {
+      "echo_db": -30.0,
+      "control_seconds": 92.0,
+      "false_triggers": 0,
+      "false_triggers_per_min": 0.0,
+      "trigger_frames": []
+    },
+    "-20dB": {
+      "echo_db": -20.0,
+      "control_seconds": 92.0,
+      "false_triggers": 0,
+      "false_triggers_per_min": 0.0,
+      "trigger_frames": []
+    },
+    "-12dB": {
+      "echo_db": -12.0,
+      "control_seconds": 92.0,
+      "false_triggers": 9,
+      "false_triggers_per_min": 6.0,
+      "trigger_frames": [
+        316,
+        497,
+        974,
+        1098,
+        1833,
+        1988,
+        2293,
+        2296,
+        2635
+      ]
+    },
+    "-6dB": {
+      "echo_db": -6.0,
+      "control_seconds": 92.0,
+      "false_triggers": 4,
+      "false_triggers_per_min": 2.67,
+      "trigger_frames": [
+        308,
+        738,
+        1743,
+        2108
+      ]
+    }
+  },
+  "trials": {
+    "absent": {
+      "-30dB": {
+        "native": {
+          "detected": 12,
+          "misses": 0,
+          "false_trigger_before_onset": 1,
+          "detected_after_2_4s": 0,
+          "total": 13,
+          "count": 12,
+          "p50_ms": 118.0,
+          "p90_ms": 150.0,
+          "max_ms": 194.0
+        },
+        "soft(-6dB)": {
+          "detected": 13,
+          "misses": 0,
+          "false_trigger_before_onset": 0,
+          "detected_after_2_4s": 0,
+          "total": 13,
+          "count": 13,
+          "p50_ms": 150.0,
+          "p90_ms": 236.4,
+          "max_ms": 534.0
+        }
+      },
+      "-20dB": {
+        "native": {
+          "detected": 12,
+          "misses": 0,
+          "false_trigger_before_onset": 1,
+          "detected_after_2_4s": 0,
+          "total": 13,
+          "count": 12,
+          "p50_ms": 118.0,
+          "p90_ms": 150.0,
+          "max_ms": 194.0
+        },
+        "soft(-6dB)": {
+          "detected": 13,
+          "misses": 0,
+          "false_trigger_before_onset": 0,
+          "detected_after_2_4s": 0,
+          "total": 13,
+          "count": 13,
+          "p50_ms": 150.0,
+          "p90_ms": 210.8,
+          "max_ms": 534.0
+        }
+      },
+      "-12dB": {
+        "native": {
+          "detected": 8,
+          "misses": 0,
+          "false_trigger_before_onset": 5,
+          "detected_after_2_4s": 0,
+          "total": 13,
+          "count": 8,
+          "p50_ms": 150.0,
+          "p90_ms": 150.0,
+          "max_ms": 150.0
+        },
+        "soft(-6dB)": {
+          "detected": 2,
+          "misses": 1,
+          "false_trigger_before_onset": 10,
+          "detected_after_2_4s": 0,
+          "total": 13,
+          "count": 2,
+          "p50_ms": 183.0,
+          "p90_ms": 217.4,
+          "max_ms": 226.0
+        }
+      },
+      "-6dB": {
+        "native": {
+          "detected": 9,
+          "misses": 1,
+          "false_trigger_before_onset": 3,
+          "detected_after_2_4s": 0,
+          "total": 13,
+          "count": 9,
+          "p50_ms": 150.0,
+          "p90_ms": 236.4,
+          "max_ms": 278.0
+        },
+        "soft(-6dB)": {
+          "detected": 5,
+          "misses": 5,
+          "false_trigger_before_onset": 3,
+          "detected_after_2_4s": 0,
+          "total": 13,
+          "count": 5,
+          "p50_ms": 214.0,
+          "p90_ms": 769.2,
+          "max_ms": 1110.0
+        }
+      }
+    },
+    "active": {
+      "-30dB": {
+        "native": {
+          "detected": 13,
+          "misses": 0,
+          "false_trigger_before_onset": 0,
+          "detected_after_2_4s": 0,
+          "total": 13,
+          "count": 13,
+          "p50_ms": 118.0,
+          "p90_ms": 150.0,
+          "max_ms": 226.0
+        },
+        "soft(-6dB)": {
+          "detected": 13,
+          "misses": 0,
+          "false_trigger_before_onset": 0,
+          "detected_after_2_4s": 0,
+          "total": 13,
+          "count": 13,
+          "p50_ms": 150.0,
+          "p90_ms": 210.8,
+          "max_ms": 534.0
+        }
+      },
+      "-20dB": {
+        "native": {
+          "detected": 13,
+          "misses": 0,
+          "false_trigger_before_onset": 0,
+          "detected_after_2_4s": 0,
+          "total": 13,
+          "count": 13,
+          "p50_ms": 118.0,
+          "p90_ms": 150.0,
+          "max_ms": 162.0
+        },
+        "soft(-6dB)": {
+          "detected": 13,
+          "misses": 0,
+          "false_trigger_before_onset": 0,
+          "detected_after_2_4s": 0,
+          "total": 13,
+          "count": 13,
+          "p50_ms": 150.0,
+          "p90_ms": 210.8,
+          "max_ms": 534.0
+        }
+      },
+      "-12dB": {
+        "native": {
+          "detected": 13,
+          "misses": 0,
+          "false_trigger_before_onset": 0,
+          "detected_after_2_4s": 0,
+          "total": 13,
+          "count": 13,
+          "p50_ms": 150.0,
+          "p90_ms": 150.0,
+          "max_ms": 226.0
+        },
+        "soft(-6dB)": {
+          "detected": 12,
+          "misses": 1,
+          "false_trigger_before_onset": 0,
+          "detected_after_2_4s": 0,
+          "total": 13,
+          "count": 12,
+          "p50_ms": 166.0,
+          "p90_ms": 224.8,
+          "max_ms": 1046.0
+        }
+      },
+      "-6dB": {
+        "native": {
+          "detected": 10,
+          "misses": 3,
+          "false_trigger_before_onset": 0,
+          "detected_after_2_4s": 0,
+          "total": 13,
+          "count": 10,
+          "p50_ms": 150.0,
+          "p90_ms": 186.4,
+          "max_ms": 226.0
+        },
+        "soft(-6dB)": {
+          "detected": 8,
+          "misses": 5,
+          "false_trigger_before_onset": 0,
+          "detected_after_2_4s": 0,
+          "total": 13,
+          "count": 8,
+          "p50_ms": 214.0,
+          "p90_ms": 505.2,
+          "max_ms": 1110.0
+        }
+      }
+    }
+  },
+  "frames": 34455,
+  "label": "before",
+  "seed": 7,
+  "agent_audio_s": 310.0,
+  "clips": [
+    {
+      "video": "bMo2Rg_wNTQ",
+      "source_s": 236.12,
+      "onset_s": 0.22
+    },
+    {
+      "video": "bMo2Rg_wNTQ",
+      "source_s": 214.81,
+      "onset_s": 0.21
+    },
+    {
+      "video": "bMo2Rg_wNTQ",
+      "source_s": 198.31,
+      "onset_s": 0.21
+    },
+    {
+      "video": "DcrWVdEABq8",
+      "source_s": 231.63,
+      "onset_s": 0.23
+    },
+    {
+      "video": "DcrWVdEABq8",
+      "source_s": 162.53,
+      "onset_s": 0.21
+    },
+    {
+      "video": "DcrWVdEABq8",
+      "source_s": 331.01,
+      "onset_s": 0.21
+    },
+    {
+      "video": "DcrWVdEABq8",
+      "source_s": 167.23,
+      "onset_s": 0.21
+    },
+    {
+      "video": "DcrWVdEABq8",
+      "source_s": 127.19,
+      "onset_s": 0.21
+    },
+    {
+      "video": "iBng4nGFKu8",
+      "source_s": 272.99,
+      "onset_s": 0.21
+    },
+    {
+      "video": "iBng4nGFKu8",
+      "source_s": 99.54,
+      "onset_s": 0.21
+    },
+    {
+      "video": "iBng4nGFKu8",
+      "source_s": 253.79,
+      "onset_s": 0.37
+    },
+    {
+      "video": "iBng4nGFKu8",
+      "source_s": 122.37,
+      "onset_s": 0.21
+    },
+    {
+      "video": "iBng4nGFKu8",
+      "source_s": 152.52,
+      "onset_s": 0.21
+    }
+  ],
+  "echo_levels": {
+    "-30dB": -30.0,
+    "-20dB": -20.0,
+    "-12dB": -12.0,
+    "-6dB": -6.0
+  },
+  "user_levels": {
+    "native": 0.0,
+    "soft(-6dB)": -6.0
+  },
+  "notes": [
+    "Face features are not run from video; the 'active' mode uses a synthetic mouth_state='actively_speaking' FaceStateEvent while the user speaks and 'mouth_closed' before onset. 'absent' is the audio-only path.",
+    "Each control/trial is preceded by 2 s of unmeasured mid-reply audio so the echo floor is warm, as it is when a user interrupts an ongoing answer. The controller runs with grace_period_ms=0 so the 250 ms reply-start grace (session) does not mask detector latency.",
+    "Echo is the reply as the client plays it: delayed 120-120 ms, low-passed (~4 kHz), with a ~150 ms exponential room tail, scaled to the echo level; room noise is ~-60 dBFS Gaussian. User speech is added at native level or -6 dB.",
+    "The controller is fed the same render reference the session sends: the EchoReferenceTracker correlates the reply's 10 ms envelope with the mic RMS to recover the speaker -> mic delay (search 20-350 ms), then reports the loudest reply level within +/-40 ms of `arrival - delay`; until the delay is trusted it falls back to the loudest level of the last 300 ms. The first 300 ms of playback are blocked while no echo can be in the mic.",
+    "Baseline runs pass no reference and reproduce the pre-change blind echo-floor gate on the same audio."
+  ],
+  "elapsed_s": 163.1
+}

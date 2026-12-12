@@ -159,6 +159,10 @@ def test_bracket_filter_drops_markers_across_token_splits() -> None:
     assert " ".join(out.split()) == "Sure go on."
     long_open = "[" + "x" * 50
     assert flt.push(long_open) + flt.flush() == long_open
+    # Stage directions and leaked template tags are dropped too.
+    tokens = ["Thanks!", " (Waiting for", " the user's response)", "</th", "ink> Go", " ahead."]
+    out = "".join(flt.push(t) for t in tokens) + flt.flush()
+    assert " ".join(out.split()) == "Thanks! Go ahead."
 
 
 def test_hq_resampling_to_24k() -> None:

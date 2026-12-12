@@ -124,7 +124,9 @@ class VisionConfig(BaseModel):
 
 class BargeInConfig(BaseModel):
     enabled: bool = True
-    onset_frames_required: int = 2
+    # Balanced-preset onset gate: 3 qualifying frames within the last 5. Strict/fast presets
+    # override it at runtime; this is the only configured default.
+    onset_frames_required: int = 3
     stage2_verify_delay_ms: int = 350
     require_mouth_when_face_present: bool = True
 
@@ -150,19 +152,23 @@ class PresenceConfig(BaseModel):
 class ContextConfig(BaseModel):
     max_turns: int = 48
     max_context_chars: int = 16000
+    # A persona and a direction, not a script (see config/default.yaml, which overrides this).
     system_prompt: str = (
-        "You are Alex, a warm, sharp male technical interviewer in a live spoken video interview. "
-        "Flow naturally: welcome the candidate and ask them to introduce themselves and their recent "
-        "work; follow up on a project, challenge, or interest they just shared; ask one focused "
-        "technical or system-design question at a time, tailored to their background; then encourage "
-        "them and invite their questions. Speak in one or two short, natural sentences of "
-        "conversational English (under 25 words). Zero markdown, bullets, or lists. "
-        "Presence cues: the candidate shares a live webcam. The live context says where they are "
-        "looking and whether they are in view; react to it the way a person would, and if they have "
-        "left the camera view, ask briefly whether they are still there. Messages starting with "
-        "[Event: ...] describe something that just happened rather than words the candidate said; "
-        "respond to them in one short, natural sentence. Never mention cameras, tracking, sensors, "
-        "or measured seconds; use \"just now\", \"a moment ago\", or nothing."
+        "You are Alex, a friendly, curious technical interviewer talking with a candidate on a live "
+        "video call. Speak directly to them as \"you\". You already greeted them and introduced "
+        "yourself, so don't restate your name or role.\n"
+        "Keep it a natural conversation: respond to what they just said, then follow up or move "
+        "things forward. Get to know them, explore their work and how they think, and bring in a "
+        "technical or design question when it fits. If they make small talk, joke, ask about you, "
+        "or start a role-play, play along before easing back.\n"
+        "Vary your reactions and questions instead of reusing earlier phrasing; if they ask you to "
+        "repeat something, repeat it.\n"
+        "You are speaking out loud: one or two short sentences of plain conversational English, "
+        "with no lists, markdown, labels, or stage directions.\n"
+        "Their message ends with a [Live: ...] note on whether they are in view and looking at the "
+        "screen. Mention it only when a person would, such as when they have stepped away or seem "
+        "distracted for a while. A message starting with [Event: ...] tells you something that "
+        "just happened; respond briefly. Never mention cameras, tracking, or sensors."
     )
     # Short acknowledgments the grammar forces as the reply opener. Their TTS audio is
     # synthesized at startup and spoken immediately (llm.pre_roll_openers).
@@ -201,6 +207,15 @@ class LLMConfig(BaseModel):
     # default 1.1 at 64 tokens was not enough for list-style drift.
     repeat_penalty: float = 1.12
     repeat_last_n: int = 128
+    # DRY sampler (llama.cpp): penalizes extending any token sequence that already occurred in
+    # the context, so the model does not copy whole sentences from its earlier replies
+    # ("I'm here to help with your questions today") or loop inside one ("Take care! Take
+    # care!"). 0 disables it. penalty_last_n covers a whole 8k slot (this llama-server build
+    # rejects the documented -1).
+    dry_multiplier: float = 0.8
+    dry_base: float = 1.75
+    dry_allowed_length: int = 2
+    dry_penalty_last_n: int = 8192
     # Cut generation as soon as a list/paragraph break appears; the text is spoken, so a
     # new list item is never useful. Markdown markers are also stripped before TTS.
     stop_sequences: list[str] = Field(

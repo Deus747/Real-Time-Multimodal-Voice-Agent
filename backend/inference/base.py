@@ -293,32 +293,38 @@ def slice_pcm_into_chunks(
 
 
 class StreamingBracketFilter:
-    """Drops short [bracketed meta text] from the token stream so it is never spoken.
+    """Drops short bracketed meta text from the token stream so it is never spoken.
 
     Small models sometimes echo context markers such as "[interrupted by user]" or the
-    ~150-character "[Live context | ...]" tag. A bracket left open for more than `max_span`
-    characters is not a marker, so its text is released unchanged.
+    ~150-character "[Live: ...]" tag, add stage directions such as "(Waiting for the user's
+    response)", or leak chat-template tags such as "</think>". Spoken replies never need
+    any of these, and a reply that keeps them in history teaches the model to repeat them.
+
+    A span left open for longer than its limit is not meta text, so it is released
+    unchanged. Held text delays speech, so the limits stay short for openers that also occur
+    in normal prose ("(" and "<").
     """
 
-    def __init__(self, max_span: int = 240) -> None:
-        self.max_span = int(max_span)
+    def __init__(self, max_span: int = 240, paren_span: int = 100, tag_span: int = 24) -> None:
+        self._closers = {"[": ("]", int(max_span)), "(": (")", int(paren_span)), "<": (">", int(tag_span))}
         self._held: list[str] = []
-        self._open = False
+        self._close = ""
+        self._limit = 0
 
     def push(self, delta: str) -> str:
         out: list[str] = []
         for ch in delta:
-            if self._open:
+            if self._close:
                 self._held.append(ch)
-                if ch == "]":
+                if ch == self._close:
                     self._held.clear()
-                    self._open = False
-                elif len(self._held) > self.max_span:
+                    self._close = ""
+                elif len(self._held) > self._limit:
                     out.extend(self._held)
                     self._held.clear()
-                    self._open = False
-            elif ch == "[":
-                self._open = True
+                    self._close = ""
+            elif ch in self._closers:
+                self._close, self._limit = self._closers[ch]
                 self._held.append(ch)
             else:
                 out.append(ch)
@@ -327,7 +333,7 @@ class StreamingBracketFilter:
     def flush(self) -> str:
         rem = "".join(self._held)
         self._held.clear()
-        self._open = False
+        self._close = ""
         return rem
 
 

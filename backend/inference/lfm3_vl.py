@@ -304,6 +304,11 @@ class LFM3VLEngine(InferenceEngine):
             "repeat_penalty": self.llm.repeat_penalty,
             "repeat_last_n": self.llm.repeat_last_n,
         }
+        if self.llm.dry_multiplier > 0.0:
+            body["dry_multiplier"] = self.llm.dry_multiplier
+            body["dry_base"] = self.llm.dry_base
+            body["dry_allowed_length"] = self.llm.dry_allowed_length
+            body["dry_penalty_last_n"] = self.llm.dry_penalty_last_n
         if self.id_slot is not None:
             body["id_slot"] = self.id_slot
         if self.llm.stop_sequences:

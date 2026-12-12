@@ -31,7 +31,7 @@
   // Polite file playback mirrors the replay benchmark: resume 300 ms after the reply ends,
   // and never hold the clip longer than a reply could plausibly run.
   const FILE_PAUSE_TAIL_MS = 300;
-  const FILE_PAUSE_MAX_MS = 30000;
+  const FILE_PAUSE_MAX_MS = 60000;
 
   const $ = (id) => document.getElementById(id);
 
@@ -468,7 +468,7 @@
     if (!connected || !pauseFileToggle.checked || !videoFileReady() || webcamVideo.paused) return;
     pausedForAgent = true;
     webcamVideo.pause();
-    // Safety net: never leave a demo frozen if a reply's stream_end is lost.
+    // Safety net: never leave a demo frozen if the reply's IDLE state is lost.
     clearTimeout(pauseGuardTimer);
     pauseGuardTimer = setTimeout(() => {
       pauseGuardTimer = null;
@@ -812,8 +812,9 @@
         updateUserPartial(data);
         break;
       case "stream_end":
+        // Sending is done but playback is not: the clip resumes on agent_state IDLE, which the
+        // server sends when the reply has finished playing.
         if (playbackNode) playbackNode.port.postMessage({ type: "stream_end", epoch: data.epoch });
-        scheduleFileResume();
         break;
       case "barge_in":
         handleServerBargeIn(data);

@@ -24,7 +24,7 @@ import numpy as np
 from backend.audio.speaker_id import SpeakerContinuityTracker
 from backend.audio.turn_detector import TurnDetector
 from backend.audio.vad import VoiceActivityDetector
-from backend.barge_in.controller import BargeInController
+from backend.barge_in.controller import BargeInController, EchoReferenceTracker
 from backend.config import AppConfig, get_config
 from backend.core.bus import AsyncEventBus
 from backend.core.capture import capture_from_env
@@ -58,6 +58,18 @@ VIDEO_STALE_QUEUE_MS = 400.0
 # An interruption before this much reply audio was played means the user never heard the
 # agent: the committed utterance was only a mid-sentence pause.
 UNHEARD_REPLY_MS = 200.0
+
+# Replies are generated and sent much faster than real time, so the client is still playing
+# long after the last chunk is sent. The agent counts as speaking (barge-in armed, turn
+# detection paused) until the estimated end of client playback plus this tail, which covers
+# the playback worklet's 24 ms jitter buffer and the audio output latency.
+PLAYBACK_TAIL_S = 0.15
+OUT_BYTES_PER_S = 24000 * 2  # 24 kHz PCM16 mono
+OUT_SR = 24000
+# Barge-in reference: the known reply level reaching the speaker, as a 10 ms envelope stamped
+# with its estimated play time. EchoReferenceTracker correlates it with the mic to recover the
+# speaker -> mic delay and predicts the echo in each frame.
+REFERENCE_WINDOW_SAMPLES = OUT_SR // 100  # 10 ms
 
 # The speculative transcript normally lands ~100 ms after the pause; the EOU task must not
 # depend on the GPU forever, so it gives up and commits the best available text instead.
@@ -163,7 +175,6 @@ class SessionOrchestrator:
             barge_in_vad_threshold=0.78,
             barge_in_rms_threshold=0.022,
             grace_period_ms=250.0,
-            onset_frames_required=self.config.barge_in.onset_frames_required,
         )
         self.barge_in.register_cancel_callback(self._on_server_barge_in_cancel)
         self.barge_in.register_stage2_callback(self._on_stage2_verified)
@@ -197,6 +208,11 @@ class SessionOrchestrator:
         self._speaker_task: asyncio.Task[Any] | None = None
         self._played_ms_by_epoch: dict[int, float] = {}
         self._audio_start_ns_by_epoch: dict[int, int] = {}
+        # Estimated wall-clock end of client playback per epoch (see PLAYBACK_TAIL_S)
+        self._playback_end_ns_by_epoch: dict[int, int] = {}
+        # Reply envelope + mic RMS correlation: recovers the speaker -> mic delay and predicts
+        # the echo in every mic frame (see EchoReferenceTracker).
+        self._echo_reference = EchoReferenceTracker()
         self._inference_task: asyncio.Task[None] | None = None
         self._active_inference_epoch: int | None = None
         self._pending_video: tuple[bytes | np.ndarray, int, bool, float | None, int] | None = None
@@ -491,11 +507,17 @@ class SessionOrchestrator:
                 return
             cur_epoch = self.epoch_counter.current
             played_ms = self._played_ms(cur_epoch)
+            samples = np.frombuffer(pcm16_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+            frame_rms = float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0
+            reference_rms = self._echo_reference.reference_for_mic(
+                time.perf_counter(), frame_rms
+            )
             barge_event = await self.barge_in.process_step(
                 vad_event=vad_event,
                 face_state=self._latest_face,
                 audio_pcm16=pcm16_bytes,
                 played_ms=played_ms,
+                reference_rms=reference_rms,
             )
             if barge_event is not None:
                 self._cancel_speculation()
@@ -1161,7 +1183,8 @@ class SessionOrchestrator:
 
     async def handle_text_turn(self, text: str) -> int:
         """Start an inference turn from an explicit text prompt (useful for HUD/tests)."""
-        if self._inference_task is not None and not self._inference_task.done():
+        generating = self._inference_task is not None and not self._inference_task.done()
+        if generating or self.barge_in.agent_speaking:
             cur = self.epoch_counter.current
             await self.handle_client_barge_in(
                 epoch=cur,
@@ -1191,6 +1214,7 @@ class SessionOrchestrator:
             new_epoch = requested_new_epoch
 
         self.barge_in.set_agent_speaking(False)
+        self._reset_reference()
         self.vad.mark_interrupted()
         self._cancel_speculation()
         self._reset_asr_utterance()
@@ -1224,6 +1248,8 @@ class SessionOrchestrator:
 
     async def _on_server_barge_in_cancel(self, new_epoch: int, played_ms: float) -> None:
         target_epoch = self._active_inference_epoch if self._active_inference_epoch is not None else (new_epoch - 1)
+        # The client flushes its playback buffer on this barge-in: the reply reference is stale.
+        self._reset_reference()
         await self._cancel_active_inference(target_epoch=target_epoch)
         self.vad.mark_interrupted()
         truncated_text = self._reconcile_interruption(target_epoch, played_ms)
@@ -1354,6 +1380,7 @@ class SessionOrchestrator:
             self._interview_started = True
         self._active_inference_epoch = epoch
         self._played_ms_by_epoch[epoch] = 0.0
+        self._reset_reference()
         self._last_turn_audio = (epoch, user_audio_pcm16)
 
         # The image gate commits once the engine has built the prompt, because only then is
@@ -1501,12 +1528,12 @@ class SessionOrchestrator:
         return float(np.dot(latest, sent)) < self.config.vision.scene_change_similarity
 
     async def handle_start_interview(self) -> int:
-        """Speak Alex's warm opening interviewer greeting using the active engine's TTS."""
-        greeting = (
-            "Hi there! I'm Alex, thanks for joining me today. "
-            "To kick things off, could you introduce yourself and tell me a bit about "
-            "what you've been working on lately?"
-        )
+        """Speak Alex's opening greeting using the active engine's TTS.
+
+        It opens with small talk instead of a formal request for an introduction, so the
+        conversation can find its own way into the candidate's background.
+        """
+        greeting = "Hi, I'm Alex. Thanks for joining me today! How's your day going so far?"
         self._interview_started = True
         self._cancel_speculation()
         await self._cancel_active_inference()
@@ -1521,6 +1548,7 @@ class SessionOrchestrator:
         epoch = self.epoch_counter.next()
         self._active_inference_epoch = epoch
         self._played_ms_by_epoch[epoch] = 0.0
+        self._reset_reference()
 
         await self._send_json({"type": "epoch_sync", "epoch": epoch})
         await self._send_json({"type": "agent_state", "state": "AGENT_SPEAKING"})
@@ -1545,6 +1573,7 @@ class SessionOrchestrator:
                 )
                 if chunk.pcm24k_bytes:
                     self._audio_start_ns_by_epoch.setdefault(epoch, time.perf_counter_ns())
+                    self._track_playback(epoch, chunk.pcm24k_bytes)
                     header = struct.pack(
                         "<BIff",
                         MSG_AUDIO_OUT,
@@ -1574,10 +1603,55 @@ class SessionOrchestrator:
                 logger.warning("Greeting turn %d error: %s", epoch, exc)
         finally:
             if self.epoch_counter.is_valid(epoch):
-                self.barge_in.set_agent_speaking(False)
-                self.vad.set_agent_speaking(False)
                 await self._send_json({"type": "stream_end", "epoch": epoch})
-                await self._send_json({"type": "agent_state", "state": "IDLE"})
+                self._spawn_task(self._finish_after_playback(epoch))
+
+    def _track_playback(self, epoch: int, pcm24k: bytes) -> None:
+        """Advance the estimated client playback end and record the reply's level envelope.
+
+        Chunks queue behind each other, and a chunk that arrives after the queue ran dry starts
+        playing on arrival. Each 10 ms of reply audio is stamped with its estimated play time so
+        the per-frame barge-in reference knows how loud the reply was just before the mic frame.
+        """
+        if not pcm24k:
+            return
+        now_ns = time.perf_counter_ns()
+        start_ns = max(self._playback_end_ns_by_epoch.get(epoch, 0), now_ns)
+        duration_ns = int(len(pcm24k) / OUT_BYTES_PER_S * 1e9)
+        self._playback_end_ns_by_epoch[epoch] = start_ns + duration_ns
+        samples = np.frombuffer(pcm24k, dtype="<i2").astype(np.float32) / 32768.0
+        n_windows = samples.size // REFERENCE_WINDOW_SAMPLES
+        if n_windows == 0:
+            self._echo_reference.push_reply(
+                (start_ns + duration_ns) / 1e9, float(np.sqrt(np.mean(samples * samples)))
+            )
+            return
+        frames = samples[: n_windows * REFERENCE_WINDOW_SAMPLES].reshape(
+            n_windows, REFERENCE_WINDOW_SAMPLES
+        )
+        levels = np.sqrt(np.mean(frames * frames, axis=1))
+        step_ns = duration_ns / n_windows
+        for i, level in enumerate(levels):
+            self._echo_reference.push_reply(
+                (start_ns + (i + 1) * step_ns) / 1e9, float(level)
+            )
+
+    def _reset_reference(self) -> None:
+        """Drop the reply envelope: a flush or barge-in means it is no longer being played."""
+        self._echo_reference.reset()
+
+    async def _finish_after_playback(self, epoch: int) -> None:
+        """Disarm barge-in and report IDLE when the client has played the reply, not when the
+        last chunk was sent; a barge-in or a newer turn in the meantime invalidates the epoch."""
+        end_ns = self._playback_end_ns_by_epoch.pop(epoch, 0)
+        remaining_s = (end_ns - time.perf_counter_ns()) / 1e9 + PLAYBACK_TAIL_S if end_ns else 0.0
+        if remaining_s > 0:
+            await asyncio.sleep(remaining_s)
+        if self._closed or not self.epoch_counter.is_valid(epoch):
+            return
+        self.barge_in.set_agent_speaking(False)
+        self.vad.set_agent_speaking(False)
+        await self._send_json({"type": "agent_state", "state": "IDLE"})
 
     async def _run_inference(
         self,
@@ -1619,6 +1693,7 @@ class SessionOrchestrator:
 
                 if chunk.pcm24k_bytes:
                     audio_ns = self._audio_start_ns_by_epoch.setdefault(epoch, time.perf_counter_ns())
+                    self._track_playback(epoch, chunk.pcm24k_bytes)
                     if first_audio:
                         first_audio = False
                         first_audio_ns = audio_ns
@@ -1692,10 +1767,8 @@ class SessionOrchestrator:
                     first_audio_ns=first_audio_ns,
                 )
             if self.epoch_counter.is_valid(epoch):
-                self.barge_in.set_agent_speaking(False)
-                self.vad.set_agent_speaking(False)
                 await self._send_json({"type": "stream_end", "epoch": epoch})
-                await self._send_json({"type": "agent_state", "state": "IDLE"})
+                self._spawn_task(self._finish_after_playback(epoch))
 
     async def _report_turn_latency(
         self,

@@ -80,7 +80,8 @@ vision:
 
 barge_in:
   enabled: true
-  onset_frames_required: 4
+  # Balanced onset gate: 3 qualifying frames within 5 (~96-130 ms cutoff at 32 ms frames).
+  onset_frames_required: 3
   stage2_verify_delay_ms: 350
   require_mouth_when_face_present: true
 
@@ -102,13 +103,15 @@ context:
   # well inside one 8k llama-server slot (ctx_size 16384 / parallel 2).
   max_turns: 48
   max_context_chars: 16000
-  # Kept short on purpose: this prefix is cached in the pinned llama-server slot, and every
-  # extra sentence also buys nothing that the grammar-enforced reply openers do not.
+  # Describes a persona and a direction, not a script: a 2B model follows a step list
+  # literally (re-introducing itself, re-asking for an introduction every turn). This prefix
+  # is cached in the pinned llama-server slot, so its length costs nothing per turn.
   system_prompt: >-
-    You are Alex, a warm, sharp male technical interviewer in a live spoken video interview.
-    Flow naturally: welcome the candidate and ask them to introduce themselves and their recent work; follow up on a project, challenge, or interest they just shared; ask one focused technical or system-design question at a time, tailored to their background; then encourage them and invite their questions.
-    Speak in one or two short, natural sentences of conversational English (under 25 words). Zero markdown, bullets, or lists.
-    Presence cues: the candidate shares a live webcam. The live context says where they are looking and whether they are in view; react to it the way a person would, and if they have left the camera view, ask briefly whether they are still there. Messages starting with [Event: ...] describe something that just happened rather than words the candidate said; respond to them in one short, natural sentence. Never mention cameras, tracking, sensors, or measured seconds; use "just now", "a moment ago", or nothing.
+    You are Alex, a friendly, curious technical interviewer talking with a candidate on a live video call. Speak directly to them as "you". You already greeted them and introduced yourself, so don't restate your name or role.
+    Keep it a natural conversation: respond to what they just said, then follow up or move things forward. Get to know them, explore their work and how they think, and bring in a technical or design question when it fits. If they make small talk, joke, ask about you, or start a role-play, play along before easing back.
+    Vary your reactions and questions instead of reusing earlier phrasing; if they ask you to repeat something, repeat it.
+    You are speaking out loud: one or two short sentences of plain conversational English, with no lists, markdown, labels, or stage directions.
+    Their message ends with a [Live: ...] note on whether they are in view and looking at the screen. Mention it only when a person would, such as when they have stepped away or seem distracted for a while. A message starting with [Event: ...] tells you something that just happened; respond briefly. Never mention cameras, tracking, or sensors.
   # The engine's GBNF grammar forces one of these; the audio is pre-synthesized at startup and
   # spoken immediately (pre_roll_openers). The opener is chosen before the model sees the
   # answer, so only context-neutral acknowledgements belong here: evaluative words like
@@ -146,6 +149,9 @@ llm:
   temperature: 0.5
   repeat_penalty: 1.12 # against "I think ... I think" and list-style drift
   repeat_last_n: 128
+  # DRY: penalize copying earlier sentences ("I'm Alex, and I'm here to help...") and loops.
+  # Measured cost: within noise of the ~10 ms/token decode on a 2k-token context.
+  dry_multiplier: 0.8
   # Spoken replies never need a list or a second paragraph; stop generation there.
   stop_sequences: ["\n1.", "\n2.", "\n3.", "\n- ", "\n* ", "\n\n"]
   vision_enabled: true

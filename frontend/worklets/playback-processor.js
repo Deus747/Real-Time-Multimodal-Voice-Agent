@@ -12,7 +12,9 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     super();
     this._sourceRate = 24000;
     this._ratio = this._sourceRate / sampleRate;
-    this._ringCapacity = 240000; // 10s @ 24kHz
+    // 10 s @ 24 kHz to start; grows when a long reply arrives faster than it plays (replies
+    // are generated far faster than real time, so a 30 s answer can be buffered at once).
+    this._ringCapacity = 240000;
     this._ring = new Float32Array(this._ringCapacity);
     this._writePtr = 0;
     this._readPtr = 0;
@@ -108,13 +110,22 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     };
   }
 
+  _grow(minCapacity) {
+    const capacity = Math.max(this._ringCapacity * 2, minCapacity);
+    const ring = new Float32Array(capacity);
+    for (let i = 0; i < this._available; i++) {
+      ring[i] = this._ring[(this._readPtr + i) % this._ringCapacity];
+    }
+    this._ring = ring;
+    this._ringCapacity = capacity;
+    this._readPtr = 0;
+    this._writePtr = this._available;
+  }
+
   _pushSamples(int16) {
     const n = int16.length;
+    if (this._available + n > this._ringCapacity) this._grow(this._available + n);
     for (let i = 0; i < n; i++) {
-      if (this._available >= this._ringCapacity) {
-        this._readPtr = (this._readPtr + 1) % this._ringCapacity;
-        this._available--;
-      }
       this._ring[this._writePtr] = int16[i] / 32768.0;
       this._writePtr = (this._writePtr + 1) % this._ringCapacity;
       this._available++;

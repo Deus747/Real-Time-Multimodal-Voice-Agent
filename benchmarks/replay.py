@@ -12,7 +12,8 @@ is 16 kHz PCM16 mono in 32 ms frames paced on the wall clock, camera JPEGs are 3
 Turn-taking modes:
 
 - `polite` (default): when the agent starts sending audio, the source pauses (silence is fed,
-  the camera freezes on the last frame) and resumes where it stopped 300 ms after `stream_end`,
+  the camera freezes on the last frame) and resumes where it stopped 300 ms after the agent
+  returns to IDLE (the server's estimate of the end of client playback, not `stream_end`),
   like a real user waiting for the agent.
 - `overlap`: the source keeps talking over the agent, exercising barge-in.
 
@@ -324,7 +325,7 @@ class TurnRecorder:
         self.pending_user = ""
         self.current_epoch: int | None = None
         self.audio_started_seq = 0
-        self.stream_end_at: float | None = None
+        self.agent_done_at: float | None = None
         self.agent_active = False
         self.last_message_at = 0.0
         self.barge_ins = 0
@@ -360,27 +361,24 @@ class TurnRecorder:
                 turn = self._by_epoch.get(int(previous))
                 if turn is not None:
                     turn.barge_in = True
-            self.stream_end_at = time.perf_counter()
-            self.agent_active = False
-        elif kind == "stream_end":
-            self.stream_end_at = time.perf_counter()
+            self.agent_done_at = time.perf_counter()
             self.agent_active = False
         elif kind == "agent_state":
             state = msg.get("state")
             if state == "AGENT_SPEAKING":
                 self.agent_active = True
             elif state == "IDLE":
-                # Fallback for replies cancelled before their stream_end (barge-in).
+                # Sent when the reply has finished playing; `stream_end` only means all audio
+                # was sent, and a real user would still be listening then.
                 self.agent_active = False
-                if self.stream_end_at is None:
-                    self.stream_end_at = time.perf_counter()
+                self.agent_done_at = time.perf_counter()
 
     async def on_binary(self, payload: bytes) -> None:
         if not payload or payload[0] != MSG_AUDIO_OUT or len(payload) < 13:
             return
         self.last_message_at = time.perf_counter()
         _type, epoch, _start_ms, _end_ms = struct.unpack("<BIff", payload[:13])
-        self.stream_end_at = None
+        self.agent_done_at = None
         if epoch in self._by_epoch:
             return
         turn = Turn(epoch=epoch, agent_start_source_s=self.source_pos, user=self.pending_user)
@@ -481,7 +479,7 @@ class Replay:
                         # A barge-in/next reply took over while paused: wait for that reply too.
                         pause_seq = recorder.audio_started_seq
                         pause_started = time.perf_counter()
-                    ended = recorder.stream_end_at
+                    ended = recorder.agent_done_at
                     if ended is not None and time.perf_counter() >= ended + PAUSE_TAIL_S:
                         paused = False
                     elif time.perf_counter() - pause_started >= MAX_REPLY_WAIT_S:
@@ -508,7 +506,7 @@ class Replay:
         deadline = time.perf_counter() + MAX_REPLY_WAIT_S
         while time.perf_counter() < deadline:
             now = time.perf_counter()
-            ended = self.recorder.stream_end_at
+            ended = self.recorder.agent_done_at
             quiet = now - self.recorder.last_message_at
             if (
                 not self.recorder.agent_active

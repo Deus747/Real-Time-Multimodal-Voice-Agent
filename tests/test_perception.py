@@ -594,6 +594,184 @@ async def test_barge_in_ignores_sustained_speaker_echo_but_not_the_user() -> Non
     await controller.close()
 
 
+def _rms_frame(rms: float, seed: int, n: int = 512) -> bytes:
+    """Deterministic white-noise frame with exactly the requested RMS."""
+    rng = np.random.default_rng(seed)
+    x = rng.standard_normal(n).astype(np.float32)
+    x *= rms / float(np.sqrt(np.mean(x * x)))
+    return np.clip(np.round(x * 32767.0), -32768, 32767).astype("<i2").tobytes()
+
+
+@pytest.mark.asyncio
+async def test_barge_in_reference_gate_rejects_echo_but_catches_user() -> None:
+    """Known render level: echo at the learned coupling never fires, a user over it does."""
+    controller = BargeInController(epoch_counter=EpochCounter(initial=1), grace_period_ms=0.0)
+    controller.set_agent_speaking(True)
+    vad = VADEvent(epoch=1, is_speech=True, probability=0.96, state="USER_SPEAKING")
+    absent = FaceStateEvent(epoch=1, face_present=False, mouth_state="mouth_closed")
+    echo = _rms_frame(0.020, seed=1)  # ~1/3 of the 0.06 reference: a loud speaker
+    user = _rms_frame(0.12, seed=2)
+
+    # Three seconds of echo: the coupling is learned, and none of it ever fires even though
+    # the VAD calls the echo speech (which the legacy blind floor could not fully reject).
+    for _ in range(100):
+        assert (
+            await controller.process_step(
+                vad_event=vad, face_state=absent, audio_pcm16=echo, reference_rms=0.06
+            )
+            is None
+        )
+    assert controller.echo_coupling < 0.48  # learned down from the 0.5 prior
+    assert controller.epoch_counter.current == 1
+
+    triggered = None
+    for _ in range(5):
+        triggered = await controller.process_step(
+            vad_event=vad, face_state=absent, audio_pcm16=user, reference_rms=0.06
+        )
+        if triggered is not None:
+            break
+    assert triggered is not None
+    assert triggered.reason == "audio_only_face_absent"
+    assert triggered.epoch == 2
+    await controller.close()
+
+
+def test_echo_reference_tracker_recovers_the_speaker_mic_delay() -> None:
+    """The tracker aligns the reply envelope with the mic, so the gate can use a tight window."""
+    from backend.barge_in.controller import EchoReferenceTracker
+
+    rng = np.random.default_rng(0)
+    env = np.zeros(400, dtype=np.float64)
+    for start, length in ((10, 40), (120, 35), (240, 20), (320, 50)):
+        env[start : start + length] = rng.uniform(0.03, 0.10, size=length)
+
+    delay_s = 0.18
+    tracker = EchoReferenceTracker()
+    next_window = 0
+    refs: list[float] = []
+    for idx in range(50):  # 1.6 s of 32 ms mic frames
+        t_s = idx * 0.032
+        while next_window < env.size and (next_window + 1) * 0.01 <= t_s:
+            tracker.push_reply((next_window + 1) * 0.01, float(env[next_window]))
+            next_window += 1
+        echo_i = int(round((t_s - delay_s) / 0.01))
+        rms = float(env[echo_i]) if 0 <= echo_i < env.size else 0.0
+        refs.append(tracker.reference_for_mic(t_s, rms))
+
+    assert refs[0] == math.inf  # no echo can be in the mic during the first frames
+    assert tracker.confident
+    assert tracker.delay_s == pytest.approx(delay_s, abs=0.03)
+    assert refs[-1] > 0.0
+    # After alignment the reference tracks the loud reply level near the delay, not the whole
+    # 300 ms horizon.
+    assert refs[-1] <= float(env[: next_window].max()) + 1e-9
+
+
+def test_echo_reference_tracker_keeps_future_stamped_reply() -> None:
+    """A fast-streamed reply is stamped ahead of the mic; its early audio must stay available."""
+    from backend.barge_in.controller import EchoReferenceTracker
+
+    tracker = EchoReferenceTracker()
+    # 20 s of reply tracked in one burst (the engine sends much faster than real time).
+    for i in range(2000):
+        tracker.push_reply((i + 1) * 0.01, 0.05)
+
+    refs = [tracker.reference_for_mic(idx * 0.032, 0.02) for idx in range(40)]
+    assert refs[9] == math.inf  # still inside the 300 ms settle window
+    measured = refs[10:]
+    assert all(math.isfinite(r) and r > 0.0 for r in measured)
+
+
+@pytest.mark.asyncio
+async def test_barge_in_reference_gap_catches_interruption_immediately() -> None:
+    """Between sentences the reference is silent: only the absolute threshold applies."""
+    controller = BargeInController(epoch_counter=EpochCounter(initial=1), grace_period_ms=0.0)
+    controller.set_agent_speaking(True)
+    vad = VADEvent(epoch=1, is_speech=True, probability=0.93, state="USER_SPEAKING")
+
+    # Below the absolute threshold: not speech, however often the VAD fires.
+    for _ in range(5):
+        assert (
+            await controller.process_step(
+                vad_event=vad, audio_pcm16=_rms_frame(0.015, seed=3), reference_rms=0.0
+            )
+            is None
+        )
+
+    # A normal voice in the gap needs the balanced onset window, then fires.
+    triggers = [
+        await controller.process_step(
+            vad_event=vad, audio_pcm16=_rms_frame(0.05, seed=4), reference_rms=0.0
+        )
+        for _ in range(3)
+    ]
+    assert triggers[0] is None and triggers[1] is None
+    assert triggers[2] is not None and triggers[2].stage == 1
+    await controller.close()
+
+
+@pytest.mark.asyncio
+async def test_barge_in_reference_keeps_mouth_gate_and_onset_window() -> None:
+    controller = BargeInController(epoch_counter=EpochCounter(initial=1), grace_period_ms=0.0)
+    controller.set_agent_speaking(True)
+    vad = VADEvent(epoch=1, is_speech=True, probability=0.94, state="USER_SPEAKING")
+    silence = VADEvent(epoch=1, is_speech=False, probability=0.05, state="SILENT")
+    user = _rms_frame(0.10, seed=5)
+    closed = FaceStateEvent(
+        epoch=1, face_present=True, mouth_state="mouth_closed", lip_motion_energy=0.0
+    )
+    open_face = FaceStateEvent(
+        epoch=1,
+        face_present=True,
+        mouth_state="actively_speaking",
+        lip_motion_energy=0.01,
+        jaw_open=0.3,
+    )
+
+    # Clearly visible closed mouth still suppresses a reference-gated acoustic onset.
+    for _ in range(3):
+        assert (
+            await controller.process_step(
+                vad_event=vad, face_state=closed, audio_pcm16=user, reference_rms=0.06
+            )
+            is None
+        )
+    assert controller.suppressed_false_barge_in >= 1
+
+    await controller.process_step(
+        vad_event=silence, face_state=closed, reference_rms=0.06, audio_pcm16=bytes(1024)
+    )
+
+    # 3 of 5: two loud frames plus a dip and one more loud frame still fire.
+    assert (
+        await controller.process_step(
+            vad_event=vad, face_state=open_face, audio_pcm16=user, reference_rms=0.06
+        )
+        is None
+    )
+    assert (
+        await controller.process_step(
+            vad_event=vad, face_state=open_face, audio_pcm16=user, reference_rms=0.06
+        )
+        is None
+    )
+    assert (
+        await controller.process_step(
+            vad_event=vad,
+            face_state=open_face,
+            audio_pcm16=_rms_frame(0.005, seed=6),
+            reference_rms=0.06,
+        )
+        is None
+    )
+    event = await controller.process_step(
+        vad_event=vad, face_state=open_face, audio_pcm16=user, reference_rms=0.06
+    )
+    assert event is not None and event.reason == "av_vad_mouth_open"
+    await controller.close()
+
+
 def test_mouth_state_ignores_high_resting_jaw_open() -> None:
     """Some faces read jawOpen ~0.3 with closed lips; only parted lips count as an open mouth."""
     extractor = FaceFeatureExtractor()
@@ -606,7 +784,7 @@ def test_mouth_state_ignores_high_resting_jaw_open() -> None:
 async def test_barge_in_balanced_sensitivity_rejects_echo_and_transients() -> None:
     epoch_counter = EpochCounter(initial=1)
     controller = BargeInController(epoch_counter=epoch_counter, grace_period_ms=0.0)
-    assert controller.onset_frames_required == 4
+    assert controller.onset_frames_required == 3
     assert controller.barge_in_vad_threshold == pytest.approx(0.78)
     assert controller.barge_in_rms_threshold == pytest.approx(0.022)
 
@@ -641,7 +819,7 @@ async def test_barge_in_balanced_sensitivity_rejects_echo_and_transients() -> No
             is None
         )
 
-    # 3) 2-frame transient rejected under balanced 4-frame onset requirement
+    # 3) 2-frame transient rejected under the balanced 3-of-5 onset requirement
     for _ in range(2):
         assert (
             await controller.process_step(
@@ -663,14 +841,16 @@ async def test_barge_in_balanced_sensitivity_rejects_echo_and_transients() -> No
     assert controller.suppressed_false_barge_in >= 1
     await controller.process_step(vad_event=silence_vad, face_state=micro_face)
 
-    # 5) 4 consecutive loud open-mouth frames trigger in <150ms
+    # 5) 3 of 5 loud open-mouth frames trigger in <150ms
     t0 = time.perf_counter_ns()
     triggered = None
-    for idx in range(4):
+    for idx in range(3):
         chunk = loud_voice[idx * 1024 : (idx + 1) * 1024]
         triggered = await controller.process_step(
             vad_event=high_vad, face_state=open_face, audio_pcm16=chunk, played_ms=500.0 + idx * 32.0
         )
+        if triggered is not None:
+            break
     elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
     assert triggered is not None
     assert elapsed_ms < 150.0
