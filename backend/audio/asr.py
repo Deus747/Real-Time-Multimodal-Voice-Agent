@@ -18,6 +18,13 @@ pause as a fixed prefix (`commit_prefix`); later decodes only cover the audio af
 WER measurements on the YouTube fixtures showed that splitting at every 160 ms inter-word
 pause costs ~0.8 points (boundary words get cut), while 320 ms stays within 0.2 points of a
 single full-utterance decode and keeps the commit decode near 100 ms.
+
+A continuous talker can go tens of seconds without such a pause, so the uncommitted tail is
+also capped at `asr.max_segment_s`: `freeze_long_tail` (and every decode that could await it)
+decodes the oldest part of a longer tail in bounded chunks, splitting at the longest energy
+pause >= 120 ms when one exists (never mid-word) and at the hard limit otherwise. The frozen
+prefix is never decoded again, so no decode grows without bound and every one stays inside
+the pre-warmed buckets.
 """
 
 from __future__ import annotations
@@ -57,7 +64,17 @@ _MODEL_FILES = {
         "encoder-model.onnx.data",
     ),
 }
-TAIL_PAD_S = 0.2
+# Trailing silence so a decode never stops a few frames after a word: Parakeet can collapse a
+# whole segment to one token when its input ends mid-word (a WER artifact of bounded segments).
+TAIL_PAD_S = 0.5
+# Long-tail segmentation: energy windows examined when looking for a pause, the shortest
+# pause worth splitting on, and the level spread below the loud part of the tail that counts
+# as silence. These only apply to monologue tails longer than `max_segment_s`; ordinary turns
+# still split at `asr.segment_pause_ms` pauses.
+_PAUSE_WINDOW_S = 0.01
+_MIN_PAUSE_S = 0.12
+_PAUSE_SPREAD_DB = 22.0
+_PAUSE_FLOOR_DB = -50.0
 
 _shared_lock = threading.Lock()
 _shared_models: dict[str, Any] = {}
@@ -121,9 +138,14 @@ class StreamingASREngine:
         *,
         sample_rate: int = 16000,
         bucket_s: float = 1.0,
+        max_segment_s: float = 10.0,
     ) -> None:
         self.sample_rate = int(sample_rate)
         self.bucket_samples = max(1, int(round(bucket_s * self.sample_rate)))
+        # No single decode may cover more than this much audio (see the module docstring).
+        self.max_segment_samples = max(1, int(round(max_segment_s * self.sample_rate)))
+        self._pause_window = max(1, int(round(_PAUSE_WINDOW_S * self.sample_rate)))
+        self.min_pause_samples = max(1, int(round(_MIN_PAUSE_S * self.sample_rate)))
         self.model_dir: Path = resolve_repo_path(model_dir)
         self._model = _load_shared_model(self.model_dir)
         self._lock = threading.Lock()  # guards the audio buffer
@@ -133,6 +155,12 @@ class StreamingASREngine:
         # Transcript of the audio before the last committed mid-utterance pause
         self._prefix_text = ""
         self._prefix_samples = 0
+        # Words already decoded for a turn whose commit was abandoned because the user kept
+        # talking: they precede the (new) buffer and are always joined into later transcripts.
+        self._carry_text = ""
+        # Bumped whenever the buffer is detached/cleared: a decode queued behind the GPU lock
+        # from the previous utterance must not consume (or clear) the next one's audio.
+        self._generation = 0
 
     @property
     def backend(self) -> str:
@@ -141,6 +169,18 @@ class StreamingASREngine:
     @property
     def buffered_ms(self) -> float:
         return self._num_samples * 1000.0 / self.sample_rate
+
+    @property
+    def uncommitted_ms(self) -> float:
+        """Audio in the tail that a final decode still has to cover."""
+        with self._lock:
+            return (self._num_samples - self._prefix_samples) * 1000.0 / self.sample_rate
+
+    @property
+    def generation(self) -> int:
+        """Identity of the current utterance buffer (bumped by every detach/reset)."""
+        with self._lock:
+            return self._generation
 
     @staticmethod
     def _to_float32(pcm16: bytes | np.ndarray) -> np.ndarray:
@@ -163,13 +203,16 @@ class StreamingASREngine:
             self._chunks.append(arr)
             self._num_samples += arr.size
 
+    def _snapshot_locked(self) -> np.ndarray:
+        if not self._chunks:
+            return np.zeros(0, dtype=np.float32)
+        if len(self._chunks) > 1:
+            self._chunks = [np.concatenate(self._chunks)]
+        return self._chunks[0]
+
     def _snapshot(self) -> np.ndarray:
         with self._lock:
-            if not self._chunks:
-                return np.zeros(0, dtype=np.float32)
-            if len(self._chunks) > 1:
-                self._chunks = [np.concatenate(self._chunks)]
-            return self._chunks[0]
+            return self._snapshot_locked()
 
     def _bucketed(self, audio: np.ndarray) -> np.ndarray:
         needed = audio.size + int(TAIL_PAD_S * self.sample_rate)
@@ -184,6 +227,99 @@ class StreamingASREngine:
         text = self._model.recognize(self._bucketed(audio), sample_rate=self.sample_rate)
         return " ".join(str(text).split())
 
+    def _best_split(self, audio: np.ndarray, start: int, limit: int) -> int:
+        """Pick where to end a bounded segment of `audio[start:limit]`.
+
+        The midpoint of the longest energy pause of at least 120 ms wins (ties go to the later
+        pause, so more audio is committed per decode); without such a pause the segment ends at
+        the hard `limit`. The result is always in `(start, limit]`, so a decode can never grow
+        past `max_segment_samples`.
+        """
+        span = limit - start
+        windows = span // self._pause_window
+        if windows < 2:
+            return limit
+        samples = audio[start : start + windows * self._pause_window]
+        frames = samples.reshape(windows, self._pause_window)
+        rms = np.sqrt(np.mean(frames * frames, axis=1, dtype=np.float64))
+        level_db = 20.0 * np.log10(rms + 1e-9)
+        loud = float(np.percentile(level_db, 90))
+        silent = level_db < max(_PAUSE_FLOOR_DB, loud - _PAUSE_SPREAD_DB)
+        best_len = 0
+        best_center = 0
+        index = 0
+        while index < windows:
+            if not silent[index]:
+                index += 1
+                continue
+            end = index
+            while end < windows and silent[end]:
+                end += 1
+            length = end - index
+            if length * self._pause_window >= self.min_pause_samples and length >= best_len:
+                best_len = length
+                best_center = (index + end) // 2
+            index = end
+        if best_len == 0:
+            return limit
+        return start + best_center * self._pause_window
+
+    def _decode_bounded(self, audio: np.ndarray, start: int, end: int) -> str:
+        """Decode `audio[start:end]` in chunks of at most `max_segment_samples`."""
+        parts: list[str] = []
+        cursor = start
+        while end - cursor > self.max_segment_samples:
+            split = self._best_split(
+                audio, cursor, min(end, cursor + self.max_segment_samples)
+            )
+            text = self._decode(audio[cursor:split])
+            if text:
+                parts.append(text)
+            cursor = split
+        text = self._decode(audio[cursor:end])
+        if text:
+            parts.append(text)
+        return " ".join(parts)
+
+    def _freeze_tail_locked(self, is_stale: Callable[[], bool] | None = None) -> bool:
+        """Commit bounded prefix segments while the uncommitted tail exceeds the cap.
+
+        The caller must hold `_decode_lock`. Each segment decode covers at most
+        `max_segment_samples`, and `commit_prefix`-style bookkeeping makes the frozen text
+        permanent, so neither this loop nor a later speculative/final decode can scale with a
+        long monologue.
+        """
+        froze = False
+        while True:
+            if is_stale is not None and is_stale():
+                return froze
+            audio = self._snapshot()
+            with self._lock:
+                start, total = self._prefix_samples, self._num_samples
+            if total - start <= self.max_segment_samples:
+                return froze
+            split = self._best_split(
+                audio, start, min(total, start + self.max_segment_samples)
+            )
+            text = self._decode(audio[start:split])
+            with self._lock:
+                if self._prefix_samples != start:
+                    # A pause-based commit won the race while this decode ran.
+                    continue
+                self._prefix_text = _join(self._prefix_text, text)
+                self._prefix_samples = split
+            froze = True
+
+    def freeze_long_tail(self, is_stale: Callable[[], bool] | None = None) -> bool:
+        """Freeze bounded prefixes of a long uncommitted tail; returns whether work was done.
+
+        Runs off the event loop (normally from a background session task) and takes the same
+        single-flight decode lock as live captions and speculation, so it queues with them
+        instead of running a second decode on the GPU.
+        """
+        with self._decode_lock:
+            return self._freeze_tail_locked(is_stale)
+
     def transcribe(self, is_stale: Callable[[], bool] | None = None) -> str:
         """Decode the buffered utterance so far without clearing it."""
         return self.transcribe_extent(is_stale)[0]
@@ -197,14 +333,22 @@ class StreamingASREngine:
         instead, and a caller whose result is no longer wanted by the time its turn comes
         (`is_stale()` true: the user kept talking, or the utterance was reset) skips the
         decode entirely and gets ("", 0).
+
+        A tail longer than `max_segment_s` is frozen in bounded pieces first, so this decode
+        (and every later one) covers at most that much audio.
         """
         with self._decode_lock:
+            if is_stale is not None and is_stale():
+                return "", 0
+            self._freeze_tail_locked(is_stale)
             if is_stale is not None and is_stale():
                 return "", 0
             audio = self._snapshot()
             with self._lock:
                 prefix_text, start = self._prefix_text, self._prefix_samples
-            return _join(prefix_text, self._decode(audio[start:])), int(audio.size)
+                carry_text = self._carry_text
+            text = _join(prefix_text, self._decode(audio[start:]))
+            return _join(carry_text, text), int(audio.size)
 
     def commit_prefix(self, text: str, extent: int) -> None:
         """Freeze `text` as the transcript of the first `extent` buffered samples.
@@ -214,23 +358,66 @@ class StreamingASREngine:
         """
         with self._lock:
             if self._prefix_samples < extent <= self._num_samples:
+                # `text` is a full decode and therefore already contains the carry words.
                 self._prefix_text, self._prefix_samples = text, extent
+                self._carry_text = ""
 
-    def finalize(self) -> str:
-        """Decode the full buffered utterance, then clear the buffer."""
+    def seed_prefix(self, text: str) -> None:
+        """Keep `text` (a decoded transcript whose commit was abandoned) ahead of the buffer.
+
+        The session detaches the audio before a final decode and may have to abandon that
+        commit when the user resumes during it; the words are already transcribed, so the
+        continuing turn must carry them instead of dropping them from the transcript. `text`
+        is the engine's full transcript for the abandoned turn, so it already contains any
+        previous carry and replaces it (repeated aborts must not duplicate words).
+        """
+        text = text.strip()
+        if not text:
+            return
+        with self._lock:
+            self._carry_text = text
+
+    def detach(self, generation: int | None = None) -> tuple[np.ndarray, str, str, int] | None:
+        """Take the buffered utterance for an off-loop final decode (fast, lock-only).
+
+        Detaching before the (possibly slow) GPU decode means audio that arrives meanwhile
+        belongs to the next utterance and is never consumed or cleared by this final decode.
+        `generation` (from `engine.generation`) makes a detach for an utterance the session has
+        since reset a no-op instead of stealing the new one.
+        """
+        with self._lock:
+            if generation is not None and generation != self._generation:
+                return None
+            audio = self._snapshot_locked()
+            detached = (audio, self._carry_text, self._prefix_text, self._prefix_samples)
+            self._clear_locked()
+            return detached
+
+    def decode_detached(self, detached: tuple[np.ndarray, str, str, int]) -> str:
+        """Decode a buffer returned by `detach` in chunks of at most `max_segment_samples`."""
+        audio, carry_text, prefix_text, start = detached
         with self._decode_lock:
-            audio = self._snapshot()
-            with self._lock:
-                prefix_text, start = self._prefix_text, self._prefix_samples
-            self.reset()
-            return _join(prefix_text, self._decode(audio[start:]))
+            text = _join(prefix_text, self._decode_bounded(audio, start, audio.size))
+        return _join(carry_text, text)
+
+    def finalize(self, generation: int | None = None) -> str:
+        """Detach the utterance buffer, decode it in bounded chunks, and return its transcript."""
+        detached = self.detach(generation)
+        if detached is None:
+            return ""
+        return self.decode_detached(detached)
+
+    def _clear_locked(self) -> None:
+        self._chunks = []
+        self._num_samples = 0
+        self._prefix_text = ""
+        self._prefix_samples = 0
+        self._carry_text = ""
+        self._generation += 1
 
     def reset(self) -> None:
         with self._lock:
-            self._chunks = []
-            self._num_samples = 0
-            self._prefix_text = ""
-            self._prefix_samples = 0
+            self._clear_locked()
 
     def warmup(self, max_seconds: float = 20.0) -> int:
         """Decode silence at every bucket length up to max_seconds (once per process).

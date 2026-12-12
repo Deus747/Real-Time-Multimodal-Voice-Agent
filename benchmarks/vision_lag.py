@@ -3,7 +3,7 @@
 Drives the real `SessionOrchestrator` video path in-process with browser-like JPEG frames at
 ~4.5 fps and reports, per stage, the P50 of the camera-to-face_state chain:
 
-    client capture -> receive (queue) -> JPEG decode -> frame filter -> MediaPipe -> send
+    client capture -> receive (queue) -> JPEG decode -> MediaPipe (face_state) -> frame filter -> send
 
 The wire format is the browser one: `<BId` (type 0x02, epoch, client capture ts in ms) + JPEG.
 `--legacy-header` sends the old 5-byte `<BI` header so the same script can measure a checkout
@@ -166,16 +166,30 @@ class Recorder:
 
         session._process_one_video_frame = process_one_with_queue  # type: ignore[method-assign]
 
-        original_vision = session._process_vision_sync
+        original_face_stage = session._decode_and_extract_face_sync
+        original_filter_stage = session._filter_frame_sync
+        face_stage_ms = [0.0]
 
-        def vision_with_chain(frame_data: Any, epoch: int, is_rgb: bool) -> Any:
+        def face_stage_with_timing(*args: Any, **kwargs: Any) -> Any:
             start_ns = time.perf_counter_ns()
             try:
-                return original_vision(frame_data, epoch, is_rgb)
+                return original_face_stage(*args, **kwargs)
             finally:
-                recorder.chain_ms.append((time.perf_counter_ns() - start_ns) / 1e6)
+                face_stage_ms[0] = (time.perf_counter_ns() - start_ns) / 1e6
 
-        session._process_vision_sync = vision_with_chain  # type: ignore[method-assign]
+        def filter_stage_with_timing(*args: Any, **kwargs: Any) -> Any:
+            start_ns = time.perf_counter_ns()
+            try:
+                return original_filter_stage(*args, **kwargs)
+            finally:
+                # Both stages run on the single vision worker; their sum is the per-frame vision
+                # CPU time the face_state send in between does not count toward.
+                recorder.chain_ms.append(
+                    face_stage_ms[0] + (time.perf_counter_ns() - start_ns) / 1e6
+                )
+
+        session._decode_and_extract_face_sync = face_stage_with_timing  # type: ignore[method-assign]
+        session._filter_frame_sync = filter_stage_with_timing  # type: ignore[method-assign]
 
         original_filter = session.visual_buffer.process_frame
 

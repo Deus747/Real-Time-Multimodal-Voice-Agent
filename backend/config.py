@@ -88,6 +88,10 @@ class ASRConfig(BaseModel):
     # A mid-utterance pause at least this long freezes the transcript before it (see asr.py).
     # Kept above turn_detector.fast_commit_silence_ms so only pauses that can end the turn split.
     segment_pause_ms: float = 320.0
+    # No decode may cover more audio than this: a longer uncommitted tail is decoded in
+    # bounded prefix segments at energy pauses (or hard splits), keeping every decode in the
+    # pre-warmed cuDNN buckets. Keep it <= warmup_max_s.
+    max_segment_s: float = 10.0
 
 
 class SpeculationConfig(BaseModel):

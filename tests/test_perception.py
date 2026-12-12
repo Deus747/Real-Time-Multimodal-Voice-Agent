@@ -760,6 +760,9 @@ async def test_session_preroll_pause_continuity_and_speculative_reply() -> None:
     class _FakeASR:
         # Partial (live-caption) decodes are scheduled from buffered audio; 0 keeps them off here.
         buffered_ms: float = 0.0
+        # Long-tail segmentation is a no-op for these tiny scripted utterances.
+        uncommitted_ms: float = 0.0
+        generation: int = 0
 
         def __init__(self) -> None:
             self.accepted: list[bytes] = []
@@ -777,7 +780,16 @@ async def test_session_preroll_pause_continuity_and_speculative_reply() -> None:
         def commit_prefix(self, text: str, extent: int) -> None:
             return None
 
-        def finalize(self) -> str:
+        def seed_prefix(self, text: str) -> None:
+            return None
+
+        def detach(self, generation: int | None = None) -> object:
+            return object()
+
+        def decode_detached(self, detached: object) -> str:
+            return self.finalize()
+
+        def finalize(self, generation: int | None = None) -> str:
             self.finalize_calls += 1
             text = self.transcribe()
             self.reset()
@@ -905,6 +917,8 @@ async def test_session_preroll_pause_continuity_and_speculative_reply() -> None:
 
     class _EmptyASR:
         buffered_ms: float = 0.0
+        uncommitted_ms: float = 0.0
+        generation: int = 0
 
         def accept_pcm16(self, _pcm: bytes) -> None:
             return None
@@ -918,7 +932,16 @@ async def test_session_preroll_pause_continuity_and_speculative_reply() -> None:
         def commit_prefix(self, text: str, extent: int) -> None:
             return None
 
-        def finalize(self) -> str:
+        def seed_prefix(self, text: str) -> None:
+            return None
+
+        def detach(self, generation: int | None = None) -> object:
+            return object()
+
+        def decode_detached(self, detached: object) -> str:
+            return self.finalize()
+
+        def finalize(self, generation: int | None = None) -> str:
             self.reset()
             return ""
 

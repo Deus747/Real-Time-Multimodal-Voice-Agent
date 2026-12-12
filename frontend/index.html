@@ -53,6 +53,31 @@
         <div class="settings-panel">
           <div class="settings-title">Session settings</div>
           <label class="field">
+            <span>Input source</span>
+            <select id="source-select">
+              <option value="camera" selected>Webcam + mic</option>
+              <option value="file">Video file</option>
+            </select>
+          </label>
+          <!-- File source: the clip is the only input while connected, so its audio drives the
+               mic path and its frames the camera path. -->
+          <div id="file-source-fields" class="hidden">
+            <label class="field">
+              <span>Video file</span>
+              <input id="video-file-input" class="file-input" type="file" accept="video/*" />
+            </label>
+            <label class="switch-row">
+              <span>
+                <strong>Pause video while agent speaks</strong>
+                <small>Hold the clip for turn-taking demo replies</small>
+              </span>
+              <input id="pause-file-toggle" type="checkbox" checked />
+            </label>
+            <p class="settings-note">
+              Frames and audio come from the clip; local playback stays silent while it is fed.
+            </p>
+          </div>
+          <label class="field">
             <span>Transport</span>
             <select id="transport-select">
               <option value="ws" selected>WebSocket</option>
@@ -90,8 +115,8 @@
         </header>
         <div class="video-stage">
           <div class="video-placeholder">
-            <span>Camera idle</span>
-            <small>Connect to enable vision</small>
+            <span id="video-placeholder-title">Camera idle</span>
+            <small id="video-placeholder-note">Connect to enable vision</small>
           </div>
           <video id="webcam-video" autoplay playsinline muted></video>
           <canvas id="face-overlay" width="640" height="480"></canvas>

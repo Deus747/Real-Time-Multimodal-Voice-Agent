@@ -46,6 +46,11 @@ asr:
   # decode then covers only the speech after it (decode time grows with utterance length).
   # 320 ms > turn_detector.fast_commit_silence_ms: only pauses that can end the turn split.
   segment_pause_ms: 320
+  # Continuous talkers go tens of seconds without a 320 ms pause; past this uncommitted tail
+  # length the oldest audio is decoded and frozen in bounded pieces, at the longest energy
+  # pause (>= 120 ms) or a hard split. Every decode then covers <= this much audio, inside the
+  # warmed cuDNN buckets; keep it <= warmup_max_s.
+  max_segment_s: 10.0
 
 speculation:
   enabled: true

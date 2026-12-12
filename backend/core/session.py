@@ -35,6 +35,7 @@ from backend.core.events import (
     FaceStateEvent,
     KeyframeEvent,
     SpeakerIDEvent,
+    TurnCommitEvent,
     VADEvent,
 )
 from backend.core.presence import PresenceEvent, PresenceTracker
@@ -58,6 +59,11 @@ VIDEO_STALE_QUEUE_MS = 400.0
 # agent: the committed utterance was only a mid-sentence pause.
 UNHEARD_REPLY_MS = 200.0
 
+# The speculative transcript normally lands ~100 ms after the pause; the EOU task must not
+# depend on the GPU forever, so it gives up and commits the best available text instead.
+SPEC_TRANSCRIPT_TIMEOUT_S = 2.0
+ASR_FINALIZE_TIMEOUT_S = 1.0
+
 JsonSender = Callable[[dict[str, Any]], Awaitable[None]]
 BinarySender = Callable[[bytes], Awaitable[None]]
 
@@ -77,6 +83,7 @@ def _build_asr_engine(config: AppConfig) -> Any:
         config.asr.model_dir,
         sample_rate=config.audio.input_sample_rate,
         bucket_s=config.asr.bucket_s,
+        max_segment_s=config.asr.max_segment_s,
     )
 
 
@@ -170,9 +177,12 @@ class SessionOrchestrator:
         self._pre_roll_pcm: deque[bytes] = deque(maxlen=8)
         self._speech_chunks: list[bytes] = []
         self._speech_frames_count: int = 0
+        # 32 s of 32 ms frames: the turn buffer rolls past this, and the ASR turn is committed
+        # here even without a pause so a continuous monologue is still answered.
         self._max_turn_chunks: int = 1000
         self._last_partial_transcript: str = ""
         self._partial_task: asyncio.Task[Any] | None = None
+        self._segment_task: asyncio.Task[Any] | None = None
         self._partial_at_ms: float = 0.0
         self._utterance_id: int = 0
         self._silence_onset_ns: int = 0
@@ -325,10 +335,21 @@ class SessionOrchestrator:
             await self.handle_start_interview()
 
     def _feed_asr(self, pcm16_bytes: bytes, *, schedule_partial: bool = True) -> None:
-        """Buffer audio for ASR and schedule an off-loop live-caption decode every interval."""
+        """Buffer audio for ASR and schedule off-loop decodes for captions and long tails.
+
+        A continuous talker can go tens of seconds between real pauses, so once the
+        uncommitted tail reaches `asr.max_segment_s` a background task decodes and freezes its
+        oldest part. Every other decode (partial, speculative, final) then starts from that
+        prefix instead of decoding the whole monologue, and stays inside the warmed buckets.
+        """
         if not pcm16_bytes:
             return
         self.asr.accept_pcm16(pcm16_bytes)
+        if (
+            self.asr.uncommitted_ms >= self.config.asr.max_segment_s * 1000.0
+            and (self._segment_task is None or self._segment_task.done())
+        ):
+            self._segment_task = self._spawn_task(self._freeze_asr_segment(self._utterance_id))
         buffered_ms = self.asr.buffered_ms
         if (
             schedule_partial
@@ -337,6 +358,12 @@ class SessionOrchestrator:
         ):
             self._partial_at_ms = buffered_ms
             self._partial_task = self._spawn_task(self._run_partial(self._utterance_id))
+
+    async def _freeze_asr_segment(self, utterance_id: int) -> None:
+        """Decode a bounded prefix of a long tail off-loop (see asr.max_segment_s)."""
+        await asyncio.to_thread(
+            self.asr.freeze_long_tail, lambda: utterance_id != self._utterance_id
+        )
 
     async def _run_partial(self, utterance_id: int) -> None:
         partial = await asyncio.to_thread(self.asr.transcribe, lambda: utterance_id != self._utterance_id)
@@ -357,12 +384,16 @@ class SessionOrchestrator:
             }
         )
 
-    def _reset_asr_utterance(self) -> None:
-        """Drop the buffered utterance and invalidate in-flight partial decodes."""
-        self.asr.reset()
+    def _invalidate_asr_utterance(self) -> None:
+        """Invalidate in-flight decodes of an utterance whose audio a finalize already took."""
         self._utterance_id += 1
         self._partial_at_ms = 0.0
         self._last_partial_transcript = ""
+
+    def _reset_asr_utterance(self) -> None:
+        """Drop the buffered utterance and invalidate in-flight partial decodes."""
+        self.asr.reset()
+        self._invalidate_asr_utterance()
 
     def _start_speculation(self) -> None:
         """Start ASR -> LLM -> TTS for the utterance so far; audio is held until commit."""
@@ -503,8 +534,11 @@ class SessionOrchestrator:
             if not self._speech_chunks:
                 self.presence.begin_utterance()
                 self._flush_pre_roll_into_turn()
-            if len(self._speech_chunks) < self._max_turn_chunks:
-                self._speech_chunks.append(pcm16_bytes)
+            if len(self._speech_chunks) >= self._max_turn_chunks:
+                # Roll the turn buffer instead of freezing it on the first 32 s: Smart Turn
+                # always sees the latest audio, while ASR keeps the whole utterance.
+                del self._speech_chunks[0]
+            self._speech_chunks.append(pcm16_bytes)
             self._speech_frames_count += 1
             self._feed_asr(pcm16_bytes)
             self._speaker_pending_pcm.append(pcm16_bytes)
@@ -514,10 +548,30 @@ class SessionOrchestrator:
                 self._speaker_task = self._spawn_task(
                     self._run_speaker_step(batch, self.epoch_counter.current)
                 )
+            if (
+                self.asr.buffered_ms >= self._max_turn_chunks * 32.0
+                and (self._eou_task is None or self._eou_task.done())
+            ):
+                # A monologue that never pauses must still be answered: 32 s of buffered turn
+                # audio is a turn here even if Smart Turn stays unsure at every short pause.
+                # The ASR buffer survives aborted pause commits, so this cap cannot be reset
+                # by a pause that the user then talked over.
+                self._last_eou_eval_ns = time.perf_counter_ns()
+                self._eou_task = self._spawn_task(
+                    self._evaluate_and_commit_eou(
+                        audio_snapshot=b"".join(self._speech_chunks),
+                        silence_duration_ms=0.0,
+                        speech_duration_ms=float(self.asr.buffered_ms),
+                        vad_ms=vad_event.latency_ms,
+                        epoch=self.epoch_counter.current,
+                        force=True,
+                    )
+                )
         elif self._speech_chunks:
             # Keep continuous natural audio (including inter-word pauses) flowing to ASR & turn buffer
-            if len(self._speech_chunks) < self._max_turn_chunks:
-                self._speech_chunks.append(pcm16_bytes)
+            if len(self._speech_chunks) >= self._max_turn_chunks:
+                del self._speech_chunks[0]
+            self._speech_chunks.append(pcm16_bytes)
             # No live-caption decode during pauses: the GPU goes to the speculative transcript
             self._feed_asr(pcm16_bytes, schedule_partial=False)
 
@@ -597,24 +651,41 @@ class SessionOrchestrator:
         speech_duration_ms: float,
         vad_ms: float,
         epoch: int,
+        force: bool = False,
     ) -> None:
-        if self._closed or self._silence_onset_ns == 0:
+        if self._closed or (self._silence_onset_ns == 0 and not force):
             return
         try:
-            t_eou0 = time.perf_counter_ns()
-            turn_ev = await asyncio.to_thread(
-                self.turn_detector.evaluate,
-                audio_snapshot,
-                silence_duration_ms=silence_duration_ms,
-                speech_duration_ms=speech_duration_ms,
-                face_state=self._latest_face,
-                epoch=epoch,
-            )
-            self.profiler.record("smart_turn_ms", (time.perf_counter_ns() - t_eou0) / 1_000_000.0)
+            if force:
+                # The monologue cap: no pause decided this, so skip Smart Turn (its input is a
+                # rolling window by now) and end the turn with everything transcribed so far.
+                turn_ev = TurnCommitEvent(
+                    epoch=epoch,
+                    is_turn_complete=True,
+                    probability=1.0,
+                    eou_reason="max_turn_speech",
+                    audio_pcm16=audio_snapshot,
+                    transcript_hint="",
+                    mouth_closed=False,
+                    latency_ms=0.0,
+                )
+                if self._closed or not self.epoch_counter.is_valid(epoch) or not self._speech_chunks:
+                    return
+            else:
+                t_eou0 = time.perf_counter_ns()
+                turn_ev = await asyncio.to_thread(
+                    self.turn_detector.evaluate,
+                    audio_snapshot,
+                    silence_duration_ms=silence_duration_ms,
+                    speech_duration_ms=speech_duration_ms,
+                    face_state=self._latest_face,
+                    epoch=epoch,
+                )
+                self.profiler.record("smart_turn_ms", (time.perf_counter_ns() - t_eou0) / 1_000_000.0)
 
-            # Abort if user resumed speaking or session closed while EOU evaluated off-loop
-            if not turn_ev.is_turn_complete or self._closed or self._silence_onset_ns == 0 or not self._speech_chunks:
-                return
+                # Abort if user resumed speaking or session closed while EOU evaluated off-loop
+                if not turn_ev.is_turn_complete or self._closed or self._silence_onset_ns == 0 or not self._speech_chunks:
+                    return
 
             commit_ns = time.perf_counter_ns()
             speech_end_ns = self._last_speech_ns or self._silence_onset_ns
@@ -633,10 +704,13 @@ class SessionOrchestrator:
             final_transcript = ""
             if spec is not None:
                 try:
-                    await asyncio.wait_for(spec.transcript_ready.wait(), timeout=2.0)
+                    await asyncio.wait_for(
+                        spec.transcript_ready.wait(), timeout=SPEC_TRANSCRIPT_TIMEOUT_S
+                    )
                 except TimeoutError:
                     logger.warning(
-                        "Speculative transcript did not finish within 2s; using final ASR pass"
+                        "Speculative transcript did not finish within %.1fs; using final ASR pass",
+                        SPEC_TRANSCRIPT_TIMEOUT_S,
                     )
                     spec.cancelled = True
                     if spec.task is not None:
@@ -662,21 +736,50 @@ class SessionOrchestrator:
                             spec.task.cancel()
                         spec = None
             if spec is None:
-                if (
+                if not force and (
                     self._closed
                     or not self.epoch_counter.is_valid(epoch)
                     or self._speech_chunks
                     or self._silence_onset_ns != 0
                 ):
                     return
-                final_transcript = (
-                    await asyncio.to_thread(self.asr.finalize)
-                ) or self._last_partial_transcript
-                self._reset_asr_utterance()
+                # Detach on the event loop (fast) so audio fed while the decode runs belongs to
+                # the next utterance; the decode itself must never be an unbounded wait: a
+                # slow GPU commits the best available partial instead of wedging this task,
+                # which would also block every later end-of-turn check.
+                detached = self.asr.detach(self.asr.generation)
+                if detached is None:
+                    final_transcript = self._last_partial_transcript
+                else:
+                    try:
+                        final_transcript = await asyncio.wait_for(
+                            asyncio.to_thread(self.asr.decode_detached, detached),
+                            timeout=ASR_FINALIZE_TIMEOUT_S,
+                        ) or self._last_partial_transcript
+                    except TimeoutError:
+                        logger.warning(
+                            "Final ASR pass did not finish within %.1fs; committing the live partial",
+                            ASR_FINALIZE_TIMEOUT_S,
+                        )
+                        final_transcript = self._last_partial_transcript
+                if self._speech_chunks:
+                    # Speech arrived during the decode: it is already in the fresh engine
+                    # buffer, so invalidate the old utterance without clearing it. The words
+                    # just decoded belong to the continuing turn; keep them as a prefix so the
+                    # abandoned commit does not drop them from the final transcript.
+                    if not force:
+                        self.asr.seed_prefix(final_transcript)
+                    self._invalidate_asr_utterance()
+                else:
+                    self._reset_asr_utterance()
             asr_ms = (time.perf_counter_ns() - commit_ns) / 1_000_000.0
 
-            # The ASR pass runs off-loop; a barge-in or new speech during it invalidates the commit.
-            if self._closed or not self.epoch_counter.is_valid(epoch) or self._speech_chunks:
+            # The ASR pass runs off-loop; a barge-in or new speech during it invalidates the
+            # commit. A forced monologue commit owns the turn it snapshotted, so later speech
+            # is the next turn instead of a reason to drop this transcript.
+            if self._closed or not self.epoch_counter.is_valid(epoch):
+                return
+            if not force and self._speech_chunks:
                 return
             transcript_text = final_transcript.strip() or turn_ev.transcript_hint
             if speech_duration_ms < 220.0 and not transcript_text:
@@ -694,7 +797,9 @@ class SessionOrchestrator:
                         "epoch": self.epoch_counter.current,
                     }
                 )
-            if self._closed or not self.epoch_counter.is_valid(epoch) or self._speech_chunks:
+            if self._closed or not self.epoch_counter.is_valid(epoch):
+                return
+            if not force and self._speech_chunks:
                 return
             self.presence.end_utterance(speech_end_ns)
             await self._launch_turn_inference(
@@ -776,9 +881,9 @@ class SessionOrchestrator:
         self.profiler.record("vision_queue_ms", queue_ms)
 
         loop = asyncio.get_running_loop()
-        keyframe, face_ev, timings = await loop.run_in_executor(
+        bgr, frame_is_rgb, face_ev, timings = await loop.run_in_executor(
             self._vision_executor,
-            self._process_vision_sync,
+            self._decode_and_extract_face_sync,
             frame_data,
             frame_epoch,
             is_rgb,
@@ -789,8 +894,31 @@ class SessionOrchestrator:
         if face_ev is not None:
             self._latest_face = face_ev
             self.context.update_face_state(face_ev)
-            await self._on_face_presence(face_ev)
+            # Pose first: presence bookkeeping can take the JSON send lock (HUD messages) and,
+            # on an event, launch a proactive turn; both would delay the payload the camera
+            # overlay is waiting for.
             await self._send_face_state(face_ev, capture_ts_ms)
+            if capture_ts_ms is not None:
+                # Camera age once the overlay payload has been handed to the transport; the
+                # keyframe filter below may run for a while longer on this same frame.
+                self.profiler.record(
+                    "vision_lag_ms", max(0.0, time.time() * 1000.0 - capture_ts_ms)
+                )
+            await self._on_face_presence(face_ev)
+
+        keyframe: KeyframeEvent | None = None
+        if bgr is not None:
+            # The keyframe filter can afford to trail the pose by its own runtime: only the
+            # turn/VLM path consumes it, while the overlay waits on the landmarks above.
+            keyframe, timings = await loop.run_in_executor(
+                self._vision_executor,
+                self._filter_frame_sync,
+                bgr,
+                frame_epoch,
+                frame_is_rgb,
+            )
+            for name, value in timings.items():
+                self.profiler.record(f"vision_{name}_ms", value)
 
         if keyframe is not None:
             self._latest_keyframe_id = int(keyframe.frame_id)
@@ -812,12 +940,6 @@ class SessionOrchestrator:
                     )
                     while len(self._primed_frames) > 8:
                         self._primed_frames.pop(next(iter(self._primed_frames)))
-
-        if capture_ts_ms is not None:
-            # Camera age once the overlay payload has been handed to the transport.
-            self.profiler.record(
-                "vision_lag_ms", max(0.0, time.time() * 1000.0 - capture_ts_ms)
-            )
 
     async def _send_face_state(
         self, face_ev: FaceStateEvent, capture_ts_ms: float | None
@@ -876,18 +998,19 @@ class SessionOrchestrator:
             "vision_keyframe_send_ms", (time.perf_counter_ns() - started_ns) / 1e6
         )
 
-    def _process_vision_sync(
+    def _decode_and_extract_face_sync(
         self,
         frame_data: bytes | np.ndarray,
         epoch: int,
         is_rgb: bool,
-    ) -> tuple[KeyframeEvent | None, FaceStateEvent | None, dict[str, float]]:
-        """Decode once, then run both consumers on the same BGR frame.
+    ) -> tuple[np.ndarray | None, bool, FaceStateEvent | None, dict[str, float]]:
+        """Decode the JPEG once and run MediaPipe landmarks on the decoded frame.
 
-        The filter and MediaPipe used to decode the JPEG independently; sharing the buffer
-        removes one full JPEG decode per frame from the video chain.
+        The frame filter used to run first and both consumers shared the decode; the decode is
+        still shared, but landmarks now go out before the slower filter so the pose the camera
+        overlay draws is not held back by keyframe selection.
         """
-        timings: dict[str, float] = {"decode": 0.0, "filter": 0.0, "face": 0.0}
+        timings: dict[str, float] = {"decode": 0.0, "face": 0.0}
         bgr = frame_data
         frame_is_rgb = is_rgb
         if isinstance(frame_data, (bytes, bytearray, memoryview)):
@@ -897,18 +1020,24 @@ class SessionOrchestrator:
             timings["decode"] = (time.perf_counter_ns() - start_ns) / 1e6
             frame_is_rgb = False
             if bgr is None:
-                return None, None, timings
-
-        start_ns = time.perf_counter_ns()
-        keyframe = self.visual_buffer.process_frame(bgr, epoch=epoch, is_rgb=frame_is_rgb)
-        timings["filter"] = (time.perf_counter_ns() - start_ns) / 1e6
-        for name, value in self.visual_buffer.last_timings_ms.items():
-            timings[f"filter_{name}"] = value
+                return None, frame_is_rgb, None, timings
 
         start_ns = time.perf_counter_ns()
         face_ev = self.face_extractor.process_frame(bgr, epoch=epoch, is_rgb=frame_is_rgb)
         timings["face"] = (time.perf_counter_ns() - start_ns) / 1e6
-        return keyframe, face_ev, timings
+        return bgr, frame_is_rgb, face_ev, timings
+
+    def _filter_frame_sync(
+        self, bgr: np.ndarray, epoch: int, is_rgb: bool
+    ) -> tuple[KeyframeEvent | None, dict[str, float]]:
+        """Run keyframe selection on a frame decoded by `_decode_and_extract_face_sync`."""
+        timings: dict[str, float] = {"filter": 0.0}
+        start_ns = time.perf_counter_ns()
+        keyframe = self.visual_buffer.process_frame(bgr, epoch=epoch, is_rgb=is_rgb)
+        timings["filter"] = (time.perf_counter_ns() - start_ns) / 1e6
+        for name, value in self.visual_buffer.last_timings_ms.items():
+            timings[f"filter_{name}"] = value
+        return keyframe, timings
 
     def _freshest_frame_jpeg(self) -> bytes | None:
         """Latest camera frame as JPEG (raw WebRTC frames are encoded on first use)."""
@@ -1715,6 +1844,7 @@ class SessionOrchestrator:
             self._speaker_task,
             self._eou_task,
             self._partial_task,
+            self._segment_task,
             self._presence_watch_task,
             self._welcome_task,
         ):

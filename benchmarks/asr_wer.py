@@ -28,6 +28,10 @@ Usage (the GPU is shared, so always hold the lock):
     flock .scratch/gpu.lock .venv/Scripts/python.exe -m benchmarks.asr_wer
     flock .scratch/gpu.lock .venv/Scripts/python.exe -m benchmarks.asr_wer \
         --models v3 --configs seg160,noseg,seg160+overlap600 --json benchmarks/results/asr_wer.json
+
+`--concat N` replaces each item with N consecutive items joined into one 30-45 s utterance, the
+long-monologue check for the bounded-prefix decode (`asr.max_segment_s`); compare it against
+the same command on the previous engine.
 """
 
 from __future__ import annotations
@@ -499,6 +503,50 @@ def utterance_audio(audio: np.ndarray, item: Utterance) -> np.ndarray:
     return np.concatenate((audio[start:end], tail))
 
 
+def long_utterances(
+    items: list[Utterance],
+    audio_by_source: dict[str, np.ndarray],
+    count: int,
+) -> tuple[list[Utterance], dict[str, np.ndarray]]:
+    """Join `count` consecutive items into one long utterance, like an unbroken monologue.
+
+    The real test set stops at 15 s because the live session commits at natural pauses, but a
+    continuous talker can hold the floor for 30 s or more. Each item's audio is concatenated
+    with the next one (the natural inter-item pause is not included), so a long item exercises
+    the bounded-prefix decode path without minutes of silence between phrases.
+    """
+    by_source: dict[str, list[Utterance]] = {}
+    for item in items:
+        by_source.setdefault(item.source, []).append(item)
+    long_items: list[Utterance] = []
+    long_audio: dict[str, np.ndarray] = {}
+    for source, group in by_source.items():
+        group.sort(key=lambda item: item.start)
+        for first in range(0, len(group) - count + 1, count):
+            chunk = group[first : first + count]
+            if any(b.start < a.end for a, b in zip(chunk, chunk[1:])):
+                continue
+            pieces = [
+                audio_by_source[source][
+                    int(round(item.start * SAMPLE_RATE)) : int(round(item.end * SAMPLE_RATE))
+                ]
+                for item in chunk
+            ]
+            key = f"{source}#concat{count}:{first // count}"
+            audio = np.concatenate(pieces)
+            long_audio[key] = audio
+            long_items.append(
+                Utterance(
+                    uid=f"{chunk[0].uid}+{count - 1}",
+                    source=key,
+                    start=0.0,
+                    end=len(audio) / SAMPLE_RATE,
+                    text=" ".join(item.text for item in chunk),
+                )
+            )
+    return long_items, long_audio
+
+
 # --------------------------------------------------------------------------- scoring
 
 
@@ -616,7 +664,7 @@ def evaluate(
 
 
 def _length_buckets(records: list[dict[str, object]]) -> str:
-    buckets = ((0.0, 5.0), (5.0, 8.0), (8.0, 15.1))
+    buckets = ((0.0, 5.0), (5.0, 8.0), (8.0, 15.1), (15.1, 30.0), (30.0, 90.0))
     parts: list[str] = []
     for low, high in buckets:
         selected = [float(r["decode_ms"]) for r in records if low <= float(r["seconds"]) < high]
@@ -637,6 +685,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", type=Path)
     parser.add_argument("--test-set", type=Path, help="reuse a test set written by --save-test-set")
     parser.add_argument("--save-test-set", type=Path, help="write the built test set for later runs")
+    parser.add_argument(
+        "--concat",
+        type=int,
+        default=0,
+        metavar="N",
+        help="also evaluate N consecutive items joined into long (>15 s) utterances",
+    )
     args = parser.parse_args(argv)
 
     if args.sources:
@@ -700,6 +755,17 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Test set: {len(items)} utterances, {sum(item.seconds for item in items) / 60:.1f} min audio\n")
 
     audio_by_source = {clip.name: load_audio(clip) for clip in clips}
+    if args.concat > 1:
+        long_items, long_audio = long_utterances(items, audio_by_source, args.concat)
+        if not long_items:
+            print("Not enough consecutive items to concatenate", file=sys.stderr)
+            return 2
+        items = long_items
+        audio_by_source.update(long_audio)
+        print(
+            f"Long test set: {len(items)} utterances of {args.concat} joined items, "
+            f"{sum(item.seconds for item in items) / 60:.1f} min audio\n"
+        )
     results: list[RunResult] = []
     for model_key in args.models.split(","):
         model_dir = MODELS[model_key.strip()]

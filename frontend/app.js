@@ -1,6 +1,8 @@
 /**
  * Real-time multimodal voice agent frontend.
  * - WebSocket (default) or WebRTC transport, selectable in Settings.
+ * - Input source selectable in Settings: webcam + mic, or a local video clip played in the
+ *   camera panel whose frames and audio are fed through the same capture paths.
  * - 16 kHz capture AudioWorklet, 24 kHz playback AudioWorklet with epoch-aware
  *   barge-in flush and playback acknowledgements.
  * - Telemetry HUD: face/gaze/mouth chips, frame filter, per-turn waterfall and
@@ -22,6 +24,14 @@
   const CAMERA_LAG_WINDOW = 31;
   // Never let a slow link grow a queue of stale camera frames; drop and wait for the next draw.
   const VIDEO_SEND_BUFFER_LIMIT = 1 << 17; // ~5 frames at 384x384 q0.68
+  const VIDEO_JPEG_QUALITY = 0.68;
+  // Input sources: the webcam/mic pair, or a local clip that stands in for both.
+  const SOURCE_CAMERA = "camera";
+  const SOURCE_FILE = "file";
+  // Polite file playback mirrors the replay benchmark: resume 300 ms after the reply ends,
+  // and never hold the clip longer than a reply could plausibly run.
+  const FILE_PAUSE_TAIL_MS = 300;
+  const FILE_PAUSE_MAX_MS = 30000;
 
   const $ = (id) => document.getElementById(id);
 
@@ -32,6 +42,12 @@
   const bargeInSelect = $("barge-in-select");
   const speakerSafeToggle = $("speaker-safe-toggle");
   const settingsDetails = $("settings");
+  const sourceSelect = $("source-select");
+  const fileSourceFields = $("file-source-fields");
+  const videoFileInput = $("video-file-input");
+  const pauseFileToggle = $("pause-file-toggle");
+  const videoPlaceholderTitle = $("video-placeholder-title");
+  const videoPlaceholderNote = $("video-placeholder-note");
 
   const connBadge = $("conn-badge");
   const bootStatus = $("boot-status");
@@ -119,6 +135,18 @@
   let playbackMixDest = null;
   let videoTimer = null;
 
+  // Input source state. `videoFileUrl` is the blob URL currently loaded in #webcam-video.
+  let videoFileUrl = null;
+  let videoFile = null;
+  let videoMirrored = true; // only the webcam preview is mirrored
+  let pausedForAgent = false; // clip held because the agent is speaking
+  let pauseTailTimer = null;
+  let pauseGuardTimer = null;
+  // A media element can be bound to a MediaElementAudioSourceNode only once per page (closing
+  // the AudioContext does not release the binding), so the clip's audio graph outlives sessions.
+  let fileAudioCtx = null;
+  let fileAudioSource = null;
+
   const videoSendCanvas = document.createElement("canvas");
   const videoSendCtx = videoSendCanvas.getContext("2d");
 
@@ -189,7 +217,10 @@
     btnConnect.textContent = connected ? "End session" : connecting ? "Connecting…" : "Connect";
     btnConnect.classList.toggle("btn-end", connected);
     btnConnect.classList.toggle("btn-primary", !connected);
-    btnConnect.disabled = connecting || (!connected && !backendReady);
+    // The file source needs a clip before a session can start.
+    const needsFile = selectedSource() === SOURCE_FILE && !videoFileUrl;
+    btnConnect.disabled = connecting || (!connected && (!backendReady || needsFile));
+    btnConnect.title = !connected && needsFile ? "Choose a video file in Settings first" : "";
   }
 
   function setConnectedUI(isConnected) {
@@ -199,6 +230,8 @@
     btnMute.textContent = muted ? "Unmute" : "Mute";
     btnMute.classList.toggle("is-active", isConnected && muted);
     transportSelect.disabled = isConnected;
+    sourceSelect.disabled = isConnected;
+    videoFileInput.disabled = isConnected;
     refreshConnectButton();
   }
 
@@ -313,7 +346,154 @@
     frameRate: { ideal: 15 },
   };
 
+  // ---------------------------------------------------------------------------
+  // Input source: webcam/mic or a local video clip
+  // ---------------------------------------------------------------------------
+
+  function selectedSource() {
+    return sourceSelect.value === SOURCE_FILE ? SOURCE_FILE : SOURCE_CAMERA;
+  }
+
+  function videoFileReady() {
+    return selectedSource() === SOURCE_FILE && Boolean(videoFileUrl);
+  }
+
+  /** Toggle the file controls and keep the camera placeholder wording with the source. */
+  function updateSourceUi() {
+    const fileMode = selectedSource() === SOURCE_FILE;
+    fileSourceFields.classList.toggle("hidden", !fileMode);
+    videoStage.classList.toggle("is-file", fileMode);
+    videoPlaceholderTitle.textContent = fileMode
+      ? videoFile
+        ? "Video file ready"
+        : "Video file"
+      : "Camera idle";
+    videoPlaceholderNote.textContent = fileMode
+      ? videoFile
+        ? videoFile.name
+        : "Choose a clip in Settings"
+      : "Connect to enable vision";
+  }
+
+  /** Unload the current clip and release its object URL (only while disconnected). */
+  function resetVideoFile() {
+    cancelFilePause();
+    webcamVideo.pause();
+    webcamVideo.removeAttribute("src");
+    webcamVideo.load();
+    if (videoFileUrl) URL.revokeObjectURL(videoFileUrl);
+    videoFileUrl = null;
+    videoFile = null;
+    videoStage.classList.remove("has-video");
+  }
+
+  /** Load a picked clip as a silent preview and arm Connect. */
+  function previewVideoFile() {
+    const file = videoFileInput.files && videoFileInput.files[0];
+    resetVideoFile();
+    if (!file) {
+      updateSourceUi();
+      refreshConnectButton();
+      return;
+    }
+    videoFile = file;
+    videoFileUrl = URL.createObjectURL(file);
+    webcamVideo.srcObject = null;
+    webcamVideo.src = videoFileUrl;
+    webcamVideo.loop = true; // a short fixture keeps a demo alive
+    webcamVideo.muted = true; // silent until the capture graph owns playback
+    videoStage.classList.add("has-video");
+    webcamVideo.play().catch(() => {});
+    updateSourceUi();
+    refreshConnectButton();
+  }
+
+  /** Apply the source select: park or preview the clip, and mirror only the webcam. */
+  function applySourceMode() {
+    if (connected || connecting) return; // the source is fixed for the session
+    const fileMode = selectedSource() === SOURCE_FILE;
+    videoMirrored = !fileMode;
+    if (fileMode) {
+      if (videoFileUrl) {
+        // The clip URL is kept while in camera mode; reload it when switching back.
+        if (webcamVideo.getAttribute("src") !== videoFileUrl) webcamVideo.src = videoFileUrl;
+        videoStage.classList.add("has-video");
+        webcamVideo.muted = true;
+        webcamVideo.play().catch(() => {});
+      }
+    } else {
+      // Keep the blob URL for a quick switch back, but unload it so the camera element cannot
+      // fall back to the clip when srcObject is cleared on teardown.
+      cancelFilePause();
+      webcamVideo.pause();
+      webcamVideo.muted = true;
+      webcamVideo.removeAttribute("src");
+      webcamVideo.load();
+      videoStage.classList.remove("has-video");
+    }
+    updateSourceUi();
+    refreshConnectButton();
+  }
+
+  // Polite file playback: hold the clip while the agent talks, like the replay benchmark.
+
+  function cancelFilePause() {
+    pausedForAgent = false;
+    if (pauseTailTimer !== null) {
+      clearTimeout(pauseTailTimer);
+      pauseTailTimer = null;
+    }
+    if (pauseGuardTimer !== null) {
+      clearTimeout(pauseGuardTimer);
+      pauseGuardTimer = null;
+    }
+  }
+
+  /** Resume the clip now (agent done, pause disabled, or the guard expired). */
+  function resumeFileNow() {
+    cancelFilePause();
+    if (connected && videoFileReady()) webcamVideo.play().catch(() => {});
+  }
+
+  /** Resume FILE_PAUSE_TAIL_MS after the reply ended, matching the replay's polite mode. */
+  function scheduleFileResume() {
+    if (!pausedForAgent || pauseTailTimer !== null) return;
+    pauseTailTimer = setTimeout(() => {
+      pauseTailTimer = null;
+      resumeFileNow();
+    }, FILE_PAUSE_TAIL_MS);
+  }
+
+  function pauseFileForAgent() {
+    if (!connected || !pauseFileToggle.checked || !videoFileReady() || webcamVideo.paused) return;
+    pausedForAgent = true;
+    webcamVideo.pause();
+    // Safety net: never leave a demo frozen if a reply's stream_end is lost.
+    clearTimeout(pauseGuardTimer);
+    pauseGuardTimer = setTimeout(() => {
+      pauseGuardTimer = null;
+      resumeFileNow();
+    }, FILE_PAUSE_MAX_MS);
+  }
+
   async function acquireMedia() {
+    if (selectedSource() === SOURCE_FILE) {
+      if (!videoFileUrl) throw new Error("Choose a video file before connecting");
+      // The clip is the whole input: setupCapture wires its audio into the capture worklet and
+      // the frame pump draws it. Restart from the top so every session is reproducible.
+      webcamVideo.srcObject = null;
+      if (webcamVideo.getAttribute("src") !== videoFileUrl) webcamVideo.src = videoFileUrl;
+      videoMirrored = false;
+      videoStage.classList.add("has-video");
+      webcamVideo.loop = true;
+      webcamVideo.muted = true; // silent until the capture graph owns playback
+      try {
+        webcamVideo.currentTime = 0;
+      } catch (_) {}
+      await webcamVideo.play();
+      return;
+    }
+
     let stream = null;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
@@ -338,6 +518,7 @@
     if (!stream) return;
 
     webcamVideo.srcObject = stream;
+    videoMirrored = true;
     const hasVideo = stream.getVideoTracks().length > 0;
     videoStage.classList.toggle("has-video", hasVideo);
     if (hasVideo) webcamVideo.play().catch(() => {});
@@ -368,23 +549,47 @@
     if (playbackCtx.state === "suspended") await playbackCtx.resume().catch(() => {});
   }
 
+  /**
+   * Clip audio graph, created once per page. `createMediaElementSource` may bind a media element
+   * only once (a second call throws even after the old AudioContext was closed), so the graph
+   * outlives sessions; teardown re-connects a fresh worklet node to the same source instead.
+   */
+  async function ensureFileAudioGraph() {
+    if (!fileAudioCtx) {
+      try {
+        fileAudioCtx = new AudioContext({ sampleRate: 16000 });
+      } catch (_) {
+        fileAudioCtx = new AudioContext();
+      }
+    }
+    if (!fileAudioSource) {
+      await fileAudioCtx.audioWorklet.addModule("/worklets/capture-processor.js");
+      fileAudioSource = fileAudioCtx.createMediaElementSource(webcamVideo);
+    }
+    return fileAudioCtx;
+  }
+
   async function setupCapture() {
-    if (!mediaStream || mediaStream.getAudioTracks().length === 0) return;
-    const micStream = new MediaStream(mediaStream.getAudioTracks());
+    const useFile = selectedSource() === SOURCE_FILE;
+    if (useFile && !videoFileUrl) throw new Error("Choose a video file first");
+    if (!useFile && (!mediaStream || mediaStream.getAudioTracks().length === 0)) return;
 
     let source;
-    try {
+    if (useFile) {
+      captureCtx = await ensureFileAudioGraph();
+      source = fileAudioSource;
+    } else {
       // Ask the browser for a native 16 kHz render; it band-limits better than
       // the worklet's decimator. Fall back to the device rate when unsupported.
-      captureCtx = new AudioContext({ sampleRate: 16000 });
-      source = captureCtx.createMediaStreamSource(micStream);
-    } catch (_) {
-      if (captureCtx) captureCtx.close().catch(() => {});
-      captureCtx = new AudioContext();
-      source = captureCtx.createMediaStreamSource(micStream);
+      try {
+        captureCtx = new AudioContext({ sampleRate: 16000 });
+      } catch (_) {
+        captureCtx = new AudioContext();
+      }
+      await captureCtx.audioWorklet.addModule("/worklets/capture-processor.js");
+      source = captureCtx.createMediaStreamSource(new MediaStream(mediaStream.getAudioTracks()));
     }
 
-    await captureCtx.audioWorklet.addModule("/worklets/capture-processor.js");
     captureNode = new AudioWorkletNode(captureCtx, "capture-processor");
     source.connect(captureNode);
 
@@ -411,39 +616,48 @@
     };
 
     if (captureCtx.state === "suspended") await captureCtx.resume().catch(() => {});
+
+    if (useFile) {
+      // Rewind the clip played while the graph was built so the capture starts at the top,
+      // then unmute: a MediaElementAudioSourceNode reflects the element's muted state, while
+      // Web Audio detaches the element's direct speaker output, so this feeds only the capture
+      // worklet — the agent hears the clip and the room does not.
+      try {
+        webcamVideo.currentTime = 0;
+      } catch (_) {}
+      webcamVideo.muted = false;
+    }
+  }
+
+  /** JPEG-encode the video canvas synchronously and return the raw bytes.
+   *
+   * `canvas.toBlob` hands the encode to a Chromium BEST_EFFORT background thread. With the local
+   * inference server (llama-server, ASR, TTS) loading the same machine's CPU, that thread
+   * starves: the callback fired 300-800 ms after the draw, which is exactly the camera lag the
+   * HUD showed. The synchronous encoder finishes a 384x384 q0.68 frame in ~4-10 ms, so encode
+   * inline at ~4.5 fps instead of queueing on a background thread.
+   */
+  function encodeJpegBytes(canvas, quality) {
+    const url = canvas.toDataURL("image/jpeg", quality);
+    const binary = atob(url.slice(url.indexOf(",") + 1));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
   }
 
   function startVideoFramePump() {
     videoSendCanvas.width = 384;
     videoSendCanvas.height = 384;
-    // One encode/send in flight: ticks are skipped instead of queued, so every packet is the
-    // newest camera frame at draw time (never a backlog of stale ones).
-    let encoding = false;
 
     videoTimer = setInterval(() => {
-      if (!connected || encoding || !webcamVideo.videoWidth) return;
-      encoding = true;
+      if (!connected || !webcamVideo.videoWidth) return;
       // Stamped at draw time, before JPEG encoding, exactly when these pixels were captured.
       const captureTsMs = performance.timeOrigin + performance.now();
       videoSendCtx.drawImage(webcamVideo, 0, 0, 384, 384);
-      videoSendCanvas.toBlob(
-        (blob) => {
-          if (!blob || !connected) {
-            encoding = false;
-            return;
-          }
-          blob
-            .arrayBuffer()
-            .then((arr) => {
-              encoding = false;
-              if (connected) sendVideoFrame(activeEpoch, captureTsMs, arr);
-            })
-            .catch(() => {
-              encoding = false;
-            });
-        },
-        "image/jpeg",
-        0.68
+      sendVideoFrame(
+        activeEpoch,
+        captureTsMs,
+        encodeJpegBytes(videoSendCanvas, VIDEO_JPEG_QUALITY)
       );
     }, 220); // ~4.5 fps keyframe pump
   }
@@ -599,6 +813,7 @@
         break;
       case "stream_end":
         if (playbackNode) playbackNode.port.postMessage({ type: "stream_end", epoch: data.epoch });
+        scheduleFileResume();
         break;
       case "barge_in":
         handleServerBargeIn(data);
@@ -621,6 +836,10 @@
   }
 
   function setAgentStatePill(state) {
+    // Polite file playback: hold the clip while the agent talks, release shortly after it ends.
+    if (state === "AGENT_SPEAKING") pauseFileForAgent();
+    else scheduleFileResume();
+
     const agentStatePill = $("agent-state-pill");
     agentStatePill.textContent = String(state || "IDLE").replace(/_/g, " ");
     const variant =
@@ -889,10 +1108,10 @@
     faceCtx.clearRect(0, 0, cw, ch);
     if (!data) return;
 
-    const mirrored = true; // #webcam-video is always scaleX(-1)
+    const mirrored = videoMirrored; // the webcam preview is mirrored; a local clip is not
 
     if (!data.face_present) {
-      if (mediaStream) {
+      if (webcamVideo.videoWidth > 0) {
         faceCtx.save();
         faceCtx.strokeStyle = "rgba(248, 113, 113, 0.6)";
         faceCtx.lineWidth = 1.5;
@@ -1245,6 +1464,9 @@
     if (connected || connecting || !backendReady) return;
     connecting = true;
     refreshConnectButton();
+    // The source cannot change mid-connect; setConnectedUI restores it on failure/disconnect.
+    sourceSelect.disabled = true;
+    videoFileInput.disabled = true;
     setConnBadge("CONNECTING", "connecting");
 
     try {
@@ -1303,10 +1525,15 @@
       try { captureNode.disconnect(); } catch (_) {}
       captureNode = null;
     }
-    if (captureCtx) {
-      await captureCtx.close().catch(() => {});
-      captureCtx = null;
+    if (fileAudioSource) {
+      try { fileAudioSource.disconnect(); } catch (_) {}
     }
+    // The clip's graph is kept for the page (its media element source cannot be re-created);
+    // the mic graph is per session.
+    if (captureCtx && captureCtx !== fileAudioCtx) {
+      await captureCtx.close().catch(() => {});
+    }
+    captureCtx = null;
     if (playbackNode) {
       playbackNode.port.onmessage = null;
       try { playbackNode.disconnect(); } catch (_) {}
@@ -1322,7 +1549,22 @@
       mediaStream = null;
     }
     webcamVideo.srcObject = null;
-    videoStage.classList.remove("has-video");
+    cancelFilePause();
+    if (selectedSource() === SOURCE_FILE && videoFileUrl) {
+      // Leave the clip as a silent preview; the next Connect restarts it from the top.
+      webcamVideo.pause();
+      webcamVideo.muted = true;
+      try {
+        webcamVideo.currentTime = 0;
+      } catch (_) {}
+      videoStage.classList.add("has-video");
+    } else {
+      // Never leave the clip reachable from the camera element: srcObject=null would fall back
+      // to a stale src attribute. The blob URL is kept for a later switch to the file source.
+      webcamVideo.removeAttribute("src");
+      webcamVideo.load();
+      videoStage.classList.remove("has-video");
+    }
     faceCtx.clearRect(0, 0, faceOverlay.width, faceOverlay.height);
 
     trackerTarget = null;
@@ -1386,6 +1628,8 @@
   // Events
   // ---------------------------------------------------------------------------
 
+  applySourceMode(); // camera source and hidden file controls on load
+
   btnConnect.addEventListener("click", () => {
     if (connected) disconnect();
     else connect();
@@ -1403,6 +1647,15 @@
     transcriptLog.replaceChildren();
     transcriptNodes.clear();
     liveUserNode = null;
+  });
+
+  sourceSelect.addEventListener("change", applySourceMode);
+
+  videoFileInput.addEventListener("change", previewVideoFile);
+
+  pauseFileToggle.addEventListener("change", () => {
+    if (!pauseFileToggle.checked) resumeFileNow();
+    else if (currentAgentState === "AGENT_SPEAKING") pauseFileForAgent();
   });
 
   bargeInSelect.addEventListener("change", () => {
