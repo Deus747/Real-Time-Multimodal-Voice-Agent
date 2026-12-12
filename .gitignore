@@ -27,3 +27,6 @@ benchmarks/fixtures/*.mp4
 *.log
 .env
 .env.*
+
+# Demo recordings (shipped separately in the submission zip)
+Video/

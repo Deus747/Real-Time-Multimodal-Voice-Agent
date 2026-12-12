@@ -152,7 +152,7 @@ startup.bat
 | False endpoints | 0 in both runs | both E2E JSON files, 80 turns total |
 | Barge-in cutoff | 0.218 ms P50, 0.412 ms P95, 0.493 ms max | `benchmark_summary.json`, n = 10 |
 | Acoustic budget | 4 × 32 ms + 0.218 ms + 2.5 ms ≈ 131 ms | arithmetic over config and measured cutoff |
-| Live HUD session | P50 354.2, P90 497.0, P95 515.2; n = 19 | `docs/images/hud.png` |
+| Live HUD session (real webcam + mic, before the latest fixes) | P50 891.0, P90 1644.9, P95 2398.9; n = 27 | `docs/images/hud_live_camera.png` |
 | Static frame drop | 96.67% drop, 99.17% token savings | `benchmark_summary.json`, 30 frames |
 | Dynamic frame drop | 90.0% drop, 97.5% token savings, 100% scene recall | `benchmark_summary.json`, 40 frames / 4 scenes |
 

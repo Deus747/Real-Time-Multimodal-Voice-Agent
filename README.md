@@ -17,11 +17,9 @@ The common turn is audio-only: **336 ms P50 / 536 ms P90**. With the camera conn
 | Webcam video, image attached | 13 | 574.4 ms | 860.3 ms | 880.2 ms | 881.8 ms | 30.8% |
 | Webcam video, all turns | 40 | 359.4 ms | 674.0 ms | 789.3 ms | 881.8 ms | 70.0% |
 
-![Live session HUD](docs/images/hud.png)
+![Live session HUD with a real webcam and microphone](docs/images/hud_live_camera.png)
 
-*Live browser session after n = 19 turns: session TTFAB P50 354.2 ms, P90 497.0 ms, P95 515.2 ms. The panel keeps no-image turns (P50 297.5 ms, n = 9) and image-attached turns (P50 427.8 ms, n = 10) as separate series, and reports barge-in cutoff P50 49.0 ms / P95 104.6 ms (n = 7).*
-
-**Live session with real speech.** With the user's real webcam and microphone on laptop speakers (no headphones), the HUD reported TTFAB P50 **891 ms** / P90 **1645 ms** / P95 **2399 ms** over n = 27 turns; no-image P50 894 ms (n = 20), image P50 749 ms (n = 7); barge-in cutoff 93.7 ms P50 / 198.6 ms P95 (n = 5), with 2 false barge-ins suppressed. Long real answers with many short pauses made the end-of-turn decode cover the whole utterance (speculative ASR 600–1400 ms on long answers, 130–160 ms on short ones). [Screenshot](docs/images/hud_live_camera.png). Fixes since — single-flight stale-skip ASR, 160 ms committed-prefix segmentation, an echo-adaptive 2.5× barge-in floor and MAR-based mouth state — are not yet re-measured live.
+**Live session with real speech.** With a real webcam and microphone on laptop speakers (no headphones), the HUD above reported TTFAB P50 **891 ms** / P90 **1645 ms** / P95 **2399 ms** over n = 27 turns; no-image P50 894 ms (n = 20), image P50 749 ms (n = 7); barge-in cutoff 93.7 ms P50 / 198.6 ms P95 (n = 5), with 2 false barge-ins suppressed. The last turn shown answered in 498.5 ms. Long real answers with many short pauses made the end-of-turn decode cover the whole utterance (speculative ASR 600–1400 ms on long answers, 130–160 ms on short ones). Fixes since — single-flight stale-skip ASR, 160 ms committed-prefix segmentation, an echo-adaptive 2.5× barge-in floor and MAR-based mouth state — are not yet re-measured live.
 
 Every turn was answered in both runs, all 40 turns per run used the speculative path, and neither run produced a false endpoint (no case where the agent spoke before the user finished). Source: `benchmarks/results/e2e_ttfab_audio_only.json` and `benchmarks/results/e2e_ttfab.json`; the no-image/image rows use the turn log's `image_attached` field. See [REPORT.md](REPORT.md) for the full distribution and stage medians.
 
