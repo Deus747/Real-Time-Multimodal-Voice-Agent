@@ -63,7 +63,7 @@ An image turn is generation-bound instead: the same 64 ms wait plus about 59 ms 
 
 ### 3.3 Tails
 
-The audio-only P90 and P95 (536 ms and 565 ms) come from utterances whose last words sound unfinished: Smart Turn correctly holds the turn rather than cutting the user mid-thought, so the commit waits for the silence bound. On the YouTube corpus, one such utterance pushed EOU to 450–860 ms. This is the endpointer trading a controlled latency cost for not interrupting the user.
+The audio-only P90 and P95 (536 ms and 565 ms) come from utterances whose last words sound unfinished: Smart Turn correctly holds the turn rather than cutting the user mid-thought, so the commit waits for the silence bound. On the real-speech corpus, one such utterance pushed EOU to 450–860 ms. This is the endpointer trading a controlled latency cost for not interrupting the user.
 
 The with-video tail is dominated by image turns: their P90 is 860 ms versus 492 ms for no-image turns. Two effects compound. First, the image path costs an encode plus image-token prefill. Second, the benchmark video shows a talking face that is not the live speaker, so the mouth-open backstop can lengthen the commit; the video run's EOU maximum is 846.8 ms. With a real webcam the user's mouth closes when they stop speaking, so the image row is a conservative estimate of visual-turn latency.
 
@@ -148,7 +148,7 @@ The live speaker session measured 93.7 ms P50 / 198.6 ms P95 cutoff (n = 5) and 
 
 - **Audio** is 16 kHz mono PCM16 in 32 ms frames, one frame per 32 ms of wall clock. Webcam frames, when enabled, are delivered at about 5 fps from a video fixture.
 - **Ground truth** is the last 10 ms window above −35 dBFS in the utterance, mapped onto the wall clock of the paced stream. TTFAB includes up to one 32 ms capture frame, VAD, end-of-turn detection, ASR, LLM and TTS. It excludes network transit to the browser and the playback worklet's jitter pre-buffer.
-- **Corpus** per round: six real human speech segments cut from a YouTube interview at pauses of at least 300 ms, plus synthetic answers spoken by a different Kokoro voice. Synthetic clips with internal pauses longer than 250 ms — the longest mid-utterance pause in the real speech — are excluded and logged, because that voice inserts 400–570 ms sentence-final pauses. That leaves 8 utterances per round; five rounds give **40 turns per run**.
+- **Corpus** per round: six real human speech segments cut from a recorded interview at pauses of at least 300 ms, plus synthetic answers spoken by a different Kokoro voice. Synthetic clips with internal pauses longer than 250 ms — the longest mid-utterance pause in the real speech — are excluded and logged, because that voice inserts 400–570 ms sentence-final pauses. That leaves 8 utterances per round; five rounds give **40 turns per run**.
 - **Warmup** is one-time and excluded: the harness runs the same model, prompt-cache, ASR-bucket and Kokoro warmup as the server before timing.
 - **False endpoints** are counted separately: a turn where the agent produced audio before the ground-truth speech end is not a latency sample. Both runs report zero.
 - **Text-only and image turns** are tracked as separate profiler series (`ttfab_text_ms`, `ttfab_image_ms`), and the no-image/image rows above are computed from the turn log's `image_attached` field. The two runs differ by whether webcam frames are present, which is the cleanest controlled comparison available.

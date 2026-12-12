@@ -144,7 +144,7 @@ The PDF engineering report is regenerated from the result JSON files, without a 
 
 Component highlights: the LFM3-VL-2B engine reached its first audio chunk at **231.3 ms P50 / 387.3 ms P95** (n = 10, TTS cache cleared); Silero VAD scored a 32 ms frame in **1.301 ms P50**, Smart Turn evaluated in **9.768 ms P50**, and the server barge-in cutoff was **0.218 ms P50**. Source: `benchmarks/results/benchmark_summary.json`.
 
-The corpus is six real human speech segments cut from a YouTube interview plus synthetic answers spoken by a different Kokoro voice. Synthetic clips with internal pauses longer than 250 ms (the longest pause in the real speech) are excluded and logged, because the synthetic voice inserts 400–570 ms sentence-final pauses that no low-latency endpointer should wait through. False endpoints are counted separately and never treated as latency samples.
+The corpus is six real human speech segments cut from a recorded interview plus synthetic answers spoken by a different Kokoro voice. Synthetic clips with internal pauses longer than 250 ms (the longest pause in the real speech) are excluded and logged, because the synthetic voice inserts 400–570 ms sentence-final pauses that no low-latency endpointer should wait through. False endpoints are counted separately and never treated as latency samples.
 
 ## Tests
 

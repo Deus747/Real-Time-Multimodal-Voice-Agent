@@ -1279,7 +1279,7 @@ frames are delivered at about 5 fps from a video fixture.</li>
 <li><b>Ground truth:</b> the last 10 ms window above −35 dBFS in the utterance, mapped onto the wall
 clock of the paced stream. TTFAB includes up to one 32 ms capture frame, VAD, end-of-turn, ASR, LLM
 and TTS. It excludes network transit and the playback jitter pre-buffer.</li>
-<li><b>Corpus:</b> six real human speech segments from a YouTube interview, cut at pauses of at
+<li><b>Corpus:</b> six real human speech segments from a recorded interview, cut at pauses of at
 least 300 ms, plus synthetic answers spoken by a different Kokoro voice. Synthetic clips with
 internal pauses longer than 250 ms are excluded and logged; that leaves 8 utterances per round, and
 five rounds give 40 turns per run.</li>
