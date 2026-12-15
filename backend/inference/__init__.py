@@ -43,6 +43,7 @@ def create_engine(config: AppConfig | None = None) -> LFM3VLEngine:
         cfg.llm,
         cfg.tts,
         reply_openers=list(cfg.context.reply_openers),
+        question_openers=list(cfg.context.question_openers),
         system_prompt=cfg.context.llm_system_prompt,
         id_slot=slot,
     )
@@ -79,9 +80,14 @@ async def warm_pipeline(config: AppConfig) -> dict[str, Any]:
         kokoro = engine.kokoro
         if kokoro.is_loaded:
             status["kokoro_lengths"] = await asyncio.to_thread(kokoro.warmup_token_lengths, 64)
-            for opener in config.context.reply_openers:
+            openers = list(
+                dict.fromkeys(
+                    list(config.context.reply_openers) + list(config.context.question_openers)
+                )
+            )
+            for opener in openers:
                 await asyncio.to_thread(kokoro.synthesize_pcm24k, opener, voice=config.tts.voice)
-            status["kokoro_openers"] = len(config.context.reply_openers)
+            status["kokoro_openers"] = len(openers)
     finally:
         await engine.close()
     return status

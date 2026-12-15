@@ -334,6 +334,69 @@ def test_turn_detector_av_mouth_fusion() -> None:
     assert ev_upper.latency_ms < 1.0
 
 
+def test_turn_detector_active_lips_and_float32_log_mel() -> None:
+    detector = TurnDetector()
+    audio = _synth_voice_pcm16(140.0, duration_s=0.5)
+
+    face_closed = FaceStateEvent(epoch=1, face_present=True, mouth_state="mouth_closed")
+    face_still_open = FaceStateEvent(epoch=1, face_present=True, mouth_state="mouth_open")
+    face_speaking = FaceStateEvent(
+        epoch=1, face_present=True, mouth_state="actively_speaking"
+    )
+
+    # A confident Smart Turn score fast-commits at the 224 ms gate when the mouth is closed or
+    # merely still open, but active lip motion holds the turn (0.92 - 0.16 = 0.76 < 0.80).
+    detector._infer_onnx = lambda _audio: 0.92  # type: ignore[method-assign]
+    ev_closed = detector.evaluate(
+        audio,
+        silence_duration_ms=260.0,
+        speech_duration_ms=500.0,
+        face_state=face_closed,
+        epoch=1,
+    )
+    ev_still = detector.evaluate(
+        audio,
+        silence_duration_ms=260.0,
+        speech_duration_ms=500.0,
+        face_state=face_still_open,
+        epoch=1,
+    )
+    ev_active = detector.evaluate(
+        audio,
+        silence_duration_ms=260.0,
+        speech_duration_ms=500.0,
+        face_state=face_speaking,
+        epoch=1,
+    )
+    assert ev_closed.is_turn_complete is True
+    assert ev_still.is_turn_complete is True
+    assert ev_active.is_turn_complete is False
+
+    # Borderline score: both still-open and actively-speaking mouths hold.
+    detector._infer_onnx = lambda _audio: 0.75  # type: ignore[method-assign]
+    ev_still_border = detector.evaluate(
+        audio,
+        silence_duration_ms=260.0,
+        speech_duration_ms=500.0,
+        face_state=face_still_open,
+        epoch=1,
+    )
+    ev_active_border = detector.evaluate(
+        audio,
+        silence_duration_ms=260.0,
+        speech_duration_ms=500.0,
+        face_state=face_speaking,
+        epoch=1,
+    )
+    assert ev_still_border.is_turn_complete is False
+    assert ev_active_border.is_turn_complete is False
+
+    feats = detector._extract_whisper_log_mel(detector._to_float32(audio))
+    assert feats.shape == (1, 80, 800)
+    assert feats.dtype == np.float32
+    assert np.isfinite(feats).all()
+
+
 # ---------------------------------------------------------------------------
 # 8. Dynamic Visual Buffer (>85% Static Drop + 100% Scene Change Capture)
 # ---------------------------------------------------------------------------
@@ -1141,6 +1204,84 @@ async def test_session_preroll_pause_continuity_and_speculative_reply() -> None:
         epoch=session.epoch_counter.current,
     )
     assert session.epoch_counter.current == launched_before
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_session_partial_primes_visual_once_per_utterance() -> None:
+    from backend.config import load_config
+    from backend.core.session import SessionOrchestrator
+
+    cfg = load_config()
+    sent: list[dict] = []
+
+    async def _send_json(msg: dict) -> None:
+        sent.append(msg)
+
+    async def _send_binary(_buf: bytes) -> None:
+        return None
+
+    session = SessionOrchestrator(config=cfg, send_json=_send_json, send_binary=_send_binary)
+
+    class _PartialASR:
+        buffered_ms: float = 0.0
+        uncommitted_ms: float = 0.0
+
+        def __init__(self) -> None:
+            self.text = ""
+
+        def accept_pcm16(self, _pcm: bytes) -> None:
+            return None
+
+        def transcribe(self, is_stale=None) -> str:
+            return self.text
+
+    fake_asr = _PartialASR()
+    session.asr = fake_asr
+    session._latest_frame_jpeg = b"jpeg-frame"
+    session._latest_keyframe_id = 3
+    emb = np.ones(4, dtype=np.float32)
+    session._latest_keyframe_emb = emb
+
+    primed: list[bytes] = []
+
+    async def _prime(jpeg: bytes) -> int:
+        primed.append(jpeg)
+        return 7
+
+    session.engine.prime_visual = _prime  # type: ignore[method-assign]
+
+    fake_asr.text = "What am I holding"
+    await session._run_partial(session._utterance_id)
+    assert primed == [b"jpeg-frame"]
+    assert 7 in session._primed_frames
+    frame_id, frame_emb, ts_ns = session._primed_frames[7]
+    assert frame_id == 3
+    assert frame_emb is emb
+    assert ts_ns > 0
+
+    # A later visual partial in the same utterance does not prime the frame again.
+    fake_asr.text = "What am I holding in my hand"
+    await session._run_partial(session._utterance_id)
+    assert primed == [b"jpeg-frame"]
+
+    # A new utterance without a visual query does not prime.
+    session._invalidate_asr_utterance()
+    fake_asr.text = "hello there"
+    await session._run_partial(session._utterance_id)
+    assert primed == [b"jpeg-frame"]
+
+    # A new explicit visual query primes; a mock engine returning None is handled cleanly.
+    async def _prime_none(jpeg: bytes) -> None:
+        primed.append(jpeg)
+        return None
+
+    session.engine.prime_visual = _prime_none  # type: ignore[method-assign]
+    fake_asr.text = "please describe the room"
+    await session._run_partial(session._utterance_id)
+    assert len(primed) == 2
+    assert session._utterance_visual_primed == session._utterance_id
+
     await session.close()
 
 

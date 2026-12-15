@@ -2,7 +2,7 @@
 
 [github.com/Deus747/Real-Time-Multimodal-Voice-Agent](https://github.com/Deus747/Real-Time-Multimodal-Voice-Agent)
 
-A local voice agent that watches the webcam and answers out loud, with a median time from the end of the user's speech to the first audio byte of **292 ms** on an audio-only turn and **263 ms** on real recorded speech, while every model that decides or produces a turn runs on one consumer GPU. This report covers the design, the measured latency decomposition, the component benchmarks, the measurement method and the limitations.
+A local voice agent that watches the webcam and answers out loud, with a median time from the end of the user's speech to the first audio byte of **296 ms** on an audio-only turn (**318 ms** on image-attached turns) and **263 ms** on real recorded speech, while every model that decides or produces a turn runs on one consumer GPU. This report covers the design, the measured latency decomposition, the component benchmarks, the measurement method and the limitations.
 
 All measurements come from one machine: laptop Intel Core i7-1365U (2 P-cores + 8 E-cores), NVIDIA GeForce RTX 5060 Ti 16 GB eGPU, Windows 11, CUDA 13.5, llama.cpp b13171, under normal desktop background load (not an idle machine). Every figure is read from `benchmarks/results/e2e_ttfab_audio_only.json`, `benchmarks/results/e2e_ttfab.json`, `benchmarks/results/replay_final_*.json`, `benchmarks/results/asr_wer_after*.json`, `benchmarks/results/asr_wer_final.json`, `benchmarks/results/asr_wer_canary.json` and `benchmarks/results/benchmark_summary.json`, or derived by arithmetic over them; sample counts are stated with each result.
 
@@ -26,17 +26,17 @@ Three supporting decisions keep that path fast:
 
 ### 2.1 Opener pre-roll
 
-Each reply starts with a context-neutral, pre-synthesized opener — `Okay.`, `Right.`, `I see.`, `Got it.`, `Uh-huh.` — forced by a GBNF grammar and streamed while the model generates the rest. TTFAB counts the first audio byte the user hears, which is that opener. The HUD and telemetry report the model's first generated clause separately as `vlm_ttft_ms`, plus `opener_ms`, so the model is never shown faster than it is. On the scripted audio-only run the model's first clause is 183 ms P50 while TTFAB is 292 ms P50; on the replays the first generated clause is 186–274 ms P50. The opener is chosen before the model sees the answer, so only neutral acknowledgements are allowed: evaluative words like "Great." can be wrong after a sad or negative reply.
+Each reply starts with a context-neutral, pre-synthesized opener — `Okay.`, `Right.`, `I see.`, `Got it.`, `Uh-huh.` for statements, and `Let's see.`, `Sure.`, `Okay.` when the user asked a question — forced by a GBNF grammar and streamed while the model generates the rest. TTFAB counts the first audio byte the user hears, which is that opener. The HUD and telemetry report the model's first generated clause separately as `vlm_ttft_ms`, plus `opener_ms`, so the model is never shown faster than it is. On the scripted audio-only run the model's first clause is 210 ms P50 while TTFAB is 296 ms P50; on the replays the first generated clause is 186–274 ms P50. The opener is chosen before the model sees the answer, so only neutral acknowledgements are allowed: evaluative words like "Great." can be wrong after a sad or negative reply.
 
 ### 2.2 Presence and proactive turns
 
-`PresenceTracker` (`backend/core/presence.py`) debounces the per-frame face state into events: `left_view` after 1.5 s out of frame, `returned`, `looked_away` after 1.0 s off-camera, and `looked_back`. Each answer also carries an away ratio. The LLM receives one natural sentence per turn ("The candidate left the camera view 6 s ago.", "...looked away for most of their answer."). After 8 s out of view while the agent is idle, it asks once whether the candidate is still there; when they return it briefly welcomes them back after a 1.5 s grace period. Both are disabled with `presence.proactive: false`. The HUD shows a presence badge.
+`PresenceTracker` (`backend/core/presence.py`) debounces per-frame face state (with MediaPipe `FaceLandmarker` configured for `max_faces = 3` and primary-face selection by largest bounding box) into events: `left_view` after 1.5 s out of frame, `returned`, `looked_away` after 1.0 s off-camera (tracking side vs general direction), `looked_back`, `multiple_faces` after 1.0 s with >1 face visible, and `multiple_faces_cleared` after 1.5 s back to one face. Each answer also carries an away ratio. The LLM receives one natural sentence per turn ("The candidate left the camera view 6 s ago.", "...looking off to the side.", "More than one person is visible on camera."). While idle, proactive `[Event: ...]` check-ins fire once per episode (with cooldowns) after 8 s out of view, 6 s looking off to the side / away, or 3 s with multiple people visible; returning after an absence triggers a welcome-back after a 1.5 s grace period. All proactive turns are disabled with `presence.proactive: false`. The HUD presence badge shows looking, looking to side / away, multiple faces, or absent.
 
 ### 2.3 Vision gating, freshest frame and image pre-fill
 
 Vision is gated per turn. A 64-bit dHash, SSIM and motion check maintains a three-keyframe ring. A turn attaches one 224 px JPEG on the first turn, when the latest keyframe's MobileCLIP cosine similarity to the **last image sent** drops below 0.85, when that image is older than 30 s, or on an explicit visual question. A talking head stays at roughly 0.87–0.97 cosine, so ordinary talking turns send zero image bytes; a different scene measured 0.23 and attaches immediately. The 224 px longest edge was chosen because it encodes in 71 ms versus 100 ms to first token at 320 px in isolation.
 
-Two details matter for a real camera. The VLM receives the freshest frame at turn time, not the last kept keyframe, so the image matches what the candidate is doing now. And when a scene change is detected while the user is talking, `prime_visual` pre-fills that frame into the pinned llama-server slot in the background; the next turn then prefills only its new text (39–49 tokens), and its first generated clause is 129–139 ms instead of 172 ms unprimed.
+Two details matter for a real camera. The VLM receives the freshest frame at turn time, not the last kept keyframe, so the image matches what the candidate is doing now. And when a scene change is detected — or as soon as a live partial ASR transcript matches an explicit visual query while the user is still speaking — `prime_visual` pre-fills that frame into the pinned llama-server slot in the background; the next turn then prefills only its new text (39–49 tokens), and its first generated clause is 129–139 ms instead of 172 ms unprimed. Any unprimed JPEG downscale runs off the event loop.
 
 The browser encodes each camera frame synchronously in 10–14 ms, sends the pose before the keyframe filter, and stamps every video packet with its capture time, so the HUD reports the full camera-to-overlay lag: **65 ms P50 with a video-file source** and **27 ms with a fake webcam** (§4.4).
 
@@ -50,12 +50,12 @@ Both runs use 40 timed turns: five rounds of eight utterances, audio paced in re
 
 | Run | n | P50 | P90 | P95 | Max | Mean | Under 500 ms |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Audio only | 40 | **292.4 ms** | **491.6 ms** | 525.5 ms | 607.3 ms | 340.8 ms | 92.5% |
-| Camera video, no image attached | 28 | **280.8 ms** | **463.3 ms** | 484.2 ms | 510.3 ms | 326.5 ms | 96.4% |
-| Camera video, image attached | 12 | 438.9 ms | 799.0 ms | 908.5 ms | 1034.0 ms | 532.2 ms | 50.0% |
-| Camera video, all turns | 40 | 294.9 ms | 724.0 ms | 740.5 ms | 1034.0 ms | 388.2 ms | 82.5% |
+| Audio only | 40 | **295.8 ms** | **534.1 ms** | 582.3 ms | 607.7 ms | 353.5 ms | 85.0% |
+| Camera video, no image attached | 29 | **282.3 ms** | **473.3 ms** | 658.8 ms | 802.2 ms | 347.9 ms | 93.1% |
+| Camera video, image attached | 11 | **318.2 ms** | 741.1 ms | 806.4 ms | 871.6 ms | 511.2 ms | 54.5% |
+| Camera video, all turns | 40 | 310.1 ms | 738.0 ms | 773.5 ms | 871.6 ms | 392.8 ms | 82.5% |
 
-The audio-only run is the reference series: **292 ms P50, 492 ms P90**, with 92.5% of turns under 500 ms. With the camera connected, the 28 turns that keep the text-only path are slightly faster at **281 ms P50 / 463 ms P90** (96.4% under 500 ms) because they carry no image work. The 12 turns that attach an image form a separate, slower series at **439 ms P50** — about 158 ms above the no-image median — and they are the main contributor to the with-video tail. The with-video aggregate (295 ms P50, 724 ms P90) is a mixture of those two populations and should not be read as a single distribution. The no-image and image split rows are computed from the turn log's `image_attached` field.
+The audio-only run is the reference series: **296 ms P50, 534 ms P90**, with 85.0% of turns under 500 ms. With the camera connected, the 29 turns that keep the text-only path run at **282 ms P50 / 473 ms P90** (93.1% under 500 ms) because they carry no image work. The 11 turns that attach an image reach **318 ms P50** (54.5% under 500 ms; down from 439 ms P50 before adding early partial-ASR visual priming, off-loop JPEG downscaling, and 64 ms EOU polling), with their tail remaining wider (741 ms P90) when an unprimed frame or open-mouth backstop coincides. The with-video aggregate (310 ms P50, 738 ms P90) is a mixture of those two populations and should not be read as a single distribution. The no-image and image split rows are computed from the turn log's `image_attached` field.
 
 ### 3.2 Replay on real speech
 
@@ -76,25 +76,25 @@ The median is stable across very different speaking styles — 253–266 ms P50 
 
 Stages overlap: speculation starts before the turn commits, so the columns are not additive.
 
-| Stage | Audio only (n = 40) | Video, no image (n = 28) | Video, image (n = 12) |
+| Stage | Audio only (n = 40) | Video, no image (n = 29) | Video, image (n = 11) |
 | :--- | :---: | :---: | :---: |
-| Speculation starts after | 62.8 ms of silence | 62.6 ms of silence | 59.1 ms of silence |
-| Speculative ASR | 65.4 ms | 97.5 ms | 104.3 ms |
-| End-of-turn commit (from last speech frame) | 243.7 ms | 249.9 ms | 378.1 ms |
-| ASR after commit (speculative transcript adopted) | 0.2 ms | 0.4 ms | 2.5 ms |
-| First generated LLM clause (from request) | 183.0 ms | 182.8 ms | 251.6 ms |
-| TTS first clause | 1.3 ms | 1.2 ms | 1.4 ms |
-| **TTFAB** | **292.4 ms** | **280.8 ms** | **438.9 ms** |
+| Speculation starts after | 63.2 ms of silence | 58.4 ms of silence | 63.0 ms of silence |
+| Speculative ASR | 92.5 ms | 94.8 ms | 113.2 ms |
+| End-of-turn commit (from last speech frame) | 244.2 ms | 246.5 ms | 266.1 ms |
+| ASR after commit (speculative transcript adopted) | 2.8 ms | 1.3 ms | 3.5 ms |
+| First generated LLM clause (from request) | 210.2 ms | 223.2 ms | 269.2 ms |
+| TTS first clause | 1.5 ms | 1.4 ms | 1.0 ms |
+| **TTFAB** | **295.8 ms** | **282.3 ms** | **318.2 ms** |
 
-On an audio-only turn the speculative chain — 63 ms of silence, 65 ms of speculative ASR and 183 ms to the first LLM clause — reaches ~311 ms, slightly after the 244 ms commit. The first audio byte does not wait for it: the opener audio is pre-synthesized and ready at once, so the commit is the release trigger and TTFAB is 292 ms. The remaining ~49 ms between the commit and TTFAB covers the capture frame boundary, release of the held audio queue and the first outbound packet.
+On an audio-only turn the speculative chain — 63 ms of silence, 93 ms of speculative ASR and 210 ms to the first LLM clause — reaches ~366 ms, after the 244 ms commit. The first audio byte does not wait for it: the opener audio is pre-synthesized and ready at once, so the commit is the release trigger and TTFAB is 296 ms. The remaining ~52 ms between the commit and TTFAB covers the capture frame boundary, release of the held audio queue and the first outbound packet.
 
-An image turn is generation-bound instead: the same 63 ms wait plus 104 ms of ASR and 252 ms to the first clause needs ~419 ms, which exceeds its 378 ms commit. Image encoding and the extra image tokens are visible directly in the first-clause median: 183 ms without an image, 252 ms with one. TTS stays near 1 ms in every series.
+With early partial-ASR visual priming and 64 ms EOU polling, image turns now commit at 266 ms P50 and reach first audio at **318 ms P50** (down from 439 ms P50 unprimed), while the LLM's own first generated clause takes 269 ms vs 223 ms without an image. TTS stays near 1 ms in every series.
 
 ### 3.4 Tails
 
-The audio-only P90 and P95 (492 ms and 526 ms) come from utterances whose last words sound unfinished: Smart Turn correctly holds the turn rather than cutting the user mid-thought, so the commit waits for the silence bound. This is the endpointer trading a controlled latency cost for not interrupting the user. On the real-speech replays the same trade is larger, because a person talking continuously does not produce the clean sentence-final pauses of the scripted corpus: P95 reaches 1.5–1.8 s on the two continuous videos while the median stays under 270 ms.
+The audio-only P90 and P95 (534 ms and 582 ms) come from utterances whose last words sound unfinished: Smart Turn correctly holds the turn rather than cutting the user mid-thought, so the commit waits for the silence bound. This is the endpointer trading a controlled latency cost for not interrupting the user. On the real-speech replays the same trade is larger, because a person talking continuously does not produce the clean sentence-final pauses of the scripted corpus: P95 reaches 1.5–1.8 s on the two continuous videos while the median stays under 270 ms.
 
-The with-video scripted tail is dominated by image turns: their P90 is 799 ms versus 463 ms for no-image turns. Two effects compound. First, the image path costs an encode plus image-token prefill. Second, the benchmark video shows a talking face that is not the live speaker, so the mouth-open backstop can lengthen the commit; the video run's EOU maximum is 992.7 ms. With a real webcam the user's mouth closes when they stop speaking, so the image row is a conservative estimate of visual-turn latency.
+The with-video scripted tail is still wider on image turns: their P90 is 741 ms versus 473 ms for no-image turns (and max dropped from 1,034 ms to 872 ms). Two effects compound. First, an unprimed image path costs an encode plus image-token prefill. Second, the benchmark video shows a talking face that is not the live speaker, so the mouth-open backstop can lengthen the commit; the video run's EOU maximum is 828.2 ms (down from 992.7 ms). With a real webcam the user's mouth closes when they stop speaking, so the image row is a conservative estimate of visual-turn latency.
 
 ### 3.5 Live webcam session
 
@@ -115,7 +115,7 @@ The live median sits above the scripted and replay medians mainly because 11 of 
 
 ### 3.6 TTFAB counts the opener; the model's first clause is separate
 
-This distinction is central to reading the numbers. `ttfab_ms` is the time to the first **audio byte**, and that byte is the cached opener. `vlm_ttft_ms` (shown as "VLM first clause" in the HUD and "LLM first clause" in the result JSON) is the model's first generated clause, and `opener_ms` is the cost of fetching the opener audio. On the scripted audio-only run: TTFAB 292 ms, model first clause 183 ms, opener 1.3 ms. Reporting only TTFAB would hide that the model's first clause arrives later; reporting only the model clause would understate the audio the user actually hears. Both are reported, per turn, in the `[TURN]` log line.
+This distinction is central to reading the numbers. `ttfab_ms` is the time to the first **audio byte**, and that byte is the cached opener. `vlm_ttft_ms` (shown as "VLM first clause" in the HUD and "LLM first clause" in the result JSON) is the model's first generated clause, and `opener_ms` is the cost of fetching the opener audio. On the scripted audio-only run: TTFAB 296 ms, model first clause 210 ms, opener 1.5 ms. Reporting only TTFAB would hide that the model's first clause arrives later; reporting only the model clause would understate the audio the user actually hears. Both are reported, per turn, in the `[TURN]` log line.
 
 ## 4. Component results
 
@@ -214,7 +214,7 @@ The reply engine is guarded against a stalled model: a 4 s first-token timeout a
 | Image pre-fill | `prime_visual` pre-fills a scene-change frame into the pinned slot while the user talks, tracked by token so the gate compares against the frame the model saw | Image turns prefill 39–49 new tokens; first clause 129–139 ms vs 172 ms unprimed |
 | Per-turn image gate | MobileCLIP cosine to the last image sent < 0.85, 30 s staleness refresh, explicit visual questions, first turn; 224 px longest edge; freshest frame at turn time | Talking-head turns send zero image bytes; image turns are a separate 439 ms P50 series |
 | Bounded long-turn ASR | Single-flight decodes with stale-skip; 320 ms committed-prefix pauses; decodes bounded to 10 s; 32 s monologue commit | Long-utterance WER 3.7%, decode P50 106 ms; replay medians stable at 253–266 ms |
-| Presence and proactive check-ins | Debounced `left_view`/`returned`/`looked_away` events, one natural sentence per turn, one check-in after 8 s out of view, welcome-back on return | Proactive turns happen and are counted separately; no change to TTFAB |
+| Presence and proactive check-ins | Debounced `left_view`/`returned`/`looked_away`/`multiple_faces` events, one natural sentence per turn, proactive check-ins after 8 s absent, 6 s looking to side/away, or 3 s multiple faces, plus welcome-back on return | Proactive turns happen and are counted separately; no change to TTFAB |
 | Recovery and profiling | 30 s request, 4 s first-token and 6 s stall timeouts; 5 s health watchdog; spoken recovery line; `[TURN]` log line per turn | A stalled server never leaves dead air; every turn is diagnosable from one log line |
 | Epoch-based cancellation | One monotonic epoch across packets, generation and playback; epoch purge and exact `played_ms` truncation | Barge-in cutoff 0.2 ms server-side; interrupted replies resume from the words actually heard |
 | Echo-referenced barge-in | Interruption threshold follows the reply audio being played and a learned room echo coupling; interruptible until client playback ends | 0 false interrupts/min at −30 to −6 dB speaker echo; 13/13 interruptions caught at 150 ms P50 |
@@ -241,7 +241,7 @@ Session capture is opt-in: `VOICE_AGENT_CAPTURE_DIR=<dir>` records every inbound
 
 ## 7. Limitations
 
-1. **Image turns are slower in the scripted benchmark.** The image series is 439 ms P50 versus 281 ms for no-image turns and only 50% of image turns are under 500 ms. Keyframe encoding and image-token prefill are the cost of visual grounding; gating keeps that cost off static turns but cannot remove it from turns that genuinely need an image.
+1. **Image turns have a wider tail in the scripted benchmark.** Image-attached turns reach 318 ms P50 (vs 282 ms for no-image turns) with 54.5% under 500 ms and 741 ms P90. Keyframe encoding and image-token prefill remain the cost of visual grounding when an unprimed frame arrives; gating and early partial-ASR priming keep that cost off static and visually cued turns.
 2. **Monologue tails are real.** Continuous speech can defer the end-of-turn decision for seconds. The P95 of the two continuous replays is 1.5–1.8 s. A forced commit at 32 s of uninterrupted speech is deliberate: the agent answers a monologue even though no pause decided the turn, and the 2–3 s fragment after that reply can look like an early commit in polite replay. One genuine early commit occurred in ~53 replay turns.
 3. **The WER reference is partly machine-generated.** Three of the four clips have auto-generated captions rather than a human transcript, so their WER compares two ASR systems. Only one clip has manual subtitles.
 4. **Reply openers constrain style.** The first clause is a short acknowledgement, which buys the cached first audio byte and hides model startup, but the model cannot open with arbitrary phrasing. TTFAB also measures the opener, not the model's first clause; both are reported so the distinction is explicit.
@@ -251,7 +251,7 @@ Session capture is opt-in: `VOICE_AGENT_CAPTURE_DIR=<dir>` records every inbound
 8. **Replay is recorded speech, not a live person.** The polite mode pauses the source while the agent speaks and resumes 300 ms later, which models a cooperative user. Overlapping speech is supported but not part of the reported replay numbers.
 9. **The barge-in metric has a defined start point.** The 0.2 ms component cutoff excludes the onset qualification; the live HUD figure (69.8 ms P50 / 115.8 ms P95) includes it but comes from 7 interruptions in one session. The speaker-echo results are from the offline benchmark; a soft-spoken user with loud speakers (−6 dB) is detected later (P90 534–780 ms).
 10. **Background load adds variance.** Measurements ran under normal desktop background load rather than an isolated benchmark boot, so a dedicated machine would likely show lower tails.
-11. **Presence is rule-based.** Leave/return decisions come from debounced face presence, not from identity tracking; a second person entering the frame is not modelled.
+11. **Presence is rule-based.** Leave/return, sustained look-away, and multi-face events come from debounced face count and pose, not from visual face-identity recognition (audio speaker continuity handles voice identity separately).
 
 ## 8. Reproduction
 
@@ -293,7 +293,7 @@ Outputs:
 - `benchmarks/results/replay_final_<video>.json` and `benchmarks/results/asr_wer_after.json`
 - `REPORT.pdf` at the repository root
 
-The E2E harness prints per-turn latency, stage timings, the speculative flag and the exclusion log. Both JSON files contain the full turn log, including `image_attached`, `ttfab_ms`, `eou_ms`, `vlm_ttft_ms` and `tts_ttfa_ms`, so every distribution in this report can be recomputed from them. The replay JSON files contain the same fields per turn plus `source_pause_ms`, `transcript_complete` and the false-endpoint flag. `pytest tests -q` passes 49 tests.
+The E2E harness prints per-turn latency, stage timings, the speculative flag and the exclusion log. Both JSON files contain the full turn log, including `image_attached`, `ttfab_ms`, `eou_ms`, `vlm_ttft_ms` and `tts_ttfa_ms`, so every distribution in this report can be recomputed from them. The replay JSON files contain the same fields per turn plus `source_pause_ms`, `transcript_complete` and the false-endpoint flag. `pytest tests -q` passes 61 tests.
 
 ## 9. Implementation map
 

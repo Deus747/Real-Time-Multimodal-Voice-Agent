@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -67,6 +68,7 @@ class LFM3VLEngine(InferenceEngine):
         tts: TTSConfig | None = None,
         *,
         reply_openers: list[str] | None = None,
+        question_openers: list[str] | None = None,
         system_prompt: str = "",
         id_slot: int | None = None,
     ) -> None:
@@ -76,6 +78,8 @@ class LFM3VLEngine(InferenceEngine):
         self.base_url = self.llm.base_url.rstrip("/")
         self.kokoro = KokoroONNXSynthesizer(self.tts.model_path, self.tts.voices_path, voice=self.tts.voice)
         self.reply_openers = [o.strip() for o in (reply_openers or []) if o.strip()]
+        parsed_question = [o.strip() for o in (question_openers or []) if o.strip()]
+        self.question_openers = parsed_question or list(self.reply_openers)
         self.system_prompt = system_prompt.strip()
         # Pinned llama-server slot: all requests of this session share one KV cache.
         self.id_slot = int(id_slot) if id_slot is not None else None
@@ -314,7 +318,7 @@ class LFM3VLEngine(InferenceEngine):
             # prefill reuse is observable without polling /slots.
             body["stream_options"] = {"include_usage": True}
         # The opener grammar would also constrain the <think> block, so it is thinking-off only.
-        if grammar and self.reply_openers and thinking_budget == 0:
+        if grammar and (self.reply_openers or self.question_openers) and thinking_budget == 0:
             body["grammar"] = self._opener_grammar(messages, forced_opener)
         return body
 
@@ -336,24 +340,46 @@ class LFM3VLEngine(InferenceEngine):
         if forced_opener:
             return f'root ::= {json.dumps(forced_opener)} " " tail\ntail ::= [^\\x00]*\n'
         previous = next((str(m["content"]) for m in reversed(messages) if m["role"] == "assistant"), "")
-        options = [o for o in self.reply_openers if not previous.startswith(o)] or self.reply_openers
+        pool = self.reply_openers or self.question_openers
+        options = [o for o in pool if not previous.startswith(o)] or pool
         alternatives = " | ".join(json.dumps(o) for o in options)
         return f'root ::= opener " " tail\nopener ::= {alternatives}\ntail ::= [^\\x00]*\n'
 
-    def _next_opener(self, history: list[dict[str, Any]]) -> str:
+    @staticmethod
+    def _is_user_question(text: str) -> bool:
+        """Return True when a user transcript looks like a question."""
+        stripped = text.strip()
+        if not stripped:
+            return False
+        if stripped.endswith("?"):
+            return True
+        return bool(
+            re.match(
+                r"^(?:what(?:'s)?|how|can|could|would|will|do|does|did|is|are|was|were|"
+                r"why|where|who|when|which)\s",
+                stripped.lower(),
+            )
+        )
+
+    def _next_opener(self, history: list[dict[str, Any]], user_transcript: str = "") -> str:
         """Rotate through the configured openers, avoiding the one the previous reply used."""
-        if not self.reply_openers:
+        pool = (
+            self.question_openers
+            if self.question_openers and self._is_user_question(user_transcript)
+            else self.reply_openers
+        )
+        if not pool:
             return ""
         previous = next(
             (str(m.get("content", "")) for m in reversed(history) if m.get("role") == "assistant"),
             "",
         )
-        for _ in range(len(self.reply_openers)):
-            self._opener_cursor = (self._opener_cursor + 1) % len(self.reply_openers)
-            opener = self.reply_openers[self._opener_cursor]
+        for _ in range(len(pool)):
+            self._opener_cursor = (self._opener_cursor + 1) % len(pool)
+            opener = pool[self._opener_cursor]
             if not previous.startswith(opener):
                 return opener
-        return self.reply_openers[0]
+        return pool[0]
 
     def _should_attach_image(self, request: InferenceRequest) -> bool:
         """Attach the camera frame on the first turn, after a scene change, or when asked."""
@@ -384,9 +410,14 @@ class LFM3VLEngine(InferenceEngine):
         compact = downscale_keyframe_jpeg(request.keyframes_jpeg[-1], max_dim=self.llm.image_max_dim)
         return build_visual_message(compact, caption=_VISUAL_CAPTION)
 
-    def _build_messages(self, request: InferenceRequest) -> list[dict[str, Any]]:
+    def _build_messages(
+        self, request: InferenceRequest, visual_override: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
         attach_image = self._should_attach_image(request)
-        visual = self._visual_for_turn(request) if attach_image else None
+        if visual_override is not None:
+            visual = visual_override
+        else:
+            visual = self._visual_for_turn(request) if attach_image else None
 
         scene_note = str(request.metadata.get("visual_summary") or "").strip()
         request.metadata["image_attached"] = visual is not None
@@ -482,16 +513,32 @@ class LFM3VLEngine(InferenceEngine):
         # A pre-rolled opener needs the grammar to make the reply start with it, and the grammar
         # cannot run alongside thinking, so thinking turns start with the model's own words.
         forced_opener = (
-            self._next_opener(request.conversation_history)
-            if (self.llm.pre_roll_openers and self.reply_openers and thinking_budget == 0)
+            self._next_opener(request.conversation_history, request.user_transcript)
+            if (
+                self.llm.pre_roll_openers
+                and (self.reply_openers or self.question_openers)
+                and thinking_budget == 0
+            )
             else ""
         )
         strip_text = ""
         strip_buf = ""
 
         try:
+            visual_override = None
+            if (
+                self._pending_visual is None
+                and self._should_attach_image(request)
+                and request.keyframes_jpeg
+            ):
+                compact = await asyncio.to_thread(
+                    downscale_keyframe_jpeg,
+                    request.keyframes_jpeg[-1],
+                    max_dim=self.llm.image_max_dim,
+                )
+                visual_override = build_visual_message(compact, caption=_VISUAL_CAPTION)
             body = self._build_body(
-                self._build_messages(request),
+                self._build_messages(request, visual_override=visual_override),
                 int(request.metadata.get("max_tokens", self.llm.max_tokens)),
                 forced_opener=forced_opener or None,
                 thinking_budget=thinking_budget,

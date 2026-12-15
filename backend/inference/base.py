@@ -413,22 +413,38 @@ def clean_spoken_text(text: str) -> str:
         line = re.sub(r"(?<=[.!?])\s+(?:[-*+•–—]+|\d{1,2}[.)])\s+", " ", line).strip()
         if line:
             lines.append(line)
-    return " ".join(lines).strip()
+    cleaned = " ".join(lines).strip()
+    # Kokoro's phonemizer raises on punctuation-only fragments (e.g. a stray "]" or "...").
+    if not re.search(r"[A-Za-z0-9]", cleaned):
+        return ""
+    return cleaned
+
+
+_VISUAL_KEYWORDS_RE = re.compile(
+    r"\b(see|seeing|look|looking|watch|watching|holding|hold|wear|wearing|"
+    r"shirt|color|colors|background|behind|frame|camera|describe|show|showing|"
+    r"desk|room|object|face|glasses|clothes|"
+    r"finger|fingers|hand|hands|thumb|thumbs|wave|waving|nod|nodding|"
+    r"gesture|gestures|cup|mug|bottle|phone|book|paper|notebook|pen|card|sign|"
+    r"written|writing|smile|smiling|expression|hair|hat|jacket|hoodie|wall|screen)\b",
+    re.IGNORECASE,
+)
+_VISUAL_PHRASES_RE = re.compile(
+    r"(?:\bwhat(?:'s| is)\s+(?:this|that)\b|"
+    r"\bread\s+(?:this|that)\b|"
+    r"\bhow\s+many\s+(?:fingers|hands|objects|items|things)\b|"
+    r"\bcount\s+(?:my|the|these)\b|"
+    r"\bon\s+my\s+(?:desk|shirt|face|head|wall|screen)\b|"
+    r"\bin\s+my\s+hand\b)",
+    re.IGNORECASE,
+)
 
 
 def is_explicit_visual_query(text: str) -> bool:
     """Return True when the user explicitly asks to inspect the live camera frame."""
     if not text:
         return False
-    return bool(
-        re.search(
-            r"\b(see|seeing|look|looking|watch|watching|holding|hold|wear|wearing|"
-            r"shirt|color|colors|background|behind|frame|camera|describe|show|showing|"
-            r"desk|room|object|face|glasses|clothes)\b",
-            text,
-            re.IGNORECASE,
-        )
-    )
+    return bool(_VISUAL_KEYWORDS_RE.search(text) or _VISUAL_PHRASES_RE.search(text))
 
 
 def downscale_keyframe_jpeg(jpeg_bytes: bytes, *, max_dim: int = 320, quality: int = 78) -> bytes:

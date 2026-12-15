@@ -39,31 +39,34 @@ class _SharedFaceLandmarkerRuntime:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mp-face")
-        self._landmarkers: dict[str, Any] = {}
+        self._landmarkers: dict[tuple[str, int], Any] = {}
         self._mp: Any = None
 
-    def get_backend(self, model_path: Path) -> str:
-        self._ensure_loaded(model_path)
+    def get_backend(self, model_path: Path, max_faces: int = 3) -> str:
+        self._ensure_loaded(model_path, max_faces)
         return "mediapipe_face_landmarker"
 
-    def detect(self, model_path: Path, rgb: np.ndarray) -> Any:
-        lm, mp = self._ensure_loaded(model_path)
+    def detect(self, model_path: Path, rgb: np.ndarray, max_faces: int = 3) -> Any:
+        lm, mp = self._ensure_loaded(model_path, max_faces)
         with self._lock:
             return self._executor.submit(self._detect_on_worker, lm, mp, rgb).result()
 
-    def _ensure_loaded(self, model_path: Path) -> tuple[Any, Any]:
-        key = str(model_path.resolve())
+    def _ensure_loaded(self, model_path: Path, max_faces: int = 3) -> tuple[Any, Any]:
+        num_faces = max(1, int(max_faces))
+        key = (str(model_path.resolve()), num_faces)
         with self._lock:
             if key in self._landmarkers:
                 return self._landmarkers[key], self._mp
             require_model_file(model_path, "MediaPipe FaceLandmarker")
-            lm, mp = self._executor.submit(self._create_on_worker, model_path).result()
+            lm, mp = self._executor.submit(
+                self._create_on_worker, model_path, num_faces
+            ).result()
             self._landmarkers[key] = lm
             self._mp = mp
             return lm, mp
 
     @staticmethod
-    def _create_on_worker(model_path: Path) -> tuple[Any, Any]:
+    def _create_on_worker(model_path: Path, max_faces: int = 3) -> tuple[Any, Any]:
         try:
             try:
                 from absl import logging as absl_logging
@@ -79,7 +82,7 @@ class _SharedFaceLandmarkerRuntime:
             options = mp_vision.FaceLandmarkerOptions(
                 base_options=mp_python.BaseOptions(model_asset_path=str(model_path)),
                 running_mode=mp_vision.RunningMode.IMAGE,
-                num_faces=1,
+                num_faces=max(1, int(max_faces)),
                 min_face_detection_confidence=0.45,
                 min_face_presence_confidence=0.45,
                 min_tracking_confidence=0.45,
@@ -120,7 +123,9 @@ class FaceFeatureExtractor:
     def __init__(self, config: VisionConfig | None = None) -> None:
         self.config = config or VisionConfig()
         self._model_path = resolve_repo_path(self.config.face_landmarker_model)
-        self._backend: str = _SHARED_RUNTIME.get_backend(self._model_path)
+        self._backend: str = _SHARED_RUNTIME.get_backend(
+            self._model_path, max_faces=self.config.max_faces
+        )
         # Per-session sliding 150ms history of (timestamp_ns, mouth_aperture_signal)
         self._lip_history: deque[tuple[int, float]] = deque(maxlen=32)
 
@@ -148,7 +153,9 @@ class FaceFeatureExtractor:
             return self._absent_face_event(epoch=epoch, start_ns=t0)
 
         try:
-            result = _SHARED_RUNTIME.detect(self._model_path, rgb)
+            result = _SHARED_RUNTIME.detect(
+                self._model_path, rgb, max_faces=self.config.max_faces
+            )
         except Exception:
             # One malformed frame must not kill the video worker; report it as a missing face.
             return self._absent_face_event(epoch=epoch, start_ns=t0)
@@ -156,17 +163,34 @@ class FaceFeatureExtractor:
         if result is None or not result.face_landmarks:
             return self._absent_face_event(epoch=epoch, start_ns=t0)
 
-        landmarks = result.face_landmarks[0]
+        face_count = len(result.face_landmarks)
+        primary_idx = 0
+        if face_count > 1:
+            best_area = -1.0
+            for idx, candidate in enumerate(result.face_landmarks):
+                xs = [float(lm.x) for lm in candidate]
+                ys = [float(lm.y) for lm in candidate]
+                area = (max(xs) - min(xs)) * (max(ys) - min(ys)) if xs and ys else 0.0
+                if area > best_area:
+                    best_area = area
+                    primary_idx = idx
+
+        landmarks = result.face_landmarks[primary_idx]
         mar = self._compute_inner_lip_mar(landmarks)
 
         blendshapes: dict[str, float] = {}
-        if result.face_blendshapes:
-            for bs in result.face_blendshapes[0]:
+        if result.face_blendshapes and primary_idx < len(result.face_blendshapes):
+            for bs in result.face_blendshapes[primary_idx]:
                 blendshapes[bs.category_name] = float(bs.score)
 
         yaw, pitch, roll = 0.0, 0.0, 0.0
-        if result.facial_transformation_matrixes:
-            mat = np.asarray(result.facial_transformation_matrixes[0], dtype=np.float64)
+        if (
+            result.facial_transformation_matrixes
+            and primary_idx < len(result.facial_transformation_matrixes)
+        ):
+            mat = np.asarray(
+                result.facial_transformation_matrixes[primary_idx], dtype=np.float64
+            )
             yaw, pitch, roll = self.extract_euler_from_matrix(mat)
 
         geometry = self.extract_tracking_geometry(landmarks)
@@ -180,6 +204,7 @@ class FaceFeatureExtractor:
             pitch=pitch,
             roll=roll,
             geometry=geometry,
+            face_count=face_count,
             start_ns=t0,
         )
 
@@ -194,6 +219,7 @@ class FaceFeatureExtractor:
         pitch: float = 0.0,
         roll: float = 0.0,
         geometry: dict[str, Any] | None = None,
+        face_count: int | None = None,
         timestamp_ns: int | None = None,
         start_ns: int | None = None,
     ) -> FaceStateEvent:
@@ -227,7 +253,10 @@ class FaceFeatureExtractor:
         smiling = smile_avg > 0.40
         brow_furrowed = brow_avg > 0.40
 
+        resolved_face_count = (int(face_count) if face_count is not None else 1) if face_present else 0
         tags = [gaze, mouth_state]
+        if resolved_face_count > 1:
+            tags.append("multiple_faces")
         if smiling:
             tags.append("smiling")
         if brow_furrowed:
@@ -239,6 +268,7 @@ class FaceFeatureExtractor:
         return FaceStateEvent(
             epoch=epoch,
             face_present=True,
+            face_count=resolved_face_count,
             gaze_direction=gaze,
             yaw=round(float(yaw), 2),
             pitch=round(float(pitch), 2),
@@ -426,6 +456,7 @@ class FaceFeatureExtractor:
         return FaceStateEvent(
             epoch=epoch,
             face_present=False,
+            face_count=0,
             gaze_direction="user_away",
             mouth_state="mouth_closed",
             context_tag="[User: user_away, mouth_closed]",

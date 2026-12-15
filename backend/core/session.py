@@ -41,7 +41,7 @@ from backend.core.events import (
 from backend.core.presence import PresenceEvent, PresenceTracker
 from backend.core.telemetry import StageProfiler
 from backend.inference import create_engine
-from backend.inference.base import InferenceEngine, InferenceRequest
+from backend.inference.base import InferenceEngine, InferenceRequest, is_explicit_visual_query
 from backend.vision.face_features import FaceFeatureExtractor
 from backend.vision.frame_filter import DynamicVisualBuffer
 
@@ -204,6 +204,7 @@ class SessionOrchestrator:
         self._continuation_audio: bytes = b""
         self._last_eou_eval_ns: int = 0
         self._eou_task: asyncio.Task[Any] | None = None
+        self._utterance_visual_primed: int = -1
         self._speaker_pending_pcm: list[bytes] = []
         self._speaker_task: asyncio.Task[Any] | None = None
         self._played_ms_by_epoch: dict[int, float] = {}
@@ -247,6 +248,10 @@ class SessionOrchestrator:
         self._presence_watch_task: asyncio.Task[None] | None = None
         self._welcome_task: asyncio.Task[None] | None = None
         self._absence_prompted: bool = False
+        self._away_prompted: bool = False
+        self._last_away_prompt_ns: int = 0
+        self._multi_face_prompted: bool = False
+        self._last_multi_face_prompt_ns: int = 0
         self._interview_started: bool = False
         # Optional raw packet capture for replay benchmarking (no-op unless the env var is set)
         self._capture = capture_from_env()
@@ -416,6 +421,25 @@ class SessionOrchestrator:
                 "epoch": self.epoch_counter.current,
             }
         )
+        # An explicit visual question surfaced in the live partial: prefill the current camera
+        # frame into the engine's prompt cache now, while the user finishes the sentence.
+        if self._utterance_visual_primed != utterance_id and is_explicit_visual_query(partial):
+            freshest = self._freshest_frame_jpeg()
+            if freshest is not None:
+                self._utterance_visual_primed = utterance_id
+                try:
+                    token = await self.engine.prime_visual(freshest)
+                except Exception as exc:
+                    logger.debug("early prime_visual failed: %s", exc)
+                    token = None
+                if token is not None:
+                    self._primed_frames[token] = (
+                        self._latest_keyframe_id,
+                        self._latest_keyframe_emb,
+                        time.perf_counter_ns(),
+                    )
+                    while len(self._primed_frames) > 8:
+                        self._primed_frames.pop(next(iter(self._primed_frames)))
 
     def _invalidate_asr_utterance(self) -> None:
         """Invalidate in-flight decodes of an utterance whose audio a finalize already took."""
@@ -579,7 +603,13 @@ class SessionOrchestrator:
                 del self._speech_chunks[0]
             self._speech_chunks.append(pcm16_bytes)
             self._speech_frames_count += 1
-            self._feed_asr(pcm16_bytes)
+            # Only schedule a new live partial decode on confident speech: during low-confidence
+            # hysteresis-release frames right before silence the decode lock must stay free for
+            # the speculative transcript that starts shortly after.
+            self._feed_asr(
+                pcm16_bytes,
+                schedule_partial=vad_event.probability >= self.config.vad.threshold,
+            )
             self._speaker_pending_pcm.append(pcm16_bytes)
             if self._speaker_task is None or self._speaker_task.done():
                 batch = b"".join(self._speaker_pending_pcm)
@@ -625,7 +655,7 @@ class SessionOrchestrator:
                 self._start_speculation()
             if vad_event.silence_duration_ms < self.config.turn_detector.fast_commit_silence_ms:
                 return
-            if (now_ns - self._last_eou_eval_ns) < 100_000_000:
+            if (now_ns - self._last_eou_eval_ns) < 64_000_000:
                 return
             if self._eou_task is not None and not self._eou_task.done():
                 return
@@ -989,6 +1019,7 @@ class SessionOrchestrator:
             "type": "face_state",
             "frame_ts_ms": capture_ts_ms,
             "face_present": face_ev.face_present,
+            "face_count": face_ev.face_count,
             "gaze_direction": face_ev.gaze_direction,
             "yaw": face_ev.yaw,
             "pitch": face_ev.pitch,
@@ -1099,10 +1130,14 @@ class SessionOrchestrator:
 
     async def _handle_presence_events(self, events: list[PresenceEvent]) -> None:
         snapshot = self.presence.snapshot()
-        if snapshot.present:
-            state = "looking" if snapshot.looking_at_camera else "looking_away"
-        else:
+        if not snapshot.present:
             state = "absent"
+        elif snapshot.multiple_faces:
+            state = "multiple_faces"
+        elif snapshot.looking_at_camera:
+            state = "looking"
+        else:
+            state = "looking_away"
         if events or state != self._presence_hud_state:
             self._presence_hud_state = state
             await self._send_json(
@@ -1114,10 +1149,18 @@ class SessionOrchestrator:
                     "looking_at_camera": snapshot.looking_at_camera,
                     "absent_for_s": round(snapshot.absent_for_s, 1),
                     "away_for_s": round(snapshot.away_for_s, 1),
+                    "face_count": snapshot.face_count,
+                    "multiple_faces": snapshot.multiple_faces,
+                    "multiple_faces_for_s": round(snapshot.multiple_faces_for_s, 1),
+                    "away_direction": snapshot.away_direction,
                 }
             )
         for event in events:
             self.profiler.increment(f"presence_{event.kind}")
+            if event.kind in ("looked_back", "left_view"):
+                self._away_prompted = False
+            if event.kind in ("multiple_faces_cleared", "left_view"):
+                self._multi_face_prompted = False
             if event.kind == "returned" and self._absence_prompted:
                 self._absence_prompted = False
                 if self.config.presence.proactive and (
@@ -1135,26 +1178,98 @@ class SessionOrchestrator:
                 events = self.presence.poll()
                 if events:
                     await self._handle_presence_events(events)
-                await self._maybe_prompt_absence()
+                if not await self._maybe_prompt_absence():
+                    if not await self._maybe_prompt_multiple_faces():
+                        await self._maybe_prompt_looking_away()
         except asyncio.CancelledError:
             raise
 
-    async def _maybe_prompt_absence(self) -> None:
+    async def _maybe_prompt_absence(self) -> bool:
         """Speak once when the candidate has been out of view long enough and everyone is idle."""
         if not self.config.presence.proactive or self._absence_prompted or self._closed:
-            return
+            return False
         if not self._interview_started or not self.presence.ever_seen:
-            return
+            return False
         snapshot = self.presence.snapshot()
         if snapshot.present or snapshot.absent_for_s < self.config.presence.prompt_absent_after_s:
-            return
+            return False
         if not self._agent_idle():
-            return
+            return False
         self._absence_prompted = True
         seconds = max(1, int(round(snapshot.absent_for_s)))
         await self._launch_proactive_turn(
             f"[Event: the candidate left the camera view {seconds} s ago and has not spoken]"
         )
+        return True
+
+    async def _maybe_prompt_multiple_faces(self) -> bool:
+        """Check in once when more than one face stays visible on camera while everyone is idle."""
+        if not self.config.presence.proactive or self._multi_face_prompted or self._closed:
+            return False
+        if not self._interview_started or not self.presence.ever_seen:
+            return False
+        snapshot = self.presence.snapshot()
+        if (
+            not snapshot.present
+            or not snapshot.multiple_faces
+            or snapshot.multiple_faces_for_s < self.config.presence.prompt_multi_face_after_s
+        ):
+            return False
+        now_ns = time.perf_counter_ns()
+        if (
+            self._last_multi_face_prompt_ns
+            and (now_ns - self._last_multi_face_prompt_ns)
+            < int(self.config.presence.multi_face_prompt_cooldown_s * 1e9)
+        ):
+            return False
+        if not self._agent_idle():
+            return False
+        self._multi_face_prompted = True
+        self._last_multi_face_prompt_ns = now_ns
+        self.profiler.increment("presence_proactive_multi_face")
+        seconds = max(1, int(round(snapshot.multiple_faces_for_s)))
+        people = max(2, int(snapshot.face_count))
+        await self._launch_proactive_turn(
+            f"[Event: {people} people have been visible on camera for {seconds} s]"
+        )
+        return True
+
+    async def _maybe_prompt_looking_away(self) -> bool:
+        """Check in once when the candidate has looked away from the screen for a while."""
+        if not self.config.presence.proactive or self._away_prompted or self._closed:
+            return False
+        if not self._interview_started or not self.presence.ever_seen:
+            return False
+        snapshot = self.presence.snapshot()
+        if (
+            not snapshot.present
+            or snapshot.looking_at_camera
+            or snapshot.away_for_s < self.config.presence.prompt_away_after_s
+        ):
+            return False
+        now_ns = time.perf_counter_ns()
+        if (
+            self._last_away_prompt_ns
+            and (now_ns - self._last_away_prompt_ns)
+            < int(self.config.presence.away_prompt_cooldown_s * 1e9)
+        ):
+            return False
+        if not self._agent_idle():
+            return False
+        self._away_prompted = True
+        self._last_away_prompt_ns = now_ns
+        self.profiler.increment("presence_proactive_away")
+        seconds = max(1, int(round(snapshot.away_for_s)))
+        if snapshot.away_direction in ("looking_left", "looking_right"):
+            event_text = (
+                f"[Event: the candidate has been looking off to the side for {seconds} s]"
+            )
+        else:
+            event_text = (
+                f"[Event: the candidate has been looking away from the screen for {seconds} s]"
+            )
+        await self._launch_proactive_turn(event_text)
+        return True
 
     async def _welcome_back_after_return(self, event: PresenceEvent) -> None:
         """Welcome the candidate back once, unless they start talking or a reply is in progress."""

@@ -44,8 +44,8 @@ Warmup turns (labelled `warmup_turns_excluded` in `benchmark_summary.json`) run 
 
 | Run | n (timed turns) | Turns answered | P50 | P90 | P95 | Max | <500 ms % | False endpoints | EOU commit P50 | ASR P50 | LLM first clause P50 | TTS first clause P50 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Audio-only | 40 | 40/40 | 292.4 ms | 491.6 ms | 525.5 ms | 607.3 ms | 92.5% | 0 | 243.7 ms | 0.2 ms | 183.0 ms | 1.3 ms |
-| With video | 40 | 40/40 | 294.9 ms | 724.0 ms | 740.5 ms | 1034.0 ms | 82.5% | 0 | 251.3 ms | 0.7 ms | 188.9 ms | 1.3 ms |
+| Audio-only | 40 | 40/40 | 295.8 ms | 534.1 ms | 582.3 ms | 607.7 ms | 85.0% | 0 | 244.2 ms | 2.8 ms | 213.4 ms | 1.5 ms |
+| With video | 40 | 40/40 | 310.1 ms | 738.0 ms | 773.5 ms | 871.6 ms | 82.5% | 0 | 248.5 ms | 1.6 ms | 245.8 ms | 1.3 ms |
 
 `n` is the number of timed turns in the run. One-time model warmup runs before the timed turns and is excluded from these statistics. Measured by `benchmarks/e2e_ttfab.py` with real-time pacing: 16 kHz PCM16 audio in 32 ms frames, one frame per 32 ms of wall clock (webcam frames in the with-video row), so values include capture framing, VAD/EOU, ASR, LLM and TTS. TTFAB = last speech sample of the user's utterance -> first agent audio byte at the server.
 

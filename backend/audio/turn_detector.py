@@ -74,8 +74,10 @@ class TurnDetector:
         self.sample_rate = int(sample_rate)
         self._session: Any = None
         self._input_name: str | None = None
-        self._mel_fb = _slaney_mel_filterbank(self.sample_rate)
-        self._hann_win = np.hanning(_N_FFT + 1)[:-1]  # periodic Hann (torch.hann_window)
+        self._mel_fb = _slaney_mel_filterbank(self.sample_rate).astype(np.float32)
+        self._hann_win = np.hanning(_N_FFT + 1)[:-1].astype(
+            np.float32
+        )  # periodic Hann (torch.hann_window)
         self._load_model()
 
     @property
@@ -113,6 +115,9 @@ class TurnDetector:
         t0 = time.perf_counter_ns()
         face_present = bool(face_state.face_present) if face_state else False
         mouth_closed = (face_state.mouth_state == "mouth_closed") if face_state else True
+        actively_speaking = (
+            face_state.mouth_state == "actively_speaking" if face_present and face_state else False
+        )
 
         # Fast short-circuit (<0.05 ms, no ONNX) before minimum pause duration
         if silence_duration_ms < 80.0:
@@ -162,8 +167,16 @@ class TurnDetector:
         onnx_prob = self._infer_onnx(audio_f32)
 
         # Fuse the semantic score with the visual cue: a closed mouth on camera is weak evidence
-        # the user finished; an open mouth is strong evidence they are still mid-thought.
-        visual_bias = 0.10 if (face_present and mouth_closed) else (-0.12 if face_present else 0.0)
+        # the user finished; actively moving lips are strong evidence they are still mid-thought,
+        # while a still open mouth is a weaker "not finished" cue.
+        if face_present and mouth_closed:
+            visual_bias = 0.10
+        elif actively_speaking:
+            visual_bias = -0.16
+        elif face_present:
+            visual_bias = -0.10
+        else:
+            visual_bias = 0.0
         prob = max(0.0, min(1.0, onnx_prob + visual_bias))
         reason = "smart_turn_v3+av" if face_present else "smart_turn_v3"
 
@@ -226,13 +239,15 @@ class TurnDetector:
         x = (x - x.mean()) / np.sqrt(x.var() + 1e-7)
 
         pad = _N_FFT // 2
-        padded = np.pad(x.astype(np.float64), (pad, pad), mode="reflect")
+        padded = np.pad(x, (pad, pad), mode="reflect")
         frames = sliding_window_view(padded, _N_FFT)[::_HOP]
         power = np.abs(np.fft.rfft(frames * self._hann_win, axis=-1)) ** 2
-        log_spec = np.log10(np.maximum(1e-10, power @ self._mel_fb)).T[:, :-1]
-        log_spec = np.maximum(log_spec, log_spec.max() - 8.0)
-        log_spec = (log_spec + 4.0) / 4.0
-        return log_spec[None, :, :].astype(np.float32)
+        log_spec = np.log10(
+            np.maximum(np.float32(1e-10), power.astype(np.float32) @ self._mel_fb)
+        ).T[:, :-1]
+        log_spec = np.maximum(log_spec, log_spec.max() - np.float32(8.0))
+        log_spec = (log_spec + np.float32(4.0)) / np.float32(4.0)
+        return log_spec[None, :, :].astype(np.float32, copy=False)
 
     @staticmethod
     def _to_float32(pcm16: bytes | np.ndarray) -> np.ndarray:

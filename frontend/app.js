@@ -1013,8 +1013,16 @@
     const state = data && data.state;
     let label = "Presence: —";
     if (state === "looking") label = "In view · looking";
-    else if (state === "looking_away") label = "In view · looking away";
-    else if (state === "absent") {
+    else if (state === "multiple_faces") {
+      label = `Multiple faces (${data.face_count || 2})`;
+    } else if (state === "looking_away") {
+      const awayS = Number(data.away_for_s || 0);
+      const side =
+        data.away_direction === "looking_left" ||
+        data.away_direction === "looking_right";
+      const base = side ? "Looking to side" : "In view · looking away";
+      label = awayS >= 3 ? `${base} ${Math.round(awayS)}s` : base;
+    } else if (state === "absent") {
       const awayS = Number(data.absent_for_s || 0);
       label = awayS > 0 ? `Away ${Math.round(awayS)}s` : "Away";
     }
@@ -1022,7 +1030,7 @@
     const variant =
       state === "looking"
         ? "hud-chip-ok"
-        : state === "absent"
+        : state === "absent" || state === "multiple_faces"
         ? "hud-chip-alert"
         : state === "looking_away"
         ? "hud-chip-warn"

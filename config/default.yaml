@@ -77,6 +77,7 @@ vision:
   jaw_open_threshold: 0.14
   mar_open_threshold: 0.22
   lip_motion_var_threshold: 0.0025
+  max_faces: 3
 
 barge_in:
   enabled: true
@@ -96,6 +97,16 @@ presence:
   prompt_absent_after_s: 8.0
   welcome_back_delay_s: 1.5
   away_ratio_threshold: 0.5
+  # Proactive check-in after looking to the side / away this long while idle, and the minimum
+  # seconds between such prompts.
+  prompt_away_after_s: 6.0
+  away_prompt_cooldown_s: 20.0
+  # Debounce before committing multiple_faces / multiple_faces_cleared.
+  multi_face_after_s: 1.0
+  multi_face_clear_after_s: 1.5
+  # Proactive check-in after >1 face stays visible this long while idle, and its cooldown.
+  prompt_multi_face_after_s: 3.0
+  multi_face_prompt_cooldown_s: 20.0
 
 context:
   # History is trimmed in blocks (to half) when either bound is hit; each trim re-prefills the
@@ -123,6 +134,11 @@ context:
     - "I see."
     - "Got it."
     - "Uh-huh."
+  # Openers preferred when the user asked a question; same cached-audio mechanism as above.
+  question_openers:
+    - "Let's see."
+    - "Sure."
+    - "Okay."
 
 telemetry:
   history_size: 500

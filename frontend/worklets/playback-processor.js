@@ -1,7 +1,7 @@
 /**
  * 24kHz PCM ring-buffer playback AudioWorkletProcessor.
  * - Continuous fractional-phase linear resampling from 24000 Hz -> globalThis.sampleRate.
- * - 24ms jitter pre-buffer per epoch to eliminate inter-clause choppiness.
+ * - 20ms jitter pre-buffer per epoch (one server chunk) for snappy first-audio start.
  * - Tracks exact played_samples -> played_ms per active epoch.
  * - Drops zombie chunks whose epoch !== activeEpoch.
  * - Supports <3ms soft linear ramp-down flush on barge-in.
@@ -24,8 +24,9 @@ class PlaybackProcessor extends AudioWorkletProcessor {
     this._activeEpoch = 0;
     this._playedSourceSamples = 0;
 
-    // 24ms jitter pre-buffer (576 samples @ 24kHz) for snappy first-audio start
-    this._prebufferSamples = Math.round(this._sourceRate * 0.024);
+    // 20ms jitter pre-buffer (480 samples @ 24kHz = one server chunk) so playback starts
+    // on chunk 1 instead of waiting for two 20 ms chunks (40 ms) of pre-buffer.
+    this._prebufferSamples = Math.round(this._sourceRate * 0.020);
     this._buffering = true;
     this._streamEnded = false;
 

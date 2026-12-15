@@ -7,6 +7,7 @@ import asyncio
 import base64
 import json
 import os
+import threading
 import time
 import zipfile
 from collections.abc import AsyncIterator
@@ -27,8 +28,11 @@ from backend.inference import (
     LFM3VLEngine,
     create_engine,
 )
+from backend.inference import lfm3_vl as lfm3_vl_module
 from backend.inference.base import (
     StreamingBracketFilter,
+    clean_spoken_text,
+    is_explicit_visual_query,
     prepare_utterance_pcm24k,
     resample_pcm16_hq,
 )
@@ -180,6 +184,84 @@ def test_hq_resampling_to_24k() -> None:
     assert len(out_24k) == 2400 * 2
 
 
+def test_explicit_visual_query_classifier_broadened() -> None:
+    positives = [
+        "What's this on my desk?",
+        "How many fingers am I holding up?",
+        "Read this note",
+        "Look at my mug",
+        "Can you see my hat?",
+        "I'm waving at you",
+        "Tell me what's written on the paper",
+        "What is on my wall?",
+        "Is there anything in my hand?",
+        "Count my thumbs",
+    ]
+    negatives = [
+        "",
+        "What is Redis?",
+        "How do hash maps work?",
+        "Right now I'm building a voice agent",
+        "I like distributed systems and caching",
+    ]
+    for text in positives:
+        assert is_explicit_visual_query(text) is True, text
+    for text in negatives:
+        assert is_explicit_visual_query(text) is False, text
+
+
+@pytest.mark.asyncio
+async def test_question_aware_openers_and_grammar() -> None:
+    cfg = load_config()
+    assert cfg.context.question_openers == ["Let's see.", "Sure.", "Okay."]
+
+    assert LFM3VLEngine._is_user_question("What is Redis?") is True
+    assert LFM3VLEngine._is_user_question("How does it work") is True
+    assert LFM3VLEngine._is_user_question("Can you explain that") is True
+    assert LFM3VLEngine._is_user_question("I built a cache.") is False
+    assert LFM3VLEngine._is_user_question("") is False
+
+    fallback = LFM3VLEngine(LLMConfig(autostart=False), reply_openers=["Got it.", "I see."])
+    assert fallback.question_openers == ["Got it.", "I see."]
+    await fallback.close()
+
+    async with MockLlamaServer("It is an in-memory store.").running() as mock:
+        engine = _engine(
+            mock.base_url,
+            reply_openers=["Got it.", "I see."],
+            question_openers=["Let's see.", "Sure."],
+        )
+        history = [{"role": "assistant", "content": "Let's see. It is fast."}]
+        assert engine._next_opener(history, "What is Redis?") == "Sure."
+        assert engine._next_opener([], "I built a cache.") == "Got it."
+        assert engine._next_opener([], "What is Redis?") == "Sure."
+
+        # stream_response forces a question-pool opener and grammar for a question turn.
+        req = InferenceRequest(
+            epoch=81,
+            user_transcript="What is Redis?",
+            metadata={"visual_changed": False, "turn_index": 1},
+        )
+        _ = [c async for c in engine.stream_response(req)]
+        grammar = mock.requests[-1][1]["grammar"]
+        assert any(grammar.startswith(f"root ::= {json.dumps(o)} ") for o in engine.question_openers)
+        assert not any(grammar.startswith(f"root ::= {json.dumps(o)} ") for o in engine.reply_openers)
+
+        # A non-question turn uses the reply-opener pool instead.
+        req2 = InferenceRequest(
+            epoch=82,
+            user_transcript="I built a cache.",
+            metadata={"visual_changed": False, "turn_index": 2},
+        )
+        _ = [c async for c in engine.stream_response(req2)]
+        grammar2 = mock.requests[-1][1]["grammar"]
+        assert any(grammar2.startswith(f"root ::= {json.dumps(o)} ") for o in engine.reply_openers)
+        assert not any(
+            grammar2.startswith(f"root ::= {json.dumps(o)} ") for o in engine.question_openers
+        )
+        await engine.close()
+
+
 # ---------------------------------------------------------------------------
 # LFM3-VL engine against a mock llama-server
 # ---------------------------------------------------------------------------
@@ -269,6 +351,38 @@ async def test_lfm3_vl_visual_gating_and_keyframe_downscale() -> None:
 
 
 @pytest.mark.asyncio
+async def test_lfm3_vl_downscales_keyframe_off_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    ok, enc = cv2.imencode(".jpg", np.zeros((480, 480, 3), dtype=np.uint8))
+    assert ok
+    frame = enc.tobytes()
+    calls: list[dict] = []
+    original = lfm3_vl_module.downscale_keyframe_jpeg
+
+    def _tracked(jpeg_bytes: bytes, *, max_dim: int = 320, quality: int = 78) -> bytes:
+        calls.append({"thread": threading.get_ident(), "max_dim": max_dim})
+        return original(jpeg_bytes, max_dim=max_dim, quality=quality)
+
+    monkeypatch.setattr(lfm3_vl_module, "downscale_keyframe_jpeg", _tracked)
+    main_thread = threading.get_ident()
+
+    async with MockLlamaServer("You are holding a cup.").running() as mock:
+        engine = _engine(mock.base_url, llm_kwargs={"image_max_dim": 224})
+        req = InferenceRequest(
+            epoch=91,
+            user_transcript="What am I holding in my hand?",
+            keyframes_jpeg=[frame],
+            metadata={"visual_changed": False, "turn_index": 1},
+        )
+        _ = [c async for c in engine.stream_response(req)]
+        assert len(calls) == 1
+        assert calls[0]["thread"] != main_thread
+        assert calls[0]["max_dim"] == 224
+        assert len(_image_parts(mock.requests[-1][1])) == 1
+        assert req.metadata["image_attached"] is True
+        await engine.close()
+
+
+@pytest.mark.asyncio
 async def test_lfm3_vl_mid_stream_cancel_and_recovery() -> None:
     """cancel(epoch) ends a stalled SSE stream in <25 ms without loop errors; the next turn works."""
     loop = asyncio.get_running_loop()
@@ -354,6 +468,8 @@ async def test_lfm3_vl_spoken_clauses_strip_list_and_markdown_markers() -> None:
     assert all(not clause.startswith(("1.", "2.")) for clause in synthesized)
     assert " ".join(" ".join(synthesized).split()) == "Use a cache. Measure first."
     assert " ".join("".join(c.text_delta for c in chunks).split()) == "Use a cache. Measure first."
+    assert clean_spoken_text("]") == ""
+    assert clean_spoken_text("... ") == ""
 
 
 @pytest.mark.asyncio

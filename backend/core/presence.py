@@ -21,7 +21,14 @@ from typing import Literal
 from backend.config import PresenceConfig
 from backend.core.events import FaceStateEvent
 
-PresenceEventKind = Literal["left_view", "returned", "looked_away", "looked_back"]
+PresenceEventKind = Literal[
+    "left_view",
+    "returned",
+    "looked_away",
+    "looked_back",
+    "multiple_faces",
+    "multiple_faces_cleared",
+]
 
 # Intervals older than this are dropped; utterance windows are seconds, not minutes.
 _INTERVAL_RETENTION_S = 60.0
@@ -59,6 +66,10 @@ class PresenceSnapshot:
     last_event_duration_s: float = 0.0
     utterance: UtteranceAttention | None = None
     utterance_age_s: float = 0.0
+    face_count: int = 0
+    multiple_faces: bool = False
+    multiple_faces_for_s: float = 0.0
+    away_direction: str = ""
 
 
 class PresenceTracker:
@@ -68,6 +79,10 @@ class PresenceTracker:
         self.config = config or PresenceConfig()
         self._absent_after_ns = max(1, int(self.config.absent_after_s * 1e9))
         self._away_after_ns = max(1, int(self.config.away_after_s * 1e9))
+        self._multi_face_after_ns = max(1, int(self.config.multi_face_after_s * 1e9))
+        self._multi_face_clear_after_ns = max(
+            1, int(self.config.multi_face_clear_after_s * 1e9)
+        )
 
         now = time.perf_counter_ns()
         self._last_observe_ns = now
@@ -81,6 +96,12 @@ class PresenceTracker:
         self._last_centered_ns = 0
         self._away_observed_since_ns = 0
         self._away_since_ns = 0
+        self._face_count = 0
+        self._multiple_faces = False
+        self._multi_face_observed_since_ns = 0
+        self._multi_face_clear_since_ns = 0
+        self._multiple_faces_since_ns = 0
+        self._away_direction = ""
 
         self._present_intervals: deque[tuple[int, int]] = deque(maxlen=256)
         self._looking_intervals: deque[tuple[int, int]] = deque(maxlen=256)
@@ -99,6 +120,8 @@ class PresenceTracker:
         events: list[PresenceEvent] = []
         present = bool(face_event.face_present)
         centered = present and face_event.gaze_direction == "looking_at_camera"
+        count = face_event.face_count if face_event.face_count > 0 else (1 if present else 0)
+        self._face_count = count
 
         if present:
             self._face_seen_ns = now
@@ -114,6 +137,7 @@ class PresenceTracker:
                 if not first_ever:
                     events.append(self._emit("returned", now, away_s))
             if centered:
+                self._away_direction = ""
                 self._away_observed_since_ns = 0
                 self._last_centered_ns = now
                 if not self._looking:
@@ -124,12 +148,32 @@ class PresenceTracker:
                         self._away_since_ns = 0
                         events.append(self._emit("looked_back", now, away_s))
             else:
+                self._away_direction = str(face_event.gaze_direction)
                 if self._away_observed_since_ns == 0:
                     self._away_observed_since_ns = now
                 if self._looking and (now - self._away_observed_since_ns) >= self._away_after_ns:
                     events.append(self._commit_looked_away(now))
         elif self._present and (now - self._face_seen_ns) >= self._absent_after_ns:
             events.append(self._commit_left_view(now))
+
+        if count > 1:
+            self._multi_face_clear_since_ns = 0
+            if self._multi_face_observed_since_ns == 0:
+                self._multi_face_observed_since_ns = now
+            if (
+                not self._multiple_faces
+                and (now - self._multi_face_observed_since_ns) >= self._multi_face_after_ns
+            ):
+                events.append(self._commit_multiple_faces(now))
+        else:
+            self._multi_face_observed_since_ns = 0
+            if self._multiple_faces:
+                if self._multi_face_clear_since_ns == 0:
+                    self._multi_face_clear_since_ns = now
+                if (
+                    now - self._multi_face_clear_since_ns
+                ) >= self._multi_face_clear_after_ns:
+                    events.append(self._commit_multi_face_cleared(now))
 
         if events:
             self._trim(now)
@@ -147,6 +191,19 @@ class PresenceTracker:
             events.append(self._commit_looked_away(now))
         if (now - self._face_seen_ns) >= self._absent_after_ns:
             events.append(self._commit_left_view(now))
+        elif self._present:
+            if (
+                not self._multiple_faces
+                and self._multi_face_observed_since_ns
+                and (now - self._multi_face_observed_since_ns) >= self._multi_face_after_ns
+            ):
+                events.append(self._commit_multiple_faces(now))
+            if (
+                self._multiple_faces
+                and self._multi_face_clear_since_ns
+                and (now - self._multi_face_clear_since_ns) >= self._multi_face_clear_after_ns
+            ):
+                events.append(self._commit_multi_face_cleared(now))
         if events:
             self._trim(now)
         return events
@@ -187,6 +244,16 @@ class PresenceTracker:
             last_event_duration_s=last.duration_s if last else 0.0,
             utterance=utterance,
             utterance_age_s=(now - utterance.finished_ns) / 1e9 if utterance else 0.0,
+            face_count=self._face_count,
+            multiple_faces=self._multiple_faces,
+            multiple_faces_for_s=(
+                (now - self._multiple_faces_since_ns) / 1e9
+                if self._multiple_faces and self._multiple_faces_since_ns
+                else 0.0
+            ),
+            away_direction=(
+                self._away_direction if self._present and not self._looking else ""
+            ),
         )
 
     def _clock(self, candidate_ns: int | None) -> int:
@@ -215,8 +282,34 @@ class PresenceTracker:
         self._looking_start_ns = 0
         self._away_observed_since_ns = 0
         self._away_since_ns = 0
+        self._face_count = 0
+        self._away_direction = ""
+        self._multi_face_observed_since_ns = 0
+        self._multi_face_clear_since_ns = 0
+        if self._multiple_faces:
+            self._multiple_faces = False
+            self._multiple_faces_since_ns = 0
         self._absent_since_ns = end_ns
         return self._emit("left_view", now_ns)
+
+    def _commit_multiple_faces(self, now_ns: int) -> PresenceEvent:
+        self._multiple_faces = True
+        self._multiple_faces_since_ns = self._multi_face_observed_since_ns
+        self._multi_face_observed_since_ns = 0
+        self._multi_face_clear_since_ns = 0
+        return self._emit("multiple_faces", now_ns)
+
+    def _commit_multi_face_cleared(self, now_ns: int) -> PresenceEvent:
+        duration_s = (
+            (now_ns - self._multiple_faces_since_ns) / 1e9
+            if self._multiple_faces_since_ns
+            else 0.0
+        )
+        self._multiple_faces = False
+        self._multiple_faces_since_ns = 0
+        self._multi_face_clear_since_ns = 0
+        self._multi_face_observed_since_ns = 0
+        return self._emit("multiple_faces_cleared", now_ns, duration_s)
 
     def _emit(self, kind: PresenceEventKind, at_ns: int, duration_s: float = 0.0) -> PresenceEvent:
         event = PresenceEvent(kind=kind, at_ns=at_ns, duration_s=duration_s)

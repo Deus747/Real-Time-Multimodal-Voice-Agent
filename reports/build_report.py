@@ -1393,9 +1393,10 @@ and recovery paths that keep a dead engine from leaving dead air.</p>
 {table(["Event / setting", "Default", "Behaviour"], [
   ["<span class='note'>left_view</span>", "≥ 1.5 s out of frame", "Presence badge goes absent; the turn's live context says so"],
   ["<span class='note'>returned</span>", "back in view", "One welcome-back turn after a 1.5 s grace period, cancelled by speech"],
-  ["<span class='note'>looked_away</span> / <span class='note'>looked_back</span>", "≥ 1.0 s off-camera", "Gaze state in the live-context sentence and per-answer away ratio"],
-  ["Proactive check-in", "8 s absent, agent idle", "One natural question whether the candidate is still there, once per absence"],
-  ["<span class='note'>presence.proactive</span>", "true", "Master switch; false disables both proactive turns"],
+  ["<span class='note'>looked_away</span> / <span class='note'>looked_back</span>", "≥ 1.0 s off-camera", "Side/away gaze in live context, per-answer away ratio; proactive check-in after 6 s idle (20 s cooldown)"],
+  ["<span class='note'>multiple_faces</span> / <span class='note'>_cleared</span>", "≥ 1.0 s &gt;1 face (up to 3)", "Largest face stays primary; HUD alert badge + live context + proactive check-in after 3 s idle (20 s cooldown)"],
+  ["Proactive absence check-in", "8 s absent, agent idle", "One natural question whether the candidate is still there, once per absence"],
+  ["<span class='note'>presence.proactive</span>", "true", "Master switch; false disables all proactive presence turns"],
 ], num_cols=())}
 <p>The LLM never sees raw sensor values: it gets one sentence per turn ("The candidate left the camera
 view 6 s ago.") or an <span class="note">[Event: ...]</span> message for a proactive turn. Proactive turns
@@ -1486,7 +1487,7 @@ thinking-off.</p>
         ["Image pre-fill", "<span class='note'>prime_visual</span> pre-fills a scene-change frame into the pinned slot while the user talks, tracked by token", "Image turn prefills 39–49 new tokens; first clause 129–139 ms vs 172 ms unprimed"],
         ["Per-turn image gate and freshest frame", "MobileCLIP cosine to the last image sent < 0.85, 30 s refresh, explicit visual questions, first turn; 224 px; freshest frame at turn time", f"Static turns send zero image bytes; no-image {T['p50']:.0f} ms P50 vs image {I['p50']:.0f} ms"],
         ["Bounded long-turn ASR", "Single-flight decodes with stale-skip; 320 ms committed-prefix pauses; decodes bounded to 10 s; 32 s monologue commit", f"Long-utterance WER {WER_LONG['wer'] * 100:.1f}%, decode {WER_LONG['decode_p50_ms']:.0f} ms P50; replay medians stable at 253–266 ms"],
-        ["Presence and proactive check-ins", "Debounced <span class='note'>left_view</span>/<span class='note'>returned</span>/<span class='note'>looked_away</span>; one natural sentence per turn; one check-in after 8 s out of view; welcome-back on return", "Proactive turns are counted separately and excluded from TTFAB; one or two occurred per replay video"],
+        ["Presence and proactive check-ins", "Debounced <span class='note'>left_view</span>/<span class='note'>returned</span>/<span class='note'>looked_away</span>/<span class='note'>multiple_faces</span>; one natural sentence per turn; proactive check-ins for absence (8 s), side/away gaze (6 s), and multiple faces (3 s)", "Proactive turns are counted separately and excluded from TTFAB; one or two occurred per replay video"],
         ["Recovery and profiling", "30 s request, 4 s first-token and 6 s stall timeouts; 5 s health watchdog; spoken recovery line; <span class='note'>[TURN]</span> log per turn", "A stalled server never leaves dead air; every turn is diagnosable from one line"],
         ["Echo-referenced barge-in", "Threshold follows the reply audio being played and a learned room-echo coupling; interruptible until client playback ends", "0 false interrupts/min at −30 to −6 dB speaker echo; 13/13 interruptions caught at 150 ms P50"],
         ["Epoch-based cancellation", "One monotonic epoch across packets, generation and playback; epoch purge and exact <span class='note'>played_ms</span> truncation", f"{BARG['p50']:.3f} ms server cutoff; interrupted replies resume from the words actually heard"],
@@ -1609,7 +1610,7 @@ session. The open-speaker results come from the offline echo benchmark.</li>
 what the model replied, and explicit visual questions are answered from the attached frame, but there
 is no quantitative visual-QA benchmark. This report claims latency and gating results only.</li>
 <li><b>Background load adds variance.</b> Measurements ran under normal desktop background load rather than an isolated benchmark boot, so a dedicated machine would likely show lower tails. Presence decisions are
-rule-based on face presence, not identity tracking, so a second person in frame is not modelled.</li>
+rule-based on face count and pose, not visual face-identity recognition (speaker continuity tracks voice identity separately).</li>
 </ol>
 <h2>Next measurements</h2>
 <ul>

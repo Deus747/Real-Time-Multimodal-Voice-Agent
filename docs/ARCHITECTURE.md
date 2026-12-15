@@ -19,7 +19,7 @@ The voice agent runs as a single FastAPI/Uvicorn process. Each client connection
 | `backend/config.py` | Pydantic config models, YAML loader (`VOICE_AGENT_CONFIG`), local cache environment, repo-relative path resolution |
 | `backend/gpu.py` | CUDA provider selection, `require_cuda()`, GPU session options with small non-spinning host pools, CUDA/cuDNN DLL preload |
 | `backend/core/session.py` | `SessionOrchestrator`: audio/video handlers, turn buffers, speculation, EOU commit, inference launch, barge-in reconciliation, presence turns, telemetry emission |
-| `backend/core/presence.py` | `PresenceTracker`: debounced `left_view`/`returned`/`looked_away`/`looked_back`, per-answer away ratio, absent/away timers, proactive check-in eligibility |
+| `backend/core/presence.py` | `PresenceTracker`: debounced `left_view`/`returned`/`looked_away`/`looked_back`/`multiple_faces`/`multiple_faces_cleared`, per-answer away ratio, absent/away/multi-face timers, proactive check-in eligibility |
 | `backend/core/capture.py` | `SessionCapture`: opt-in raw packet and timestamp recording (`VOICE_AGENT_CAPTURE_DIR`) for replay |
 | `backend/core/bus.py` | `AsyncEventBus`: bounded per-topic queues, drop-oldest backpressure, `purge_stale_epoch()` |
 | `backend/core/events.py` | Typed events (`VADEvent`, `TurnCommitEvent`, `FaceStateEvent`, `KeyframeEvent`, `BargeInEvent`, …) and the monotonic `EpochCounter` |
@@ -67,7 +67,7 @@ sequenceDiagram
     Note over O: Any further speech frame cancels the task and discards the queue.
 
     Note over C,G: User stops. Smart Turn earns a commit.
-    O->>G: Smart Turn evaluate (to_thread) every 100 ms after the fast-commit floor
+    O->>G: Smart Turn evaluate (to_thread) every 64 ms after the fast-commit floor
     G-->>O: complete at 0.80 or higher after 224 ms of silence
     O->>O: adopt speculative transcript; bump epoch
     O-->>C: epoch_sync + agent_state=AGENT_SPEAKING
@@ -88,7 +88,7 @@ Two details keep the image path from paying a second prefill. When a scene chang
 
 The first audio byte is also decoupled from the model. At startup the configured reply openers are synthesized and cached; the engine plays one through a pre-roll stream while the LLM generates the rest, and the GBNF grammar forces the same opener text so the words heard match the transcript. TTFAB therefore counts the opener byte, while `vlm_ttft_ms` (the model's first generated clause) and `opener_ms` are recorded separately.
 
-Presence is a per-session rule layer over the face events. `PresenceTracker.observe()` debounces per-frame face state into `left_view` (≥ 1.5 s out of frame), `returned`, `looked_away` (≥ 1.0 s off-camera) and `looked_back`, and carries an away ratio per answer. `SessionOrchestrator` turns the latest state into one natural live-context sentence per turn, emits a `presence` HUD message, counts the events in telemetry, and — when `presence.proactive` is true, the agent is idle and the candidate has been absent for `presence.prompt_absent_after_s` (8 s) — launches one proactive turn with an `[Event: ...]` message. A return after such a prompt schedules one welcome-back turn after a 1.5 s grace period, cancelled if the candidate starts talking first.
+Presence is a per-session rule layer over the face events (MediaPipe `FaceLandmarker` runs with `vision.max_faces = 3` and picks the largest face as primary). `PresenceTracker.observe()` debounces per-frame face state into `left_view` (≥ 1.5 s out of frame), `returned`, `looked_away` (≥ 1.0 s off-camera, tracking side vs general direction), `looked_back`, `multiple_faces` (≥ 1.0 s with >1 face visible), and `multiple_faces_cleared` (≥ 1.5 s back to one face), and carries an away ratio per answer. `SessionOrchestrator` turns the latest state into one natural live-context sentence per turn, emits a `presence` HUD message, counts the events in telemetry, and — when `presence.proactive` is true and the agent is idle — launches one proactive `[Event: ...]` turn per episode after `prompt_absent_after_s` (8 s) out of view, `prompt_multi_face_after_s` (3 s) with >1 face visible, or `prompt_away_after_s` (6 s) looking off to the side / away (with 20 s cooldowns). A return after an absence prompt schedules one welcome-back turn after a 1.5 s grace period, cancelled if the candidate starts talking first.
 
 ### 3.1 Camera path and capture timestamp
 
@@ -232,12 +232,12 @@ Server → client:
 | `vision.scene_change_similarity` / `vision.image_refresh_s` | `0.85` / `30.0` | Re-attach an image when its MobileCLIP cosine to the last image sent falls below 0.85, or the sent image is older than 30 s |
 | `barge_in.onset_frames_required` / `stage2_verify_delay_ms` | `3` / `350` | Balanced preset timing (3-of-5 window); strict/fast presets override the onset count |
 | `llm.thinking_level` / `thinking_budgets` | `off` / `64`, `192`, `512` tokens | Optional reasoning before the reply; switchable per session from the UI |
-| `context.reply_openers` | 5 phrases | Pre-synthesized at startup; the grammar forces one, and the previous opener is excluded when the model chooses |
+| `context.reply_openers` / `question_openers` | 5 + 3 phrases | Pre-synthesized at startup; the grammar forces one (selecting from `question_openers` for user questions) and excludes the previous opener |
 | `context.max_turns` / `max_context_chars` | `48` / `16000` | Trimmed in blocks to half to preserve prompt-prefix reuse |
 | `asr.segment_pause_ms` / `asr.max_segment_s` | `320` / `10.0` | Freeze the transcript at a turn-ending pause; bound every decode for continuous talkers |
 | `llm.pre_roll_openers` / `llm.image_max_dim` | `true` / `224` | Stream the cached opener first; longest edge of the one image per visual turn |
 | `llm.first_token_timeout_s` / `stall_timeout_s` / `watchdog_interval_s` | `4.0` / `6.0` / `5.0` | Timeouts that end a stalled turn; the watchdog restarts a dead llama-server |
 | `llm.request_timeout_s` / `prime_timeout_s` | `30.0` / `12.0` | Whole-request bound; background image-prime bound |
 | `presence.absent_after_s` / `away_after_s` | `1.5` / `1.0` | Debounce before a leave or look-away event |
-| `presence.prompt_absent_after_s` / `welcome_back_delay_s` | `8.0` / `1.5` | One proactive check-in after 8 s absent; welcome-back after 1.5 s back in view |
+| `presence.prompt_absent_after_s` / `prompt_away_after_s` / `prompt_multi_face_after_s` | `8.0` / `6.0` / `3.0` | Proactive check-in thresholds while idle (with 20 s cooldowns for look-away and multi-face); welcome-back after `1.5 s` back in view |
 | `presence.proactive` / `away_ratio_threshold` | `true` / `0.5` | Master switch for proactive turns; per-answer away ratio definition |

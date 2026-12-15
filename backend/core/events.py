@@ -103,6 +103,7 @@ class FaceStateEvent(BaseEvent):
     """Gaze, head pose, mouth state, and overlay geometry for one video frame."""
 
     face_present: bool = False
+    face_count: int = 0
     gaze_direction: GazeDirection = "user_away"
     yaw: float = 0.0
     pitch: float = 0.0

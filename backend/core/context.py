@@ -286,6 +286,18 @@ class ConversationContextManager:
             return self._face_state_sentence_without_tracker()
         snap = self.presence.snapshot()
         if snap.present:
+            if snap.multiple_faces:
+                if not snap.looking_at_camera:
+                    if snap.away_direction in ("looking_left", "looking_right"):
+                        return (
+                            "More than one person is visible on camera, and the candidate is "
+                            "looking off to the side."
+                        )
+                    return (
+                        "More than one person is visible on camera, and the candidate is "
+                        "looking away."
+                    )
+                return "More than one person is visible on camera."
             if snap.last_event_kind == "returned" and snap.last_event_age_s <= RETURNED_SUMMARY_S:
                 return (
                     "The candidate just came back into view after "
@@ -300,6 +312,8 @@ class ConversationContextManager:
             ):
                 return "The candidate looked away for most of their answer."
             if not snap.looking_at_camera:
+                if snap.away_direction in ("looking_left", "looking_right"):
+                    return "The candidate is in view but looking off to the side."
                 return "The candidate is in view but looking away."
             return "The candidate is in view and looking at the camera."
         if not snap.ever_seen:
@@ -310,6 +324,8 @@ class ConversationContextManager:
         """Presence summary when debounced tracking is disabled (latest frame only)."""
         if self._latest_face is None:
             return "The candidate has not appeared on camera yet."
+        if self._latest_face.face_count > 1:
+            return "More than one person is visible on camera."
         if not self._latest_face.face_present:
             return "The candidate is not in view."
         if self._latest_face.gaze_direction == "looking_at_camera":

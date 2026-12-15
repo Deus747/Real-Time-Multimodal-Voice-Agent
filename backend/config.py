@@ -132,6 +132,8 @@ class VisionConfig(BaseModel):
     jaw_open_threshold: float = 0.14
     mar_open_threshold: float = 0.22
     lip_motion_var_threshold: float = 0.0025
+    # Number of faces MediaPipe FaceLandmarker can detect simultaneously.
+    max_faces: int = 3
 
 
 class BargeInConfig(BaseModel):
@@ -161,6 +163,17 @@ class PresenceConfig(BaseModel):
     welcome_back_delay_s: float = 1.5
     # Fraction of the last utterance spent looking away for "looked away for most of their answer".
     away_ratio_threshold: float = 0.5
+    # Proactive check-in after looking to the side / away this long while idle.
+    prompt_away_after_s: float = 6.0
+    # Minimum seconds between proactive look-away prompts.
+    away_prompt_cooldown_s: float = 20.0
+    # Debounce before committing multiple_faces / multiple_faces_cleared.
+    multi_face_after_s: float = 1.0
+    multi_face_clear_after_s: float = 1.5
+    # Proactive check-in after more than one face stays visible this long while idle.
+    prompt_multi_face_after_s: float = 3.0
+    # Minimum seconds between proactive multi-face prompts.
+    multi_face_prompt_cooldown_s: float = 20.0
 
 
 class ContextConfig(BaseModel):
@@ -189,6 +202,8 @@ class ContextConfig(BaseModel):
     # Short acknowledgments the grammar forces as the reply opener. Their TTS audio is
     # synthesized at startup and spoken immediately (llm.pre_roll_openers).
     reply_openers: list[str] = Field(default_factory=list)
+    # Openers preferred when the user asked a question (still cached TTS audio).
+    question_openers: list[str] = Field(default_factory=lambda: ["Let's see.", "Sure.", "Okay."])
 
     @property
     def llm_system_prompt(self) -> str:
