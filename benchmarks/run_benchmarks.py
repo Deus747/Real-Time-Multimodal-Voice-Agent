@@ -23,9 +23,9 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 RESULTS_DIR = _REPO_ROOT / "benchmarks" / "results"
-# The YouTube interview audio is real human speech; synthetic tones are correctly rejected by
+# External speech clips provide real human utterances; synthetic tones are correctly rejected by
 # Smart Turn and cannot measure EOU accuracy.
-YOUTUBE_UTTERANCES = 10
+EXTERNAL_CLIP_UTTERANCES = 10
 TURN_PAUSE_MS = 300.0
 TURN_OPEN_MOUTH_PAUSE_MS = 160.0
 TURN_TRUNCATION_RATIO = 0.60
@@ -76,15 +76,15 @@ def query_gpu_info() -> dict[str, Any]:
 
 
 def load_real_speech_utterances() -> list[tuple[str, np.ndarray]]:
-    """Complete human utterances at 16 kHz from the YouTube interview fixture."""
+    """Complete human utterances at 16 kHz from an optional external video clip."""
     utterances: list[tuple[str, np.ndarray]] = []
     try:
         from benchmarks.e2e_ttfab import load_youtube_audio, youtube_utterances
 
-        segments = youtube_utterances(load_youtube_audio(), YOUTUBE_UTTERANCES)
-        utterances.extend((f"youtube_{idx}", seg) for idx, seg in enumerate(segments))
+        segments = youtube_utterances(load_youtube_audio(), EXTERNAL_CLIP_UTTERANCES)
+        utterances.extend((f"clip_{idx}", seg) for idx, seg in enumerate(segments))
     except Exception as exc:
-        print(f"[BENCH] YouTube fixture unavailable ({exc}); skipping it for EOU")
+        print(f"[BENCH] External speech clip unavailable ({exc}); skipping it for EOU")
     return utterances
 
 
@@ -602,8 +602,8 @@ def _render_e2e_section(e2e: dict[str, Any]) -> list[str]:
         "Regenerate with:",
         "",
         "```bash",
-        ".venv\\Scripts\\python.exe -m benchmarks.e2e_ttfab --rounds 3 --no-video",
-        ".venv\\Scripts\\python.exe -m benchmarks.e2e_ttfab --rounds 3",
+        ".venv\\Scripts\\python.exe -m benchmarks.e2e_ttfab --rounds 5 --no-video",
+        ".venv\\Scripts\\python.exe -m benchmarks.e2e_ttfab --rounds 5",
         "```",
         "",
     ]
@@ -648,7 +648,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     lines.append(
         f"| End-of-Turn (EOU) | `{td['backend']}` | Latency P50 / P95 | "
         f"{td['latency_ms']['p50']} ms / {td['latency_ms']['p95']} ms "
-        f"({td.get('utterances', 0)} real YouTube utterances "
+        f"({td.get('utterances', 0)} real speech utterances "
         f"at a {td.get('pause_ms', 0):.0f} ms pause: "
         f"P(complete) {td.get('mean_complete_probability', 'N/A')}, "
         f"complete EOU {td['mouth_closed_eou_rate_pct']}%, "
@@ -736,6 +736,10 @@ def rewrite_markdown_report() -> int:
     except (OSError, json.JSONDecodeError) as exc:
         print(f"[BENCH] Failed to load {summary_path}: {exc}", file=sys.stderr)
         return 1
+    e2e = load_e2e_ttfab_summary()
+    if e2e:
+        summary["e2e_ttfab"] = e2e
+        summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     md_path = RESULTS_DIR / "benchmark_report.md"
     md_path.write_text(render_markdown_report(summary), encoding="utf-8")
     print(f"Wrote {md_path} (from {summary_path.name} and the e2e result files)")

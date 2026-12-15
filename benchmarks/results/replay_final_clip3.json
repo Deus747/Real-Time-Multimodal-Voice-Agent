@@ -1,5 +1,5 @@
 {
-  "source": "benchmarks\\fixtures\\youtube\\iBng4nGFKu8.mp4",
+  "source": "external_clip_3",
   "source_kind": "video",
   "source_duration_s": 240.0,
   "mode": "polite",

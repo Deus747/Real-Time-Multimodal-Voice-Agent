@@ -85,11 +85,11 @@ video = load("benchmarks/results/e2e_ttfab.json")
 components = load("benchmarks/results/benchmark_summary.json")
 
 REPLAY_RUNS = (
-    ("bMo2Rg_wNTQ", "Conversation lesson, natural pauses"),
-    ("DcrWVdEABq8", "Continuous talk, cuts and pauses"),
-    ("iBng4nGFKu8", "Continuous talk, looks away"),
+    ("Clip 1", "clip1", "Conversation lesson, natural pauses"),
+    ("Clip 2", "clip2", "Continuous talk, cuts and pauses"),
+    ("Clip 3", "clip3", "Continuous talk, looks away"),
 )
-REPLAY = [(vid, desc, load(f"benchmarks/results/replay_final_{vid}.json")) for vid, desc in REPLAY_RUNS]
+REPLAY = [(label, desc, load(f"benchmarks/results/replay_final_{vid}.json")) for label, vid, desc in REPLAY_RUNS]
 REPLAY_TURNS = [
     turn
     for _, _, run in REPLAY
@@ -566,13 +566,13 @@ def filter_chart() -> str:
 def replay_chart() -> str:
     fig, ax = plt.subplots(figsize=(6.6, 2.9))
     colors = (ACCENT, "#B54708", "#667085")
-    for (vid, desc, run), color in zip(REPLAY, colors):
+    for (label, _desc, run), color in zip(REPLAY, colors):
         values = [t["ttfab_ms"] for t in run["turns"] if t.get("ttfab_ms") is not None]
         ecdf(
             ax,
             values,
             color,
-            f"{vid} (n = {run['n']}, {run['under_500ms_pct']:.0f}% < 500)",
+            f"{label} (n = {run['n']}, {run['under_500ms_pct']:.0f}% < 500)",
             lw=1.7,
         )
     for limit in (400, 500):
@@ -986,10 +986,12 @@ zero false endpoints.</p>
 <h2>Real recorded speech, through the same pipeline</h2>
 <p class="lede" style="font-size:9.4pt">240 s per video, polite turn-taking, 53 turns. This is the primary
 live-like evidence: the source pauses while the agent speaks and resumes 300 ms after it stops.</p>
-{table(["Video", "n", "P50", "P90", "P95", "&lt; 400 ms", "&lt; 500 ms", "EOU P50", "LLM clause P50", "False EOF"], replay_rows, num_cols=(1,2,3,4,5,6,7,8,9), highlight_rows=(0,1,2))}
+{table(["Evaluation clip", "n", "P50", "P90", "P95", "&lt; 400 ms", "&lt; 500 ms", "EOU P50", "LLM clause P50", "False EOF"], replay_rows, num_cols=(1,2,3,4,5,6,7,8,9), highlight_rows=(0,1,2))}
 <p class="small">The no-image and image-attached rows in the scripted table are computed from the turn log's
-<span class="note">image_attached</span> field. All videos are single-speaker clips; no model is stubbed and
-the binary framing is the browser's. Two of the three false-endpoint flags in the continuous videos are
+<span class="note">image_attached</span> field. The three external 480p single-speaker clips are not bundled
+in the repository; their full per-turn logs are committed under <span class="note">benchmarks/results/replay_final_*.json</span>
+and <span class="note">benchmarks/replay.py --source</span> runs on any local video. No model is stubbed and
+the binary framing is the browser's. Two of the three false-endpoint flags in the continuous clips are
 deliberate forced commits after 32 s of uninterrupted speech (`max_turn_speech`), and the 2–3 s turns after
 such a reply are fragments spanning the agent's answer in polite replay; one genuine early commit
 (100 ms pause, unfinished sentence) remains in ~53 turns. The replay distributions keep every timed turn,
@@ -1042,7 +1044,7 @@ pre-synthesized opener. The tail is where real speech differs from the scripted 
 talking without sentence-final pauses leaves the endpointer waiting. The two continuous videos reach
 P90 {REPLAY[1][2]['ttfab_ms']['p90']:.0f} ms and {REPLAY[2][2]['ttfab_ms']['p90']:.0f} ms, and P95
 {REPLAY[1][2]['ttfab_ms']['p95']:.0f} ms and {REPLAY[2][2]['ttfab_ms']['p95']:.0f} ms.</p>
-{table(["Video", "TTFAB P50", "EOU P50", "LLM clause P50", "Speculative", "Image"], replay_stage_rows, num_cols=(1,2,3,4,5))}
+{table(["Evaluation clip", "TTFAB P50", "EOU P50", "LLM clause P50", "Speculative", "Image"], replay_stage_rows, num_cols=(1,2,3,4,5))}
 <div class="callout"><span class="k">The three false endpoints, explained.</span> In the continuous
 videos, 2 of the 3 flags are deliberate forced commits after 32 s of uninterrupted speech: no pause
 decides the turn, so the agent must eventually answer a monologue. The 2–3 s "turns" after such a
@@ -1358,14 +1360,14 @@ operation rather than a model restart.</p>
 no image at all after the first turn, which is why the common turn keeps the text-only distribution.</p>
 <h2>Barge-in</h2>
 {table(["Metric", "P50 (ms)", "P95 (ms)", "Max (ms)", "n"], barge_rows, num_cols=(1,2,3,4))}
-<div class="callout"><span class="k">Full budget.</span> 4 onset frames × 32 ms = 128 ms of
-qualification + {BARG['p50']:.2f} ms server cutoff + 2.5 ms client ramp-down ≈ 131 ms, inside the
-150 ms target. The cutoff metric starts at the first qualifying frame and excludes the onset
-qualification, so the ~131 ms figure is an arithmetic decomposition over measured and configured
-values, not a separately measured acoustic number.</div>
+<div class="callout"><span class="k">Full budget.</span> 3 onset frames × 32 ms = 96 ms of
+qualification (3-of-5 window) + {BARG['p50']:.2f} ms server cutoff + 2.5 ms client ramp-down ≈ 99 ms
+(up to ~131 ms with a one-frame dip), inside the 150 ms target. The cutoff metric starts at the first
+qualifying frame and excludes the onset qualification, so the ~99 ms figure is an arithmetic
+decomposition over measured and configured values, not a separately measured acoustic number.</div>
 <h2>What happens on an interruption</h2>
 <ul>
-<li><b>Stage 1 confirms.</b> Four consecutive 32 ms frames pass the VAD and RMS floors, with a mouth
+<li><b>Stage 1 confirms.</b> Three qualifying 32 ms frames within a 5-frame window pass the VAD and RMS floors, with a mouth
 requirement when a face is visible. The threshold follows the reply audio being played and a learned
 room-echo coupling, so the agent's own voice on open speakers does not cancel the reply.</li>
 <li><b>The epoch advances.</b> The controller bumps the monotonic epoch, purges queued events for the
@@ -1519,7 +1521,7 @@ speech and camera frames. Component and recognition benchmarks run each module i
 <h2>Scripted end-to-end</h2>
 <ul>
 <li><b>Audio:</b> 16 kHz mono PCM16 in 32 ms frames, one frame per 32 ms of wall clock. Webcam
-frames are delivered at about 5 fps from a video fixture.</li>
+frames are delivered at about 5 fps from a talking-head video source (or synthetic frames when no local clip is supplied).</li>
 <li><b>Ground truth:</b> the last 10 ms window above −35 dBFS in the utterance, mapped onto the wall
 clock of the paced stream. TTFAB includes up to one 32 ms capture frame, VAD, end-of-turn, ASR, LLM
 and TTS; network transit and the playback pre-buffer are excluded.</li>
@@ -1533,8 +1535,9 @@ treated as a latency sample.</li>
 </ul>
 <h2>Real-speech replay</h2>
 <ul>
-<li><b>Source:</b> a local video file (decoded with PyAV at ~4.5 fps, resized to 384×384) or a session
-capture directory. Audio and frames are sent as the same binary packets the browser sends.</li>
+<li><b>Source:</b> any local video file (decoded with PyAV at ~4.5 fps, resized to 384×384) or a session
+capture directory. The three reference clips are external media not bundled in the repository; their per-turn
+result JSONs are committed in <span class="note">benchmarks/results/</span>. Audio and frames use the browser's binary framing.</li>
 <li><b>Turn-taking:</b> in polite mode the source pauses while the agent speaks and resumes 300 ms after
 the reply ends; overlap mode keeps talking and exercises barge-in. Each video is run for a fixed 240 s,
 so no turns are selected.</li>
@@ -1605,8 +1608,7 @@ session. The open-speaker results come from the offline echo benchmark.</li>
 <li><b>Visual-verbal accuracy is not scored.</b> The harness logs whether a turn attached an image and
 what the model replied, and explicit visual questions are answered from the attached frame, but there
 is no quantitative visual-QA benchmark. This report claims latency and gating results only.</li>
-<li><b>Background load adds variance.</b> A browser and Steam were running during measurement. That is
-realistic for a laptop, but a clean machine would likely show lower tails. Presence decisions are
+<li><b>Background load adds variance.</b> Measurements ran under normal desktop background load rather than an isolated benchmark boot, so a dedicated machine would likely show lower tails. Presence decisions are
 rule-based on face presence, not identity tracking, so a second person in frame is not modelled.</li>
 </ol>
 <h2>Next measurements</h2>

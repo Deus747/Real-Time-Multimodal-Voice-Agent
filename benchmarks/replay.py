@@ -5,8 +5,8 @@ is 16 kHz PCM16 mono in 32 ms frames paced on the wall clock, camera JPEGs are 3
 ~4.5 fps with the timestamped binary video header from the wire contract. Two sources are
 supported:
 
-- a local video file (e.g. a YouTube download): audio and video are decoded with PyAV, the video
-  is sampled at 4.5 fps and resized to 384x384
+- a local video file (any external .mp4/.webm/.mkv clip): audio and video are decoded with PyAV,
+  the video is sampled at 4.5 fps and resized to 384x384
 - a capture directory written by `backend/core/capture.py` (`VOICE_AGENT_CAPTURE_DIR`): the
   recorded packets are replayed on their recorded timeline
 
@@ -26,7 +26,7 @@ and the committed transcript does not read as a completed thought. Model warmup 
 the timed turns and is excluded from the statistics.
 
 Usage:
-    .venv\\Scripts\\python.exe -m benchmarks.replay --source benchmarks/fixtures/youtube/<id>.mp4 --max-seconds 180
+    .venv\\Scripts\\python.exe -m benchmarks.replay --source <path/to/video.mp4> --max-seconds 180
 """
 
 from __future__ import annotations

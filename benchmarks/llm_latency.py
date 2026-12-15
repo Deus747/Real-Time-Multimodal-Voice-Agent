@@ -48,6 +48,7 @@ from backend.inference.llama_server import ensure_llama_server
 
 RESULTS_DIR = _REPO_ROOT / "benchmarks" / "results"
 DEFAULT_IMAGE = _REPO_ROOT / "benchmarks" / "fixtures" / "llm_frame.jpg"
+BUNDLED_FALLBACK_IMAGE = _REPO_ROOT / "frontend" / "assets" / "avatar" / "neutral.jpg"
 
 # Short spoken interview answers: each turn grows the prompt by ~45-60 tokens, the realistic
 # shape of a 3-5 minute interview before history trimming kicks in.
@@ -272,12 +273,15 @@ async def main_async(args: argparse.Namespace) -> int:
         system_prompt=system_prompt,
         id_slot=None if args.auto_slot else args.slot,
     )
+    ext_clip = _REPO_ROOT / "benchmarks" / "fixtures" / "youtube_test.mp4"
     image_source = (
         Path(args.image)
         if args.image
         else DEFAULT_IMAGE
         if DEFAULT_IMAGE.is_file()
-        else _REPO_ROOT / "benchmarks" / "fixtures" / "youtube_test.mp4"
+        else ext_clip
+        if ext_clip.is_file()
+        else BUNDLED_FALLBACK_IMAGE
     )
     image_jpeg = load_image(image_source)
     image_turns = parse_turns(args.image_turns, min(args.turns, len(CANDIDATE_TURNS)))
@@ -329,7 +333,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--prime-delay-ms", type=float, default=400.0, help="lead time between prime_visual and the turn"
     )
     parser.add_argument("--image-turns", default="0,6,12", help="turn indices attaching an image, or 'all'")
-    parser.add_argument("--image", default="", help="JPEG fixture (default: benchmarks/fixtures/llm_frame.jpg or a video frame)")
+    parser.add_argument(
+        "--image",
+        default="",
+        help="JPEG/video path (default: local fixture if present, else bundled neutral.jpg)",
+    )
     parser.add_argument("--max-tokens", type=int, default=0, help="override llm.max_tokens (0 = config)")
     parser.add_argument("--base-url", default="")
     parser.add_argument("--slot", type=int, default=0, help="pinned llama-server slot (id_slot)")

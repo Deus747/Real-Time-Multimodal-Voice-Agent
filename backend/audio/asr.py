@@ -15,7 +15,7 @@ long answer would make the end-of-turn decode the slowest stage. When the user p
 mid-utterance and then continues, the session commits the transcript of the audio before that
 pause as a fixed prefix (`commit_prefix`); later decodes only cover the audio after it.
 `asr.segment_pause_ms` is kept above the fast-commit silence so only longer pauses split:
-WER measurements on the YouTube fixtures showed that splitting at every 160 ms inter-word
+WER measurements on external speech clips showed that splitting at every 160 ms inter-word
 pause costs ~0.8 points (boundary words get cut), while 320 ms stays within 0.2 points of a
 single full-utterance decode and keeps the commit decode near 100 ms.
 

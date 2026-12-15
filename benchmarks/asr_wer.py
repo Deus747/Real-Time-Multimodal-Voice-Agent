@@ -1,11 +1,11 @@
 """Word-error-rate and commit-latency evaluation of the live ASR path.
 
-Test items come from YouTube talking-head clips with English subtitles
-(`benchmarks/fixtures/youtube/*.mp4` from the replay harness plus an optional
-`benchmarks/fixtures/asr/` directory). Each item is cut at Silero VAD pauses so the reference
-words and the audio match exactly, and the cut mirrors a real turn boundary: the live session
-only ever finalises after a pause. `--save-test-set`/`--test-set` keep the item list fixed
-while comparing checkpoints.
+Test items come from external talking-head video clips with English WebVTT subtitles
+(placed under `benchmarks/fixtures/clips/`, `benchmarks/fixtures/asr/`, or
+`benchmarks/fixtures/youtube/`; external media is not bundled in the repository). Each item is cut
+at Silero VAD pauses so the reference words and the audio match exactly, and the cut mirrors a real
+turn boundary: the live session only ever finalises after a pause. `--save-test-set`/`--test-set`
+keep the item list fixed while comparing checkpoints.
 
 Every item is then replayed through the production `StreamingASREngine` in 32 ms frames with
 the same state machine `SessionOrchestrator.handle_audio_frame` uses:
@@ -60,7 +60,7 @@ FRAME_MS = FRAME_SAMPLES * 1000.0 / SAMPLE_RATE
 START_SILENCE_MS = 64.0
 TAIL_SILENCE_S = 0.32  # enough trailing silence for the 224 ms fast-commit path to run
 
-FIXTURE_DIRS = ("benchmarks/fixtures/youtube", "benchmarks/fixtures/asr")
+FIXTURE_DIRS = ("benchmarks/fixtures/clips", "benchmarks/fixtures/youtube", "benchmarks/fixtures/asr")
 CACHE_DIR = REPO_ROOT / ".scratch" / "asr_vad_cache"
 
 # checkpoint key -> local onnx-asr directory (same layout as scripts/download_models.py)
@@ -115,7 +115,7 @@ def subtitle_path(clip: Path) -> Path | None:
 def parse_subtitles(path: Path) -> list[Word]:
     """Flatten a VTT into timed words.
 
-    YouTube auto-captions carry one timestamp per word inside each cue; every cue repeats the
+    Word-timed auto-captions carry one timestamp per word inside each cue; every cue repeats the
     previous display line as plain text, so only lines with an inline timestamp are new words.
     Manual captions have no word timing, so their words are spread evenly over the cue.
     """

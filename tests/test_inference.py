@@ -476,22 +476,37 @@ def test_parakeet_tdt_gpu_asr_partial_finalize_and_reset() -> None:
     asr = StreamingASREngine(para_dir)
     assert asr.backend.startswith("parakeet_tdt_0.6b_v2_")
 
-    yt_clip = REPO_ROOT / "benchmarks" / "fixtures" / "youtube_test.mp4"
-    if yt_clip.is_file():
-        container = av.open(str(yt_clip))
+    ext_clip = REPO_ROOT / "benchmarks" / "fixtures" / "youtube_test.mp4"
+    if ext_clip.is_file():
+        container = av.open(str(ext_clip))
         resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
         parts = [rf.to_ndarray().reshape(-1) for f in container.decode(audio=0) for rf in resampler.resample(f)]
         container.close()
         pcm16 = np.concatenate(parts).astype(np.int16)[: 16000 * 10]
-        for i in range(0, len(pcm16), 512):
-            asr.accept_pcm16(pcm16[i : i + 512].tobytes())
-        partial = asr.transcribe()
-        assert asr.buffered_ms == pytest.approx(10_000.0)
-        text = asr.finalize()
-        assert text == partial
-        assert "interview" in text.lower()
-        assert any(p in text for p in (".", ","))
-        assert asr.buffered_ms == 0.0
+        expected_word = "interview"
+        expected_ms = 10_000.0
+    else:
+        from backend.inference.base import KokoroONNXSynthesizer
+
+        cfg = load_config()
+        if not (REPO_ROOT / cfg.tts.model_path).is_file():
+            pytest.skip("Neither external test clip nor Kokoro TTS model is present")
+        tts = KokoroONNXSynthesizer(cfg.tts.model_path, cfg.tts.voices_path, voice=cfg.tts.voice)
+        assert tts.load()
+        pcm24 = tts.synthesize_pcm24k("Welcome to the technical interview today.", voice=cfg.tts.voice)
+        pcm16 = np.frombuffer(resample_pcm16_hq(pcm24, 24000, 16000), dtype="<i2").copy()
+        expected_word = "interview"
+        expected_ms = len(pcm16) * 1000.0 / 16000.0
+
+    for i in range(0, len(pcm16), 512):
+        asr.accept_pcm16(pcm16[i : i + 512].tobytes())
+    partial = asr.transcribe()
+    assert asr.buffered_ms == pytest.approx(expected_ms)
+    text = asr.finalize()
+    assert text == partial
+    assert expected_word in text.lower()
+    assert any(p in text for p in (".", ","))
+    assert asr.buffered_ms == 0.0
 
     asr.accept_pcm16(np.zeros(1600, dtype=np.int16).tobytes())
     asr.reset()

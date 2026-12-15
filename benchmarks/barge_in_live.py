@@ -77,7 +77,19 @@ from benchmarks.replay import (
 )
 
 RESULTS_DIR = _REPO_ROOT / "benchmarks" / "results"
-DEFAULT_CLIP = _REPO_ROOT / "benchmarks" / "fixtures" / "youtube" / "bMo2Rg_wNTQ.mp4"
+CLIP_SEARCH_DIRS = (
+    _REPO_ROOT / "benchmarks" / "fixtures" / "clips",
+    _REPO_ROOT / "benchmarks" / "fixtures" / "youtube",
+)
+
+
+def _default_clip() -> Path | None:
+    for directory in CLIP_SEARCH_DIRS:
+        if directory.is_dir():
+            matches = sorted(directory.glob("*.mp4"))
+            if matches:
+                return matches[0]
+    return None
 
 OUT_SR = 24000
 OUT_PER_TICK = int(OUT_SR * FRAME_S)
@@ -606,7 +618,12 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--clip", default=str(DEFAULT_CLIP), help="talking-head video used for interruptions")
+    default_clip = _default_clip()
+    parser.add_argument(
+        "--clip",
+        default=str(default_clip) if default_clip is not None else "",
+        help="path to an external talking-head video clip (.mp4) used for interruptions",
+    )
     parser.add_argument("--clip-seconds", type=float, default=240.0)
     parser.add_argument("--trials", type=int, default=6, help="interrupted replies")
     parser.add_argument("--controls", type=int, default=2, help="replies played to the end")
@@ -620,6 +637,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--name", default=None)
     args = parser.parse_args(argv)
+    if not args.clip or not Path(args.clip).is_file():
+        print(
+            "[BARGE] No external talking-head video clip found. Pass --clip <path/to/video.mp4> "
+            "(external clips are not bundled in the repository).",
+            file=sys.stderr,
+        )
+        return 1
     args.name = args.name or ("headphones" if args.echo_db is None else f"echo{int(args.echo_db)}db")
 
     summary = asyncio.run(main_async(args))

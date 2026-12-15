@@ -44,7 +44,10 @@ SPEECH_DBFS = -35.0
 
 RESULTS_DIR = _REPO_ROOT / "benchmarks" / "results"
 CACHE_DIR = _REPO_ROOT / ".scratch" / "barge_in_offline"
-VIDEO_DIR = _REPO_ROOT / "benchmarks" / "fixtures" / "youtube"
+CLIP_SEARCH_DIRS = (
+    _REPO_ROOT / "benchmarks" / "fixtures" / "clips",
+    _REPO_ROOT / "benchmarks" / "fixtures" / "youtube",
+)
 DEFAULT_OUT = RESULTS_DIR / "barge_in_offline.json"
 
 # Mic model: browser AEC leaves a quiet-but-speech-like residue; weak/loud speakers much more.
@@ -705,9 +708,15 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.perf_counter()
     agent_pcm = synthesize_agent_pcm(force=args.force_tts)
     print(f"agent audio: {len(agent_pcm) / SR:.1f} s")
-    videos = sorted(VIDEO_DIR.glob("*.mp4"))
+    videos: list[Path] = []
+    for directory in CLIP_SEARCH_DIRS:
+        if directory.is_dir():
+            videos.extend(sorted(directory.glob("*.mp4")))
     if not videos:
-        raise RuntimeError(f"no talking-head clips in {VIDEO_DIR}")
+        raise RuntimeError(
+            "No external talking-head .mp4 clips found under benchmarks/fixtures/clips/ "
+            "(external evaluation clips are not bundled in the repository)."
+        )
     rng = random.Random(args.seed)
     per_video = 2 if args.quick else CLIPS_PER_VIDEO
     max_seconds = 60.0 if args.quick else None

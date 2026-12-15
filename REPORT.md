@@ -4,7 +4,7 @@
 
 A local voice agent that watches the webcam and answers out loud, with a median time from the end of the user's speech to the first audio byte of **292 ms** on an audio-only turn and **263 ms** on real recorded speech, while every model that decides or produces a turn runs on one consumer GPU. This report covers the design, the measured latency decomposition, the component benchmarks, the measurement method and the limitations.
 
-All measurements come from one machine: laptop Intel Core i7-1365U (2 P-cores + 8 E-cores), NVIDIA GeForce RTX 5060 Ti 16 GB eGPU, Windows 11, CUDA 13.5, llama.cpp b13171, with a normal desktop load (browser and Steam). Numbers are therefore not from an idle machine. Every figure is read from `benchmarks/results/e2e_ttfab_audio_only.json`, `benchmarks/results/e2e_ttfab.json`, `benchmarks/results/replay_final_*.json`, `benchmarks/results/asr_wer_after*.json`, `benchmarks/results/asr_wer_final.json`, `benchmarks/results/asr_wer_canary.json` and `benchmarks/results/benchmark_summary.json`, or derived by arithmetic over them; sample counts are stated with each result.
+All measurements come from one machine: laptop Intel Core i7-1365U (2 P-cores + 8 E-cores), NVIDIA GeForce RTX 5060 Ti 16 GB eGPU, Windows 11, CUDA 13.5, llama.cpp b13171, under normal desktop background load (not an idle machine). Every figure is read from `benchmarks/results/e2e_ttfab_audio_only.json`, `benchmarks/results/e2e_ttfab.json`, `benchmarks/results/replay_final_*.json`, `benchmarks/results/asr_wer_after*.json`, `benchmarks/results/asr_wer_final.json`, `benchmarks/results/asr_wer_canary.json` and `benchmarks/results/benchmark_summary.json`, or derived by arithmetic over them; sample counts are stated with each result.
 
 ## 1. Problem
 
@@ -59,13 +59,13 @@ The audio-only run is the reference series: **292 ms P50, 492 ms P90**, with 92.
 
 ### 3.2 Replay on real speech
 
-The scripted corpus is clean, paced, and short. The primary evidence for a live-like workload is the replay benchmark: `benchmarks/replay.py` feeds a real talking-head video's audio and frames into the real `SessionOrchestrator` over the binary wire format, 240 s per video, with polite turn-taking (the source pauses while the agent speaks and resumes 300 ms after it stops). All 53 turns used the same pipeline as the browser; no model is stubbed.
+The scripted corpus is clean, paced, and short. The primary evidence for a live-like workload is the replay benchmark: `benchmarks/replay.py` feeds a talking-head video's audio and frames into the real `SessionOrchestrator` over the binary wire format, 240 s per clip, with polite turn-taking (the source pauses while the agent speaks and resumes 300 ms after it stops). The three external 480p English clips are not bundled in the repository; the full per-turn logs are committed under `benchmarks/results/replay_final_*.json`, and `--source` accepts any local video file or captured session. All 53 turns used the same pipeline as the browser; no model is stubbed.
 
-| Video | n | P50 | P90 | P95 | Under 400 ms | Under 500 ms | EOU P50 | LLM first clause P50 | False endpoints |
+| Evaluation clip | n | P50 | P90 | P95 | Under 400 ms | Under 500 ms | EOU P50 | LLM first clause P50 | False endpoints |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `bMo2Rg_wNTQ` — conversation lesson, natural pauses | 24 | **253.2 ms** | 461.6 ms | 477.1 ms | 83.3% | 95.8% | 251.4 ms | 186.5 ms | 0 |
-| `DcrWVdEABq8` — continuous talk, cuts and pauses | 20 | **260.7 ms** | 762.9 ms | 1457.1 ms | 80.0% | 85.0% | 249.6 ms | 213.7 ms | 2 |
-| `iBng4nGFKu8` — continuous talk, looks away | 9 | **266.1 ms** | 932.1 ms | 1847.9 ms | 77.8% | 88.9% | 264.1 ms | 273.9 ms | 1 |
+| Clip 1 — conversation lesson, natural pauses | 24 | **253.2 ms** | 461.6 ms | 477.1 ms | 83.3% | 95.8% | 251.4 ms | 186.5 ms | 0 |
+| Clip 2 — continuous talk, cuts and pauses | 20 | **260.7 ms** | 762.9 ms | 1457.1 ms | 80.0% | 85.0% | 249.6 ms | 213.7 ms | 2 |
+| Clip 3 — continuous talk, looks away | 9 | **266.1 ms** | 932.1 ms | 1847.9 ms | 77.8% | 88.9% | 264.1 ms | 273.9 ms | 1 |
 | All replays (pooled) | 53 | 263.2 ms | 477.0 ms | 1061.3 ms | 81.1% | 90.6% | — | — | 3 |
 
 The median is stable across very different speaking styles — 253–266 ms P50 — because the reply is ready before the end of the turn and the first byte is the pre-synthesized opener. The tail is not stable: continuous monologues push P90 to 763–932 ms and P95 to 1.5–1.8 s, because the endpointer has to wait for a real pause.
@@ -121,7 +121,7 @@ This distinction is central to reading the numbers. `ttfab_ms` is the time to th
 
 ### 4.1 Speech recognition
 
-`benchmarks/asr_wer.py` scores 48 utterances of 3–15 s cut from four talking-head clips, comparing normalized word error rate (WER) against the clip's reference text. One clip has manual subtitles; the other three use auto-generated captions, so those scores compare two ASR systems rather than a human transcript.
+`benchmarks/asr_wer.py` scores 48 utterances of 3–15 s cut from four external talking-head clips (not bundled in the repository; full results are committed in `benchmarks/results/asr_wer_*.json`), comparing normalized word error rate (WER) against each clip's reference captions. One clip has manual subtitles; the other three use auto-generated captions, so those scores compare two ASR systems rather than a human transcript.
 
 | Model / config | WER | Decode P50 | Decode P90 |
 | :--- | :---: | :---: | :---: |
@@ -177,7 +177,7 @@ Each frame is encoded synchronously in 10–14 ms. Canvas `toBlob` encodes on a 
 | Closed-mouth false barge-in rejection | **100.0%** | 10 |
 | Exact `played_ms` context truncation | **100.0%** | 10 |
 
-The server cutoff starts at the first acoustic frame that passes the VAD and RMS thresholds and ends when the epoch advances and generation is cancelled. It excludes onset qualification: the balanced preset requires 4 consecutive 32 ms frames (128 ms) before Stage 1 confirms. The full budget is therefore about 128 ms of onset qualification + 0.4 ms of server cutoff + 2.5 ms of client ramp-down ≈ 131 ms, inside the 150 ms target. This decomposition is arithmetic over measured and configured values, not a separately measured acoustic number. Mouth state uses lip opening (MAR) rather than the `jawOpen` blendshape.
+The server cutoff starts at the first acoustic frame that passes the VAD and RMS thresholds and ends when the epoch advances and generation is cancelled. It excludes onset qualification: the balanced preset requires 3 qualifying 32 ms frames within a 5-frame window (96 ms for consecutive onset frames) before Stage 1 confirms. The full budget is therefore about 96 ms of onset qualification + 0.4 ms of server cutoff + 2.5 ms of client ramp-down ≈ 99 ms (up to ~131 ms with a one-frame dip), inside the 150 ms target. This decomposition is arithmetic over measured and configured values, not a separately measured acoustic number. Mouth state uses lip opening (MAR) rather than the `jawOpen` blendshape.
 
 **Open speakers.** Without headphones the microphone hears the agent's own voice. The controller compares mic energy with the reply audio the server is playing at that moment and a learned echo coupling (how loudly the room returns the agent's voice), and only input clearly above the predicted echo counts as an interruption; between the agent's words the threshold drops, so interruptions there are caught fast. The reply stays interruptible until the estimated client playback ends, not until the server finishes sending, and the client playback buffer grows instead of dropping audio of long replies. `benchmarks/barge_in_offline.py` replays real speech clips interrupting long replies under simulated speaker echo (13 interruptions per level):
 
@@ -223,15 +223,15 @@ The reply engine is guarded against a stalled model: a 4 s first-token timeout a
 
 `benchmarks/e2e_ttfab.py` drives the real `SessionOrchestrator` in-process with real models over the same binary framing the WebSocket transport uses.
 
-- **Audio** is 16 kHz mono PCM16 in 32 ms frames, one frame per 32 ms of wall clock. Webcam frames, when enabled, are delivered at about 5 fps from a video fixture.
+- **Audio** is 16 kHz mono PCM16 in 32 ms frames, one frame per 32 ms of wall clock. Webcam frames, when enabled, are delivered at about 5 fps from a talking-head video source (or synthetic camera frames when no local clip is provided).
 - **Ground truth** is the last 10 ms window above −35 dBFS in the utterance, mapped onto the wall clock of the paced stream. TTFAB includes up to one 32 ms capture frame, VAD, end-of-turn detection, ASR, LLM and TTS. It excludes network transit to the browser and the playback worklet's jitter pre-buffer.
-- **Corpus** per round: six real human speech segments cut from a recorded interview at pauses of at least 300 ms, plus synthetic answers spoken by a different Kokoro voice. Synthetic clips with internal pauses longer than 250 ms — the longest mid-utterance pause in the real speech — are excluded and logged, because that voice inserts 400–570 ms sentence-final pauses. That leaves 8 utterances per round; five rounds give **40 turns per run**.
+- **Corpus** per round: six real human speech segments cut from an external interview clip at pauses of at least 300 ms, plus synthetic answers spoken by a different Kokoro voice (on a fresh clone without `--video`, the harness automatically falls back to Kokoro synthetic turns and synthetic camera frames). Synthetic clips with internal pauses longer than 250 ms — the longest mid-utterance pause in the real speech — are excluded and logged, because that voice inserts 400–570 ms sentence-final pauses. That leaves 8 utterances per round; five rounds give **40 turns per run**.
 - **Warmup** is one-time and excluded: the harness runs the same model, prompt-cache, ASR-bucket and Kokoro warmup as the server before timing.
 - **False endpoints** are counted separately: a turn where the agent produced audio before the ground-truth speech end is not a latency sample. The scripted runs report zero.
 
 The replay benchmark feeds a real video's audio and camera frames through the same binary packets the browser sends, at ~4.5 fps for video, paced in real time. In polite mode the source pauses while the agent speaks and resumes 300 ms after the reply ends, which is how a person waits for an answer. A false endpoint is an end-of-turn commit made while the source was still mid-sentence, measured from the source's own 10 ms RMS VAD at the estimated commit instant, and requiring the committed transcript not to read as a completed thought. Replay TTFAB uses the source's last speech sample, the same definition as the scripted benchmark. Flagged turns stay in the replay distribution and are counted in the table above. The 240 s window per video is a fixed budget, not a selection of good turns.
 
-`benchmarks/asr_wer.py` slices the same four clips at their caption boundaries, resamples to 16 kHz, and runs the adopted model through `backend/audio/asr.py` with the production segmentation settings, reporting WER, decode time and commits per turn. The long set concatenates those slices into 27–42 s items to exercise the bounded-decode path.
+`benchmarks/asr_wer.py` slices four external captioned clips (supplied locally under `benchmarks/fixtures/clips/`) at their caption boundaries, resamples to 16 kHz, and runs the adopted model through `backend/audio/asr.py` with the production segmentation settings, reporting WER, decode time and commits per turn. The long set concatenates those slices into 27–42 s items to exercise the bounded-decode path.
 
 Percentiles use linear interpolation over the sorted samples, matching `benchmarks/e2e_ttfab.py`, `benchmarks/replay.py` and the in-app `StageProfiler`. With n = 40, P95 interpolates near the top of the sample and should be read as a tail indicator, not a stable fifth percentile; the replay counts (9–24 per video) are smaller still and their P95 is shown for shape, not precision.
 
@@ -250,7 +250,7 @@ Session capture is opt-in: `VOICE_AGENT_CAPTURE_DIR=<dir>` records every inbound
 7. **TTFAB is server-side.** The measurement stops at the first byte leaving the server. Network transit and the client's playback pre-buffer add to the user-perceived delay and are not included.
 8. **Replay is recorded speech, not a live person.** The polite mode pauses the source while the agent speaks and resumes 300 ms later, which models a cooperative user. Overlapping speech is supported but not part of the reported replay numbers.
 9. **The barge-in metric has a defined start point.** The 0.2 ms component cutoff excludes the onset qualification; the live HUD figure (69.8 ms P50 / 115.8 ms P95) includes it but comes from 7 interruptions in one session. The speaker-echo results are from the offline benchmark; a soft-spoken user with loud speakers (−6 dB) is detected later (P90 534–780 ms).
-10. **Background load adds variance.** A browser and Steam were running during measurement. That is realistic for a laptop, but a clean machine would likely show lower tails.
+10. **Background load adds variance.** Measurements ran under normal desktop background load rather than an isolated benchmark boot, so a dedicated machine would likely show lower tails.
 11. **Presence is rule-based.** Leave/return decisions come from debounced face presence, not from identity tracking; a second person entering the frame is not modelled.
 
 ## 8. Reproduction

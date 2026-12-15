@@ -36,6 +36,10 @@ class VoiceActivityDetector:
         self._context: np.ndarray | None = None
         # Silero v5/v6 conditions each 512-sample frame on the previous 64 samples (32 at 8 kHz)
         self._context_size: int = 64 if self.sample_rate == 16000 else 32
+        self._sr_tensor: np.ndarray = np.array(self.sample_rate, dtype=np.int64)
+        self._input_buf: np.ndarray = np.zeros(
+            (1, self._context_size + self.frame_samples), dtype=np.float32
+        )
 
         # Speech state machine
         self.state: VADState = "IDLE"
@@ -56,8 +60,10 @@ class VoiceActivityDetector:
         )
         self._session = create_gpu_session(model_path)
         self.reset_states()
-        # The first CUDA run initializes kernels (~0.4 s); keep that off the live audio path
-        self._infer_onnx(np.zeros(self.frame_samples, dtype=np.float32))
+        # The first CUDA runs initialize kernels (~0.4 s) and ramp GPU clocks; keep that off live audio
+        warmup_frame = np.zeros(self.frame_samples, dtype=np.float32)
+        for _ in range(3):
+            self._infer_onnx(warmup_frame)
         self.reset_states()
 
     def reset_states(self) -> None:
@@ -121,16 +127,23 @@ class VoiceActivityDetector:
         return arr
 
     def _infer_onnx(self, audio_f32: np.ndarray) -> float:
-        x = audio_f32.reshape(1, -1)
         assert self._context is not None and self._state is not None
-        x_with_ctx = np.concatenate([self._context, x], axis=1)
-        self._context = x_with_ctx[:, -self._context_size :]
+        n = audio_f32.size
+        if n == self.frame_samples:
+            self._input_buf[0, : self._context_size] = self._context[0]
+            self._input_buf[0, self._context_size :] = audio_f32
+            x_with_ctx = self._input_buf
+            self._context[0] = self._input_buf[0, -self._context_size :]
+        else:
+            x = audio_f32.reshape(1, -1)
+            x_with_ctx = np.concatenate([self._context, x], axis=1)
+            self._context = x_with_ctx[:, -self._context_size :].copy()
         outputs = self._session.run(
             None,
             {
                 "input": x_with_ctx,
                 "state": self._state,
-                "sr": np.array(self.sample_rate, dtype=np.int64),
+                "sr": self._sr_tensor,
             },
         )
         self._state = outputs[1]

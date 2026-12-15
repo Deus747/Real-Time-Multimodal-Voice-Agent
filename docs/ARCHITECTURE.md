@@ -230,7 +230,7 @@ Server → client:
 | `vision.dhash_threshold` / `ssim_threshold` / `motion_threshold` | `8` / `0.86` / `0.055` | Keyframe salience |
 | `vision.max_keyframes` | `3` | Keyframe ring-buffer bound |
 | `vision.scene_change_similarity` / `vision.image_refresh_s` | `0.85` / `30.0` | Re-attach an image when its MobileCLIP cosine to the last image sent falls below 0.85, or the sent image is older than 30 s |
-| `barge_in.onset_frames_required` / `stage2_verify_delay_ms` | `4` / `350` | Balanced preset timing; presets override the onset count |
+| `barge_in.onset_frames_required` / `stage2_verify_delay_ms` | `3` / `350` | Balanced preset timing (3-of-5 window); strict/fast presets override the onset count |
 | `llm.thinking_level` / `thinking_budgets` | `off` / `64`, `192`, `512` tokens | Optional reasoning before the reply; switchable per session from the UI |
 | `context.reply_openers` | 5 phrases | Pre-synthesized at startup; the grammar forces one, and the previous opener is excluded when the model chooses |
 | `context.max_turns` / `max_context_chars` | `48` / `16000` | Trimmed in blocks to half to preserve prompt-prefix reuse |

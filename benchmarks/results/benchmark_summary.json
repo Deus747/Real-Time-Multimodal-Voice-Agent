@@ -202,107 +202,138 @@
       "answered": 40,
       "ttfab_ms": {
         "count": 40,
-        "mean": 497.9,
-        "p50": 479.1,
-        "p90": 786.8,
-        "p95": 822.8,
-        "min": 265.2,
-        "max": 918.9
+        "mean": 340.8,
+        "p50": 292.4,
+        "p90": 491.6,
+        "p95": 525.5,
+        "min": 244.2,
+        "max": 607.3
       },
-      "under_500ms_pct": 60.0,
+      "ttfab_text_ms": {
+        "count": 40,
+        "mean": 340.8,
+        "p50": 292.4,
+        "p90": 491.6,
+        "p95": 525.5,
+        "min": 244.2,
+        "max": 607.3
+      },
+      "ttfab_image_ms": {
+        "count": 0
+      },
+      "under_500ms_pct": 92.5,
       "false_endpoints": 0,
       "eou_ms": {
         "count": 40,
-        "mean": 288.6,
-        "p50": 256.4,
-        "p90": 466.8,
-        "p95": 504.5,
-        "min": 230.9,
-        "max": 541.2
+        "mean": 269.0,
+        "p50": 243.7,
+        "p90": 448.6,
+        "p95": 506.8,
+        "min": 42.7,
+        "max": 570.6
       },
       "asr_ms": {
         "count": 40,
-        "mean": 9.4,
-        "p50": 0.1,
-        "p90": 30.8,
-        "p95": 83.9,
+        "mean": 3.7,
+        "p50": 0.2,
+        "p90": 6.2,
+        "p95": 13.1,
         "min": 0.1,
-        "max": 100.3
+        "max": 65.7
       },
       "llm_first_clause_ms": {
         "count": 40,
-        "mean": 199.7,
-        "p50": 158.3,
-        "p90": 338.2,
-        "p95": 378.0,
-        "min": 96.5,
-        "max": 588.2
+        "mean": 197.8,
+        "p50": 183.0,
+        "p90": 250.7,
+        "p95": 270.2,
+        "min": 112.8,
+        "max": 479.0
       },
       "tts_first_clause_ms": {
         "count": 40,
-        "mean": 0.8,
-        "p50": 0.7,
-        "p90": 0.9,
-        "p95": 1.1,
-        "min": 0.3,
-        "max": 3.3
+        "mean": 2.2,
+        "p50": 1.3,
+        "p90": 4.6,
+        "p95": 6.1,
+        "min": 0.7,
+        "max": 8.5
       },
       "speculative_pct": 100.0,
       "label": "Audio-only",
       "file": "e2e_ttfab_audio_only.json"
     },
     "with_video": {
-      "profile": "lfm3_vl",
-      "rounds": 3,
+      "model": "lfm3-vl-2b",
+      "rounds": 5,
       "video": true,
-      "turns": 24,
-      "answered": 24,
+      "warmup": "one-time model warmup before timed turns; excluded from statistics",
+      "turns": 40,
+      "answered": 40,
       "ttfab_ms": {
-        "count": 24,
-        "mean": 438.6,
-        "p50": 375.8,
-        "p90": 656.6,
-        "p95": 719.4,
-        "min": 265.5,
-        "max": 870.8
+        "count": 40,
+        "mean": 388.2,
+        "p50": 294.9,
+        "p90": 724.0,
+        "p95": 740.5,
+        "min": 249.9,
+        "max": 1034.0
       },
-      "under_500ms_pct": 66.7,
+      "ttfab_text_ms": {
+        "count": 28,
+        "mean": 326.5,
+        "p50": 280.8,
+        "p90": 463.3,
+        "p95": 484.2,
+        "min": 249.9,
+        "max": 510.3
+      },
+      "ttfab_image_ms": {
+        "count": 12,
+        "mean": 532.2,
+        "p50": 438.9,
+        "p90": 799.0,
+        "p95": 908.5,
+        "min": 273.2,
+        "max": 1034.0
+      },
+      "under_500ms_pct": 82.5,
       "false_endpoints": 0,
       "eou_ms": {
-        "count": 24,
-        "mean": 298.6,
-        "p50": 245.1,
-        "p90": 413.3,
-        "p95": 664.1,
-        "min": 221.1,
-        "max": 826.5
+        "count": 40,
+        "mean": 322.9,
+        "p50": 251.3,
+        "p90": 692.2,
+        "p95": 716.2,
+        "min": 167.5,
+        "max": 992.7
       },
       "asr_ms": {
-        "count": 24,
-        "mean": 0.1,
-        "p50": 0.1,
-        "p90": 0.1,
-        "p95": 0.2,
-        "min": 0.0,
-        "max": 0.4
+        "count": 40,
+        "mean": 2.0,
+        "p50": 0.7,
+        "p90": 4.7,
+        "p95": 6.0,
+        "min": 0.1,
+        "max": 8.7
       },
       "llm_first_clause_ms": {
-        "count": 24,
-        "mean": 201.2,
-        "p50": 178.7,
-        "p90": 292.1,
-        "p95": 335.4,
-        "min": 125.9,
-        "max": 449.5
+        "count": 40,
+        "mean": 215.0,
+        "p50": 188.9,
+        "p90": 291.7,
+        "p95": 343.0,
+        "min": 129.2,
+        "max": 484.0
       },
       "tts_first_clause_ms": {
-        "count": 24,
-        "mean": 0.5,
-        "p50": 0.3,
-        "p90": 0.6,
-        "p95": 0.6,
-        "min": 0.2,
-        "max": 4.2
+        "count": 40,
+        "mean": 2.2,
+        "p50": 1.3,
+        "p90": 5.6,
+        "p95": 5.7,
+        "min": 0.8,
+        "max": 7.3
       },
       "speculative_pct": 100.0,
       "label": "With video",

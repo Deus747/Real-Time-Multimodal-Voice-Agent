@@ -61,11 +61,21 @@ class _NullEngine(InferenceEngine):
         return _empty()
 
 
-def load_frames(max_frames: int) -> list[bytes]:
-    """Decode the benchmark clip into 384x384 JPEGs, one every 6th frame like the e2e harness."""
-    clip = REPO_ROOT / "benchmarks" / "fixtures" / "youtube_test.mp4"
+def load_frames(max_frames: int, clip_path: Path | None = None) -> list[bytes]:
+    """Decode an external clip into 384x384 JPEGs (or fall back to synthetic frames on a fresh clone)."""
+    clip = clip_path or (REPO_ROOT / "benchmarks" / "fixtures" / "youtube_test.mp4")
     if not clip.is_file():
-        raise SystemExit(f"missing benchmark clip: {clip}")
+        from benchmarks.fixtures import generate_scene_change_sequence
+
+        print(f"[VISION] external video clip not found ({clip}); using synthetic camera frames")
+        raw = generate_scene_change_sequence(frames_per_scene=max(10, max_frames // 4), num_scenes=4)
+        encoded = []
+        for frame in raw[:max_frames]:
+            bgr = cv2.resize(frame, (FRAME_SIDE, FRAME_SIDE), interpolation=cv2.INTER_AREA)
+            ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY])
+            if ok:
+                encoded.append(buf.tobytes())
+        return encoded
     container = av.open(str(clip))
     encoded: list[bytes] = []
     for idx, frame in enumerate(container.decode(video=0)):
@@ -250,7 +260,7 @@ async def measure(args: argparse.Namespace) -> None:
     )
     recorder.patch(session)
 
-    frames = load_frames(args.frames + args.warmup)
+    frames = load_frames(args.frames + args.warmup, clip_path=args.clip)
     await session.start()
     if args.no_overlay_geometry:
         await session.handle_json_message({"type": "set_overlay", "geometry": False})
@@ -308,6 +318,7 @@ async def measure(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--clip", type=Path, default=None, help="optional external video clip (.mp4)")
     parser.add_argument("--frames", type=int, default=60, help="measured frames (default 60)")
     parser.add_argument("--warmup", type=int, default=10, help="warm-up frames (default 10)")
     parser.add_argument(

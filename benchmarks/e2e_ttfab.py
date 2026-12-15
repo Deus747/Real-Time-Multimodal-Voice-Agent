@@ -5,7 +5,7 @@ speculative turn pipeline, the configured VLM engine and TTS) with microphone au
 frames paced in real time, exactly as the WebSocket transport delivers them:
 
 - audio: 16 kHz PCM16 in 32 ms frames, one frame every 32 ms of wall-clock time
-- video: frames from benchmarks/fixtures/youtube_test.mp4 at ~5 fps
+- video: frames from an external video clip (--video) at ~5 fps, falling back to synthetic frames
 
 Ground-truth speech end is the last sample of each utterance clip above -35 dBFS (10 ms windows),
 mapped onto the wall clock of the paced stream. TTFAB therefore includes up to one 32 ms frame of
@@ -47,7 +47,7 @@ RESULTS_DIR = REPO_ROOT / "benchmarks" / "results"
 
 # Candidate answers spoken by a different (female) Kokoro voice than the agent's. Phrased
 # without commas: Kokoro renders a comma as a 400-570 ms pause with sentence-final intonation
-# (measured), far longer than real mid-utterance pauses (150-250 ms in the YouTube clip) and
+# (measured), far longer than real mid-utterance pauses (150-250 ms in external speech clips) and
 # longer than any endpointer can wait while keeping TTFAB under 500 ms.
 SYNTH_UTTERANCES = [
     "I'm a backend engineer and lately I've been building a streaming voice agent in Python.",
@@ -86,8 +86,10 @@ def speech_end_sample(pcm: np.ndarray, db_floor: float = -35.0) -> int:
     return int((loud[-1] + 1) * win) if loud.size else len(pcm)
 
 
-def load_youtube_audio() -> np.ndarray:
-    container = av.open(str(YT_CLIP))
+def load_youtube_audio(clip_path: Path | None = None) -> np.ndarray:
+    """Decode mono 16 kHz PCM16 audio from an external video clip."""
+    path = clip_path or YT_CLIP
+    container = av.open(str(path))
     resampler = av.AudioResampler(format="s16", layout="mono", rate=SR)
     parts = [rf.to_ndarray().reshape(-1) for f in container.decode(audio=0) for rf in resampler.resample(f)]
     container.close()
@@ -122,7 +124,7 @@ def youtube_utterances(audio: np.ndarray, count: int) -> list[np.ndarray]:
     return segments
 
 
-MAX_INTERNAL_PAUSE_MS = 250  # longest mid-utterance pause in the real (YouTube) speech clips
+MAX_INTERNAL_PAUSE_MS = 250  # longest mid-utterance pause in the external speech clips
 
 
 def max_internal_pause_ms(pcm: np.ndarray, db_floor: float = -35.0) -> int:
@@ -155,8 +157,14 @@ def synth_utterances() -> list[np.ndarray]:
     return out
 
 
-def load_video_frames(max_frames: int = 300) -> list[np.ndarray]:
-    container = av.open(str(YT_CLIP))
+def load_video_frames(max_frames: int = 300, clip_path: Path | None = None) -> list[np.ndarray]:
+    path = clip_path or YT_CLIP
+    if not path.is_file():
+        from benchmarks.fixtures import generate_scene_change_sequence
+
+        print(f"[E2E] external video clip not found ({path}); using synthetic camera frames")
+        return generate_scene_change_sequence(frames_per_scene=15, num_scenes=4)
+    container = av.open(str(path))
     frames = []
     for idx, frame in enumerate(container.decode(video=0)):
         if idx % 6 == 0:
@@ -280,7 +288,9 @@ async def run_turn(
     return result
 
 
-async def main_async(rounds: int, youtube_count: int, with_video: bool) -> dict[str, Any]:
+async def main_async(
+    rounds: int, clip_utterances_count: int, with_video: bool, clip_path: Path | None = None
+) -> dict[str, Any]:
     harness = Harness()
     cfg = harness.cfg
     print(f"[E2E] model={cfg.llm.model} asr={getattr(harness.session.asr, 'backend', None)}")
@@ -291,9 +301,17 @@ async def main_async(rounds: int, youtube_count: int, with_video: bool) -> dict[
     await harness.session.start()
     print(f"[E2E] warmup {time.perf_counter() - t:.1f}s")
 
-    utterances = [("youtube", u) for u in youtube_utterances(load_youtube_audio(), youtube_count)]
+    clip = clip_path or YT_CLIP
+    utterances: list[tuple[str, np.ndarray]] = []
+    if clip_utterances_count > 0 and clip.is_file():
+        utterances.extend(
+            ("external_clip", u)
+            for u in youtube_utterances(load_youtube_audio(clip), clip_utterances_count)
+        )
+    elif clip_utterances_count > 0:
+        print(f"[E2E] external video clip not found ({clip}); running synthetic candidate utterances only")
     utterances += [("kokoro_af_heart", u) for u in synth_utterances()]
-    video = load_video_frames() if with_video else []
+    video = load_video_frames(clip_path=clip) if with_video else []
     video_state = {"idx": 0}
 
     turns: list[dict[str, Any]] = []
@@ -347,10 +365,18 @@ async def main_async(rounds: int, youtube_count: int, with_video: bool) -> dict[
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--youtube-utterances", type=int, default=6)
+    parser.add_argument(
+        "--clip-utterances",
+        "--youtube-utterances",
+        dest="clip_utterances",
+        type=int,
+        default=6,
+        help="number of real speech segments to extract from --video when present",
+    )
+    parser.add_argument("--video", type=Path, default=None, help="optional external video clip (.mp4)")
     parser.add_argument("--no-video", action="store_true", help="audio only (no webcam frames)")
     args = parser.parse_args(argv)
-    summary = asyncio.run(main_async(args.rounds, args.youtube_utterances, not args.no_video))
+    summary = asyncio.run(main_async(args.rounds, args.clip_utterances, not args.no_video, args.video))
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     out = RESULTS_DIR / ("e2e_ttfab.json" if not args.no_video else "e2e_ttfab_audio_only.json")
     out.write_text(json.dumps(summary, indent=2), encoding="utf-8")

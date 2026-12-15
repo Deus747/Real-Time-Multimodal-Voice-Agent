@@ -21,13 +21,13 @@ The common turn is audio-only: **292 ms P50 / 492 ms P90**, with **92.5% of turn
 | Camera video, image attached | 12 | 438.9 ms | 799.0 ms | 908.5 ms | 1034.0 ms | 50.0% |
 | Camera video, all turns | 40 | 294.9 ms | 724.0 ms | 740.5 ms | 1034.0 ms | 82.5% |
 
-**Real recorded speech.** The scripted corpus is clean and paced; the live-like evidence is the replay benchmark, which feeds 240 s of a real talking-head video's audio and camera frames into the real `SessionOrchestrator` over the binary wire format, with polite turn-taking (the source pauses while the agent speaks and resumes 300 ms later). 53 turns, three very different speakers, same pipeline as the browser:
+**Real recorded speech.** The scripted corpus is clean and paced; the live-like evidence is the replay benchmark (`benchmarks/replay.py`), which feeds 240 s of a talking-head video's audio and camera frames into the real `SessionOrchestrator` over the binary wire format, with polite turn-taking (the source pauses while the agent speaks and resumes 300 ms later). Across 53 turns from three single-speaker evaluation clips (not bundled in the repository for size/licensing; full per-turn logs are committed in `benchmarks/results/replay_final_*.json`, and `--source` accepts any local video file or captured session):
 
-| Video | n | P50 | P90 | P95 | Under 400 ms | Under 500 ms | False endpoints |
+| Evaluation clip | n | P50 | P90 | P95 | Under 400 ms | Under 500 ms | False endpoints |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `bMo2Rg_wNTQ` — conversation lesson, natural pauses | 24 | **253.2 ms** | 461.6 ms | 477.1 ms | 83.3% | 95.8% | 0 |
-| `DcrWVdEABq8` — continuous talk, cuts and pauses | 20 | **260.7 ms** | 762.9 ms | 1457.1 ms | 80.0% | 85.0% | 2 |
-| `iBng4nGFKu8` — continuous talk, looks away | 9 | **266.1 ms** | 932.1 ms | 1847.9 ms | 77.8% | 88.9% | 1 |
+| Clip 1 — conversation lesson, natural pauses | 24 | **253.2 ms** | 461.6 ms | 477.1 ms | 83.3% | 95.8% | 0 |
+| Clip 2 — continuous talk, cuts and pauses | 20 | **260.7 ms** | 762.9 ms | 1457.1 ms | 80.0% | 85.0% | 2 |
+| Clip 3 — continuous talk, looks away | 9 | **266.1 ms** | 932.1 ms | 1847.9 ms | 77.8% | 88.9% | 1 |
 | All replays (pooled) | 53 | 263.2 ms | 477.0 ms | 1061.3 ms | 81.1% | 90.6% | 3 |
 
 The median is stable at 253–266 ms across speaking styles because the reply is ready before the turn ends. The tail is not: continuous monologues push P90/P95 into the hundreds of milliseconds to seconds, because the endpointer must wait for a real pause. Two of the three false-endpoint flags are deliberate forced commits after 32 s of uninterrupted speech (`max_turn_speech`); the 2–3 s turns after such a reply are fragments that span the agent's own answer in polite replay. That leaves one genuine early commit in ~53 turns. All 53 timed turns were answered; 49 of them used the speculative path.
@@ -166,14 +166,14 @@ Environment variables:
 .venv\Scripts\python.exe -m benchmarks.replay --source <video file> --max-seconds 240
 .venv\Scripts\python.exe -m benchmarks.replay --source <capture directory> --mode polite
 
-:: ASR accuracy and engine isolation
+:: ASR accuracy (requires external captioned clips in benchmarks/fixtures/clips/) and engine isolation
 .venv\Scripts\python.exe -m benchmarks.asr_wer
 .venv\Scripts\python.exe -m benchmarks.llm_latency --mode image --prime --image-turns 0,6,12
 ```
 
 `run_benchmarks` writes `benchmarks/results/benchmark_summary.json` and `benchmark_report.md`; `e2e_ttfab` writes `benchmarks/results/e2e_ttfab.json` (with webcam frames) and `e2e_ttfab_audio_only.json`; `replay` writes `benchmarks/results/replay_<name>.json`; `asr_wer` writes `benchmarks/results/asr_wer_*.json`. The E2E harness drives the real `SessionOrchestrator` in-process with real models, paces one 32 ms audio frame per 32 ms of wall clock, and records the ground-truth speech end as the last 10 ms window above −35 dBFS. Results are therefore warm-turn measurements: the harness runs the same one-time warmup as the server before timing, and that warmup is excluded from the statistics.
 
-The replay harness feeds the same binary packets as the browser, pacing audio and ~4.5 fps camera frames in real time. In polite mode the source pauses while the agent speaks and resumes 300 ms after the reply ends; in overlap mode it keeps talking and exercises barge-in. Each turn records TTFAB, EOU, speculative/final ASR, first generated clause, TTS, the transcript, the reply and a false-endpoint flag measured from the source's own RMS VAD. The three replay videos are 3–6 minute single-speaker clips with English captions, 480p, stored locally (the fixture directory is gitignored).
+The replay harness feeds the same binary packets as the browser, pacing audio and ~4.5 fps camera frames in real time. In polite mode the source pauses while the agent speaks and resumes 300 ms after the reply ends; in overlap mode it keeps talking and exercises barge-in. Each turn records TTFAB, EOU, speculative/final ASR, first generated clause, TTS, the transcript, the reply and a false-endpoint flag measured from the source's own RMS VAD. The reference replay logs in `benchmarks/results/replay_final_*.json` were recorded on three 3–6 minute 480p single-speaker English clips (external media not bundled in the repository); pass any local video file or captured session directory to `--source` to run on your own media.
 
 The PDF engineering report is regenerated from the result JSON files, without a GPU:
 
@@ -183,9 +183,9 @@ The PDF engineering report is regenerated from the result JSON files, without a 
 
 Component highlights: the LFM3-VL-2B engine reached its first audio chunk at **231.3 ms P50 / 387.3 ms P95** (n = 10, TTS cache cleared); Silero VAD scored a 32 ms frame in **1.301 ms P50**, Smart Turn evaluated in **9.768 ms P50**, and the server barge-in cutoff was **0.218 ms P50**. Source: `benchmarks/results/benchmark_summary.json`.
 
-Speech recognition: Parakeet TDT 0.6B v2 with 320 ms segments scores **3.1% WER** (3.5% on a repeat) at **99 ms decode P50 / 238 ms P90** on 48 utterances of 3–15 s, versus 5.8% for Parakeet v3 at 160 ms and 4.3% for Canary-1B v2 at 448 ms P50. Long 27–42 s items, decoded in bounded segments, score 3.7% at 106 ms P50. Three of the four clips use auto-generated captions as their reference, so those WER values compare two ASR systems rather than a human transcript.
+Speech recognition: Parakeet TDT 0.6B v2 with 320 ms segments scores **3.1% WER** (3.5% on a repeat) at **99 ms decode P50 / 238 ms P90** on 48 utterances of 3–15 s cut from four external talking-head clips (not bundled in the repository; full results are committed in `benchmarks/results/asr_wer_*.json`), versus 5.8% for Parakeet v3 at 160 ms and 4.3% for Canary-1B v2 at 448 ms P50. Long 27–42 s items, decoded in bounded segments, score 3.7% at 106 ms P50. Three of the four clips use auto-generated captions as their reference, so those WER values compare two ASR systems rather than a human transcript.
 
-The scripted corpus is six real human speech segments cut from a recorded interview plus synthetic answers spoken by a different Kokoro voice. Synthetic clips with internal pauses longer than 250 ms (the longest pause in the real speech) are excluded and logged, because the synthetic voice inserts 400–570 ms sentence-final pauses that no low-latency endpointer should wait through. In the scripted benchmark, false endpoints are counted separately and never treated as latency samples; the replay distributions keep every timed turn and report flagged turns in their own column.
+The reference scripted corpus combines six real human speech segments cut from an external interview clip (pass `--video <path>` to use your own clip; on a fresh clone without an external video, `e2e_ttfab.py` automatically falls back to Kokoro synthetic candidate utterances and synthetic camera frames) plus synthetic answers spoken by a different Kokoro voice. Synthetic clips with internal pauses longer than 250 ms (the longest pause in the real speech) are excluded and logged, because the synthetic voice inserts 400–570 ms sentence-final pauses that no low-latency endpointer should wait through. In the scripted benchmark, false endpoints are counted separately and never treated as latency samples; the replay distributions keep every timed turn and report flagged turns in their own column.
 
 ## Limitations
 
@@ -201,7 +201,7 @@ The scripted corpus is six real human speech segments cut from a recorded interv
 .venv\Scripts\python.exe -m pytest tests -q
 ```
 
-The suite covers binary framing and WebSocket transport, perception and turn detection, ASR segmentation and long-turn bounding, presence debouncing, inference and TTS chunking, context truncation, and configuration loading. It currently passes **44 tests**.
+The suite covers binary framing and WebSocket transport, perception and turn detection, ASR segmentation and long-turn bounding, presence debouncing, inference and TTS chunking, context truncation, and configuration loading. It currently passes **49 tests**.
 
 ## Repository layout
 
@@ -235,7 +235,7 @@ The suite covers binary framing and WebSocket transport, perception and turn det
 ├── config/                     default.yaml, docker.yaml
 ├── scripts/                    Model provisioning and GPU checks
 ├── tests/                      Pytest suite
-├── docs/                       ARCHITECTURE.md, DEMO_SCRIPT.md, images/
+├── docs/                       ARCHITECTURE.md, images/
 ├── reports/                    build_report.py: REPORT.pdf from the result JSON
 ├── Dockerfile
 ├── docker-compose.yml
